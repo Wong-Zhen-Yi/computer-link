@@ -233,12 +233,12 @@ impl Gui {
         self.update_watch.postponed_state = update::postponed();
 
         // A newer commit found earlier builds as soon as it is known, unless
-        // battery, low RAM, memory pressure, another cargo build, or the
-        // shared heavy-job lock asks it to wait.
+        // commits still landing, battery, low RAM, memory pressure, another
+        // cargo build, or the shared heavy-job lock asks it to wait.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)
         {
-            if let Some(why) = update::background_build_wait() {
+            if let Some(why) = update::background_build_wait(commit) {
                 update::record_postponed(commit, &why);
                 self.update_watch.postponed_state = update::postponed();
                 if self.update_watch.postponed_reason.as_deref() != Some(why.as_str()) {

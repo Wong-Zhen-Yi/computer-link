@@ -116,7 +116,28 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
             }
         }
 
-        if let Some(upstream) = tracker.upstream().map(str::to_owned) {
+        let upstream = tracker.upstream().map(str::to_owned);
+        // Neither this computer nor the others build a commit that is likely
+        // to be replaced within minutes.
+        let unsettled = match upstream.clone() {
+            Some(commit) => tokio::task::spawn_blocking(move || update::unsettled_commit(&commit))
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(reason) = unsettled {
+            if last_postponed_reason.as_deref() != Some(reason.as_str()) {
+                log::info!("postponing automatic updates: {reason}");
+                if let Some(commit) = &upstream {
+                    update::record_postponed(commit, &reason);
+                }
+                last_postponed_reason = Some(reason);
+            }
+            continue;
+        }
+
+        if let Some(upstream) = upstream {
             let scan_every = if all_peers_done && peer_tasks.is_empty() {
                 PEER_RESCAN_DONE_EVERY
             } else {

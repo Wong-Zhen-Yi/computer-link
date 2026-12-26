@@ -182,7 +182,8 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
   seconds of the clone's copy of `origin/main` moving, as a `git push` or
   `git pull` in that clone does.
-- A newer commit builds by itself as soon as it is known, at low priority so
+- A newer commit builds by itself once no other has followed it for 30 minutes,
+  or once it is 4 hours ahead of the running build, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
   **Activity**. Then it installs, runs `cl config`, and restarts.
 - A laptop on battery waits until it is plugged in, and asks your other
@@ -243,7 +244,7 @@ With automatic updates enabled, Computer Link can also update other devices
 on your tailnet when a new commit reaches the remote default branch. The background host watches
 the source checkout's remote branch and periodically fetches upstream. It uses
 that same fetch for its own automatic update. When a
-new commit appears (or a device comes online running an older commit), it sends
+new commit has been the newest for 30 minutes (or a device comes online running an older commit), it sends
 a remote update request over Tailscale to each capable host running a different
 commit, and updates itself without waiting for a session to end. When background hosting is off, the open
 launcher propagates new commits to your other online devices the same way.

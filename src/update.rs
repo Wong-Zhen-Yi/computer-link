@@ -24,7 +24,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -67,6 +67,11 @@ const MAX_MEMORY_PRESSURE_FULL_AVG10: f32 = 10.0;
 const MAX_MEMORY_PRESSURE_SOME_AVG10: f32 = 25.0;
 /// Available RAM below which background builds also cap `CARGO_BUILD_JOBS`.
 const LOW_RAM_JOB_CAP_THRESHOLD_MIB: u64 = 8192;
+/// How long the newest commit must have been the newest before a build nobody
+/// asked for. Commits land in bursts, and each build but the last is thrown away.
+const SETTLE_SECS: i64 = 30 * 60;
+/// How far behind this build may fall while commits keep landing.
+const MAX_BEHIND_SECS: i64 = 4 * 60 * 60;
 /// Shared heavy-job lock override honored across local tools.
 const HEAVY_LOCK_ENV: &str = "ASSET_GALLERY_LOCK";
 
@@ -790,10 +795,55 @@ fn is_rustc_compiling_this_crate(args: &[&str]) -> bool {
     })
 }
 
-/// Checks whether a background update build should wait right now, without
-/// holding any locks. Used by the launcher UI and pre-checks.
-pub(crate) fn background_build_wait() -> Option<String> {
+/// Why a build nobody asked for should wait for more commits, given when the
+/// running and the newest commit were made and the time now, in Unix seconds.
+fn settle_reason(ours: i64, upstream: i64, now: i64) -> Option<String> {
+    let age = now - upstream;
+    // A commit from the future means one of the clocks is wrong.
+    if !(0..SETTLE_SECS).contains(&age) || upstream - ours >= MAX_BEHIND_SECS {
+        return None;
+    }
+    // No countdown: a new reason is logged and saved each time it changes.
+    Some(format!(
+        "waiting until no commit has landed for {} minutes",
+        SETTLE_SECS / 60
+    ))
+}
+
+/// Why nothing should build `commit` by itself yet, here or on another
+/// computer, because more commits may follow it.
+pub(crate) fn unsettled_commit(commit: &str) -> Option<String> {
+    unsettled(Path::new(REPO?), commit)
+}
+
+/// [`settle_reason`] for `commit` in `repo`. Callers ask every few seconds,
+/// so the commit times are read from git once per commit.
+fn unsettled(repo: &Path, commit: &str) -> Option<String> {
+    static TIMES: Mutex<Option<(String, i64, i64)>> = Mutex::new(None);
+    // Someone already chose this commit by updating this computer to it.
+    if COMMIT == Some(commit) {
+        return None;
+    }
+    let mut times = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    if times.as_ref().is_none_or(|(known, ..)| known != commit) {
+        let git = Git::find(repo).ok()?;
+        *times = Some((
+            commit.to_owned(),
+            git.commit_time(COMMIT?)?,
+            git.commit_time(commit)?,
+        ));
+    }
+    let (_, ours, upstream) = times.as_ref()?;
+    settle_reason(*ours, *upstream, unix_now() as i64)
+}
+
+/// Checks whether a background update build of `commit` should wait right
+/// now, without holding any locks. Used by the launcher UI and pre-checks.
+pub(crate) fn background_build_wait(commit: &str) -> Option<String> {
     let repo = REPO.map(PathBuf::from);
+    if let Some(why) = repo.as_deref().and_then(|repo| unsettled(repo, commit)) {
+        return Some(why);
+    }
     let cond = BuildConditions {
         power_wait: crate::budget::Machine::here()
             .updates_wait()
@@ -1687,6 +1737,10 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<AutoUpdateOutco
         clear_postponed_in(&dir);
         return Ok(AutoUpdateOutcome::UpToDate);
     }
+    if let Some(why) = unsettled(&source.repo, &upstream) {
+        record_postponed_in(&dir, &upstream, &why);
+        return Ok(AutoUpdateOutcome::Postponed(why));
+    }
     let _heavy_lock = match acquire_background_build_gate(&source.repo) {
         Ok(guard) => guard,
         Err(why) => {
@@ -1998,6 +2052,15 @@ impl Git {
             &format!("{name}^{{commit}}"),
         ])
         .with_context(|| format!("could not find {name}"))
+    }
+
+    /// When `commit` was committed, in Unix seconds.
+    fn commit_time(&self, commit: &str) -> Option<i64> {
+        self.git(&["show", "-s", "--format=%ct", commit])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn is_ancestor(&self, older: &str, newer: &str) -> bool {
@@ -3333,6 +3396,19 @@ mod tests {
             .upstream(),
             "full-c"
         );
+    }
+
+    #[test]
+    fn automatic_builds_wait_for_commits_to_settle_but_not_forever() {
+        const HOUR: i64 = 3600;
+        let now = 1_800_000_000;
+        // Just committed on top of a recent build: more may follow.
+        assert!(settle_reason(now - HOUR, now - 60, now).is_some());
+        assert_eq!(settle_reason(now - HOUR, now - SETTLE_SECS, now), None);
+        // Commits kept landing for hours, so take what there is.
+        assert_eq!(settle_reason(now - 5 * HOUR, now - 60, now), None);
+        // A wrong clock must not hold updates back.
+        assert_eq!(settle_reason(now - HOUR, now + HOUR, now), None);
     }
 
     #[test]
