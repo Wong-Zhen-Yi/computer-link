@@ -1414,8 +1414,9 @@ travel in one of two ways:
   `UploadMultipath::Primary { transfer_id }` control stream and one
   `UploadMultipath::Lane { transfer_id }` worker stream per connection; lanes
   pull 1 MB blocks from a shared work queue so faster links naturally carry
-  more data, and any block from a dropped lane is requeued for the surviving
-  lane. Once all lanes confirm their writes, the primary commits, the host
+  more data. A written block has only reached QUIC, so when a lane drops, every
+  block it never confirmed goes to the surviving connection again, on a new lane
+  if its first one is already finished. Once all blocks are confirmed, the primary commits, the host
   hashes the assembled part file on disk for SHA-256 verification, and
   persists it. Smaller files in folder pushes round-robin across the open
   connections. Setting a speed limit keeps transfers on a single connection.
