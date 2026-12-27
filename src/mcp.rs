@@ -412,7 +412,11 @@ pub(crate) async fn host_address(
     port: u16,
 ) -> Result<(String, std::net::SocketAddr)> {
     let status = crate::tailnet::status().await?;
-    let (ip, node) = ssh::find(&status, device)?;
+    let (ip, node) = ssh::find(&status, device).or_else(|orig_err| {
+        crate::pool::resolve_worker_device(device)
+            .and_then(|alias| ssh::find(&status, &alias).ok())
+            .ok_or(orig_err)
+    })?;
     let name = node.host_name.clone();
     Ok((name, (ip, check_port(port)?).into()))
 }
@@ -1200,15 +1204,22 @@ async fn ensure_remote_dir_over_ssh(
     remote_dir: &str,
     via: Option<&str>,
 ) -> Result<()> {
+    let alias = crate::pool::resolve_worker_device(device);
     let os = crate::tailnet::status()
         .await
         .ok()
         .and_then(|st| {
             st.hosts()
-                .find(|n| n.matches_name(device))
+                .find(|n| {
+                    n.matches_name(device) || alias.as_deref().is_some_and(|a| n.matches_name(a))
+                })
                 .map(|n| n.os.clone())
         })
-        .or_else(|| crate::lan::saved::find_host(device).map(|h| h.os.clone()))
+        .or_else(|| {
+            crate::lan::saved::find_host(device)
+                .or_else(|| alias.as_deref().and_then(crate::lan::saved::find_host))
+                .map(|h| h.os.clone())
+        })
         .unwrap_or_else(|| "linux".to_owned());
     let command = ssh::mkdir_command(&os, remote_dir)?;
     let reply = ssh::run(ssh::Args {
@@ -1654,10 +1665,16 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
 
     let mut keys: Vec<String> = Vec::new();
     let mut already_online = false;
+    let device_alias = device_name.and_then(crate::pool::resolve_worker_device);
     if let Some(name) = device_name {
         keys.push(name.to_owned());
+        if let Some(alias) = &device_alias {
+            keys.push(alias.clone());
+        }
         if let Ok(st) = crate::tailnet::status().await
-            && let Some(node) = st.hosts().find(|n| n.matches_name(name))
+            && let Some(node) = st.hosts().find(|n| {
+                n.matches_name(name) || device_alias.as_deref().is_some_and(|a| n.matches_name(a))
+            })
         {
             already_online = node.online;
             if !node.id.is_empty() {
@@ -1717,7 +1734,10 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
             if let Ok(st) = crate::tailnet::status().await
                 && st
                     .hosts()
-                    .find(|n| n.matches_name(name))
+                    .find(|n| {
+                        n.matches_name(name)
+                            || device_alias.as_deref().is_some_and(|a| n.matches_name(a))
+                    })
                     .is_some_and(|n| n.online)
             {
                 online = true;

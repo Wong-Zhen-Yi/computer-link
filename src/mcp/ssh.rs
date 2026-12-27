@@ -988,7 +988,7 @@ async fn resolve_ssh_address(
                 return Ok((IpAddr::V4(lan_ip), alias));
             }
         }
-        if via == Route::Lan {
+        if matches!(via, Route::Lan | Route::LocalWifi) {
             bail!("no reachable LAN SSH address for `{name}` on port {port}");
         }
     }
