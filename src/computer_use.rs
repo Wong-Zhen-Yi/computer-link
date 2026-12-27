@@ -170,7 +170,10 @@ fn label(app: &str) -> &str {
 
 fn allow(app: &str, yes: bool, freefall: Option<PathBuf>) -> Result<()> {
     ensure!(
-        !app.is_empty() && !app.contains(':') && !app.chars().any(char::is_control),
+        !app.is_empty()
+            && !app.starts_with('-')
+            && !app.contains(':')
+            && !app.chars().any(char::is_control),
         "name the app's program, such as `gedit`"
     );
     let freefall = freefall
@@ -570,6 +573,14 @@ impl Desk {
     async fn start(&mut self, args: Value) -> Result<Answer> {
         let args: StartArgs = serde_json::from_value(args).context("invalid arguments")?;
         let app = args.app.trim();
+        ensure!(
+            !app.is_empty()
+                && app != ANY
+                && !app.starts_with('-')
+                && !app.contains(':')
+                && !app.chars().any(char::is_control),
+            "name the app's program, such as `gedit`"
+        );
         let settings = Settings::read()?;
         ensure!(
             settings
@@ -578,10 +589,6 @@ impl Desk {
                 .any(|a| a == ANY || same_app(a, app)),
             "the user has not allowed agents to use {app} on that computer. If they agree, run \
              `cl computer-use allow {app}` there."
-        );
-        ensure!(
-            !app.is_empty() && !app.starts_with('-'),
-            "name the app's program"
         );
         self.close()?;
         let freefall =
@@ -1164,6 +1171,21 @@ pub fn loggable(tool: &Value, arguments: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn start_rejects_invalid_app_names_before_suggesting_allow() {
+        let mut desk = Desk::default();
+        for bad in ["", "   ", "--all", "-v", "*", "notepad:calc", "a\nb"] {
+            let err = desk
+                .start(json!({ "app": bad }))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("expected {bad:?} to be rejected"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains("name the app's program"), "{bad:?}: {msg}");
+            assert!(!msg.contains("computer-use allow"), "{bad:?}: {msg}");
+        }
+    }
 
     #[test]
     fn typed_text_stays_out_of_the_log() {

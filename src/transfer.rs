@@ -4134,9 +4134,17 @@ mod tests {
         names
     }
 
+    fn active_in(dir: &Path) -> bool {
+        active().iter().any(|p| p.starts_with(dir))
+    }
+
     #[tokio::test]
     async fn resumes_after_the_connection_drops() -> Result<()> {
         let inbox = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let _unrelated = Claim::wait(other.path().join(format!("{PART_PREFIX}other.part")))
+            .await
+            .context("could not claim unrelated part")?;
         let dir = inbox.path().to_path_buf();
         let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
@@ -4180,7 +4188,7 @@ mod tests {
                 if let Some(mark) = names(inbox.path())
                     .into_iter()
                     .find(|n| n.ends_with(".resume"))
-                    && active().is_empty()
+                    && !active_in(inbox.path())
                 {
                     return std::fs::read_to_string(inbox.path().join(mark)).unwrap();
                 }
@@ -4723,6 +4731,10 @@ portal /run/user/1000/doc fuse.portal rw 0 0
     #[tokio::test]
     async fn corrupted_resumed_part_is_caught_by_verification() -> Result<()> {
         let inbox = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let _unrelated = Claim::wait(other.path().join(format!("{PART_PREFIX}other.part")))
+            .await
+            .context("could not claim unrelated part")?;
         let dir = inbox.path().to_path_buf();
         let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
         let addr = server.local_addr()?;
@@ -4765,7 +4777,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             loop {
                 let list = names(inbox.path());
                 if list.iter().any(|n| n.ends_with(".resume"))
-                    && active().is_empty()
+                    && !active_in(inbox.path())
                     && let Some(part) = list.into_iter().find(|n| n.ends_with(".part"))
                 {
                     return part;
