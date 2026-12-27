@@ -74,7 +74,10 @@ def audit(event, args):
             print('computer-link: brain ready', flush=True)
 sys.addaudithook(audit)
 def watch():
-    while os.read(0, 4096):
+    try:
+        while os.read(0, 4096):
+            pass
+    except OSError:
         pass
     for path in control:
         try:
@@ -477,13 +480,15 @@ const NAMES: [&str; 3] = [
     "computer_use_stop",
 ];
 
-/// Ends the task before this process exits. The programs of a task here end by
-/// themselves, but another computer would only notice when the connection times
-/// out. A call still running keeps the lock and is left to that.
+/// Ends any open task before this process exits, both on this computer (so
+/// Freefall releases held keys and exits cleanly) and on a remote host (which
+/// would otherwise wait for the QUIC idle timeout). A call still running keeps
+/// the lock and is left to that.
 pub async fn end() {
     let Ok(mut agent) = AGENT.try_lock() else {
         return;
     };
+    let _ = agent.here.stop().await;
     if let Some(remote) = agent.remote.take() {
         let endpoint = remote.endpoint.clone();
         drop(remote);
@@ -524,7 +529,19 @@ impl Agent {
                 self.remote = (!answer.over).then_some(remote);
                 return Ok(answer);
             }
+            ensure!(
+                port.is_none(),
+                "invalid arguments: `port` can only be used with `device`"
+            );
             return self.here.call(name, args).await;
+        }
+        if name == "computer_use_stop"
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|r| r.conn.close_reason().is_some())
+        {
+            self.remote = None;
         }
         let Some(remote) = &mut self.remote else {
             return self.here.call(name, args).await;
@@ -596,7 +613,7 @@ impl Desk {
                 .await?
                 .context("Freefall")?;
         let mut task = Task::start(&freefall, app).await?;
-        let answer = task.next(true).await?;
+        let answer = task.next().await?;
         self.task = (!answer.over).then_some(task);
         Ok(answer)
     }
@@ -614,7 +631,7 @@ impl Desk {
             Some(asked) => asked.send(lines).is_ok(),
             None => false,
         };
-        let mut answer = task.next(false).await?;
+        let mut answer = task.next().await?;
         if answer.over {
             self.task = None;
         } else if !ran {
@@ -714,6 +731,13 @@ impl Remote {
 impl Drop for Remote {
     fn drop(&mut self) {
         self.conn.close(0u32.into(), b"computer use done");
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.endpoint.clone();
+            runtime.spawn(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+            });
+        }
     }
 }
 
@@ -800,8 +824,8 @@ fn script(lines: &[String]) -> Result<String> {
 struct Prompt {
     system: String,
     user: String,
-    /// Base64 JPEGs.
-    images: Vec<String>,
+    /// `(mime_type, base64)` screenshots.
+    images: Vec<(String, String)>,
     reply: oneshot::Sender<String>,
 }
 
@@ -810,6 +834,8 @@ struct Task {
     prompts: mpsc::Receiver<Prompt>,
     /// Answers the prompt the agent saw last.
     asked: Option<oneshot::Sender<String>>,
+    /// Whether Freefall's system instructions have been returned to the agent.
+    sent_instructions: bool,
     client: Child,
     output: Output,
     brain: Brain,
@@ -907,6 +933,7 @@ impl Task {
             app: app.to_owned(),
             prompts,
             asked: None,
+            sent_instructions: false,
             client,
             output,
             brain,
@@ -915,7 +942,7 @@ impl Task {
     }
 
     /// The next screen, or how the task ended.
-    async fn next(&mut self, first: bool) -> Result<Answer> {
+    async fn next(&mut self) -> Result<Answer> {
         let prompt = tokio::select! {
             biased;
             Some(prompt) = self.prompts.recv() => prompt,
@@ -939,7 +966,8 @@ impl Task {
             }
         };
         let mut content = Vec::new();
-        if first {
+        if !self.sent_instructions {
+            self.sent_instructions = true;
             content.push(json!({ "type": "text", "text": format!(
                 "Freefall's instructions for the lines you give computer_use_step:\n\n{}",
                 prompt.system
@@ -949,7 +977,7 @@ impl Task {
             prompt
                 .images
                 .iter()
-                .map(|data| json!({ "type": "image", "data": data, "mimeType": "image/jpeg" })),
+                .map(|(mime, data)| json!({ "type": "image", "data": data, "mimeType": mime })),
         );
         content.push(json!({ "type": "text", "text": prompt.user }));
         self.asked = Some(prompt.reply);
@@ -1135,11 +1163,12 @@ fn prompt(body: &Value, reply: oneshot::Sender<String>) -> Option<Prompt> {
     for part in last.as_array().into_iter().flatten() {
         if let Some(text) = part["text"].as_str() {
             user.push_str(text);
-        } else if let Some(data) = part["image_url"]["url"]
-            .as_str()
-            .and_then(|url| url.strip_prefix("data:image/jpeg;base64,"))
+        } else if let Some(url) = part["image_url"]["url"].as_str()
+            && let Some(rest) = url.strip_prefix("data:")
+            && let Some((mime, data)) = rest.split_once(";base64,")
+            && mime.starts_with("image/")
         {
-            images.push(data.to_owned());
+            images.push((mime.to_owned(), data.to_owned()));
         }
     }
     Some(Prompt {
@@ -1157,11 +1186,24 @@ pub fn loggable(tool: &Value, arguments: &Value) -> Value {
     if tool == "computer_use_step" {
         for line in arguments["lines"].as_array_mut().into_iter().flatten() {
             let Some(text) = line.as_str() else { continue };
-            if let Some((command, typed)) = text.split_once('"')
-                && command.trim_start().starts_with("type")
-            {
-                let count = typed.trim_end().trim_end_matches('"').chars().count();
-                *line = format!("{command}[{count} characters]").into();
+            let quote = text.find(['"', '\'']);
+            if let Some(at) = quote {
+                let (command, rest) = text.split_at(at);
+                let quote_char = rest.chars().next().unwrap();
+                let trimmed = command.trim_start();
+                if trimmed
+                    .get(..4)
+                    .is_some_and(|head| head.eq_ignore_ascii_case("type"))
+                    && trimmed[4..].starts_with(|c: char| c.is_whitespace())
+                {
+                    let typed = &rest[quote_char.len_utf8()..];
+                    let count = typed
+                        .trim_end()
+                        .trim_end_matches(quote_char)
+                        .chars()
+                        .count();
+                    *line = format!("{command}[{count} characters]").into();
+                }
             }
         }
     }
@@ -1189,11 +1231,67 @@ mod tests {
 
     #[test]
     fn typed_text_stays_out_of_the_log() {
-        let arguments = json!({ "lines": ["type #1 \"hunter2\"", "press #3"] });
+        let arguments = json!({
+            "lines": [
+                "type #1 \"hunter2\"",
+                "TYPE #2 \"secret\"",
+                "type #3 'single'",
+                "press #3",
+            ]
+        });
         assert_eq!(
             loggable(&"computer_use_step".into(), &arguments),
-            json!({ "lines": ["type #1 [7 characters]", "press #3"] })
+            json!({
+                "lines": [
+                    "type #1 [7 characters]",
+                    "TYPE #2 [6 characters]",
+                    "type #3 [6 characters]",
+                    "press #3",
+                ]
+            })
         );
+    }
+
+    #[tokio::test]
+    async fn local_start_rejects_port_without_device() {
+        let mut agent = Agent::default();
+        let err = agent
+            .call(
+                "computer_use_start",
+                json!({ "app": "gedit", "port": 47820 }),
+            )
+            .await
+            .err()
+            .expect("port without device should fail");
+        assert!(format!("{err:#}").contains("port"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn stop_succeeds_after_remote_connection_was_closed() {
+        let (server, _) = crate::net::test_server("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let _hello: proto::Hello = proto::read_msg(&mut recv).await.unwrap().unwrap();
+            proto::write_msg(&mut send, &proto::Reply::ComputerUse)
+                .await
+                .unwrap();
+            serve(&conn, &mut send, &mut recv).await
+        });
+        let endpoint = crate::net::client().unwrap();
+        let conn = crate::client::open(&endpoint, addr).await.unwrap();
+        let remote = Remote::ask("host".into(), endpoint, conn).await.unwrap();
+        // Simulate a cancelled call that closed the connection.
+        remote.conn.close(0u32.into(), b"computer use cancelled");
+        let mut agent = Agent {
+            here: Desk::default(),
+            remote: Some(remote),
+        };
+        let answer = agent.call("computer_use_stop", json!({})).await.unwrap();
+        assert!(!answer.failed && answer.over);
+        assert!(agent.remote.is_none());
+        host.await.unwrap().unwrap();
     }
 
     #[test]
@@ -1259,6 +1357,7 @@ mod tests {
             { "role": "system", "content": "rules" },
             { "role": "user", "content": [
                 { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,AAAA" } },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,BBBB" } },
                 { "type": "text", "text": "#1 button" },
             ] },
         ] })
@@ -1286,7 +1385,13 @@ mod tests {
         let agent = async {
             let prompt = prompts.recv().await.unwrap();
             assert_eq!((&*prompt.system, &*prompt.user), ("rules", "#1 button"));
-            assert_eq!(prompt.images, ["AAAA"]);
+            assert_eq!(
+                prompt.images,
+                [
+                    ("image/jpeg".into(), "AAAA".into()),
+                    ("image/png".into(), "BBBB".into()),
+                ]
+            );
             prompt.reply.send("press #1\n".into()).unwrap();
         };
         let ((status, answer), ()) = tokio::join!(post("right"), agent);

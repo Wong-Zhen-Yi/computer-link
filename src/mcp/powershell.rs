@@ -73,17 +73,18 @@ pub(super) fn nested_script(command: &str) -> Option<String> {
     if has_cmd_variable(rest) {
         return None;
     }
-    let script = match rest.strip_prefix('"') {
+    match rest.strip_prefix('"') {
         Some(quoted) => {
             let inner = quoted.strip_suffix('"')?;
-            // A bare quote inside ends the argument: more follows it.
-            let bare = inner
-                .char_indices()
-                .any(|(i, c)| c == '"' && !inner[..i].ends_with('\\'));
+            // A bare quote inside ends the argument: more follows it. An even
+            // number of backslashes before `"` leaves the quote unescaped.
+            let bare = inner.char_indices().any(|(i, c)| {
+                c == '"' && inner[..i].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
+            });
             if bare || inner.ends_with('\\') {
                 return None;
             }
-            inner
+            Some(inner.replace("\\\"", "\""))
         }
         // The caller's own shell already took the quotes off.
         None => {
@@ -97,18 +98,23 @@ pub(super) fn nested_script(command: &str) -> Option<String> {
             if cmds {
                 return None;
             }
-            rest
+            Some(rest.to_owned())
         }
-    };
-    Some(script.replace("\\\"", "\""))
+    }
 }
 
 /// Whether `text` has a `%NAME%` for `cmd.exe` to fill in.
 fn has_cmd_variable(text: &str) -> bool {
-    text.split('%')
-        .skip(1)
-        .any(|name| name.len() > 1 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        && text.matches('%').count() > 1
+    let parts: Vec<&str> = text.split('%').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    // Only segments with `%` on both sides can be `%NAME%`.
+    parts[1..parts.len() - 1].iter().any(|name| {
+        name.len() > 1
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && name.chars().any(|c| !c.is_ascii_digit())
+    })
 }
 
 /// Turns the CLIXML that PowerShell writes to a redirected error stream back
@@ -128,7 +134,9 @@ pub(super) fn plain_errors(text: &str) -> String {
         };
         for message in xml.split("<S S=\"").skip(1) {
             if let Some((_, body)) = message.split_once("\">") {
-                out.push_str(&unescape(body.split("</S>").next().unwrap_or(body)));
+                // Literal `<` inside CLIXML text is always `&lt;`, so stopping
+                // at `<` drops both `</S>` and any raw XML after a truncation.
+                out.push_str(&unescape(body.split('<').next().unwrap_or(body)));
             }
         }
         rest = after;
@@ -195,6 +203,14 @@ mod tests {
                 r#"PowerShell -Command "gci | % { $_.Name }""#,
                 "gci | % { $_.Name }",
             ),
+            (
+                r#"powershell -Command "gci | % { $_.Name }; $x = 10%20""#,
+                "gci | % { $_.Name }; $x = 10%20",
+            ),
+            (
+                r#"powershell -Command Get-ChildItem "C:\""#,
+                r#"Get-ChildItem "C:\""#,
+            ),
         ] {
             assert_eq!(nested_script(command).as_deref(), Some(script), "{command}");
         }
@@ -208,6 +224,7 @@ mod tests {
             "powershell -EncodedCommand AAAA",
             r#"powershell -Command "gc %APPDATA%\x.log""#,
             r#"powershell -Command "Get-Date" & echo done"#,
+            r#"powershell -Command "echo C:\\" & echo done ""#,
             r#"powershell -Command "Get-Date" | findstr "2026""#,
             "powershell -Command Get-Date > nul",
             r#"powershell -Command Get-Service | find "Run""#,
@@ -222,6 +239,11 @@ mod tests {
         assert_eq!(
             plain_errors(raw),
             "native line\r\nbad <path>\nAt line:1 my_xfile\n"
+        );
+        let truncated = "#< CLIXML\r\n<Objs Version=\"1.1.0.1\"><S S=\"Error\">first part\n[… 100 bytes left out …]\n<Obj S=\"progress\"><MS><S N=\"Activity\">Preparing</S></MS></Obj><S S=\"Error\">tail_x000A_</S></Objs>";
+        assert_eq!(
+            plain_errors(truncated),
+            "first part\n[… 100 bytes left out …]\ntail\n"
         );
         let quiet =
             "#< CLIXML\r\n<Objs Version=\"1.1.0.1\" xmlns=\"x\"><Obj S=\"progress\"></Obj></Objs>";

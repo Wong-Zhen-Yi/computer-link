@@ -2148,6 +2148,10 @@ impl SendHash {
         };
         let (file, ctx) = (&mut *task).await??;
         let gap = sent - *to;
+        if gap == 0 {
+            self.state = SendHashState::Current(ctx);
+            return Ok(0);
+        }
         let stop = self.stop.clone();
         *task = tokio::task::spawn_blocking(move || Self::read(file, ctx, gap, &stop));
         *to = sent;
