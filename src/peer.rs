@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
-use crate::client::{self, Located, OpenedLan};
+use crate::client::{self, Located, NoAnswer, OpenedLan};
 use crate::lan::Route;
 use crate::net::{self, Traffic};
 use crate::proto::{self, Hello, LanTicket, Reply, Request};
@@ -105,7 +105,7 @@ pub(crate) async fn open_target_route(
     route: Route,
     traffic: Traffic,
 ) -> Result<PeerConn> {
-    let tailnet = net::client_for(traffic)?;
+    let tailnet = &net::client_for(traffic)?;
     let has_tailnet = target.tailnet.is_some();
     let tailnet_up = tailnet_reachable(target);
     let has_saved_lan = target.saved.is_some();
@@ -115,7 +115,7 @@ pub(crate) async fn open_target_route(
         tailnet_up,
         has_saved_lan,
         || async {
-            let (endpoint, conn, ticket) = client::open_lan(&tailnet, target, traffic).await?;
+            let (endpoint, conn, ticket) = client::open_lan(tailnet, target, traffic).await?;
             let via = crate::traffic::bound_link_label(&endpoint);
             Ok(PeerConn {
                 endpoint,
@@ -124,8 +124,8 @@ pub(crate) async fn open_target_route(
                 via,
             })
         },
-        || async {
-            let conn = open_tailscale(&tailnet, target).await?;
+        |silent| async move {
+            let conn = open_tailscale(tailnet, target, silent).await?;
             Ok(PeerConn {
                 endpoint: tailnet.clone(),
                 conn,
@@ -136,14 +136,22 @@ pub(crate) async fn open_target_route(
     )
     .await?;
     if opened.ticket.is_none() {
-        spawn_auto_pair(tailnet, target);
+        spawn_auto_pair(tailnet.clone(), target);
     }
     Ok(opened)
 }
 
-/// Dials `target` at its Tailscale address.
-async fn open_tailscale(endpoint: &quinn::Endpoint, target: &Located) -> Result<quinn::Connection> {
-    let opened = client::open(endpoint, target.tailnet()?).await;
+/// Dials `target` at its Tailscale address, unless pairing just found it
+/// `silent`. Dialing it again would only double the wait for the same error.
+async fn open_tailscale(
+    endpoint: &quinn::Endpoint,
+    target: &Located,
+    silent: Option<NoAnswer>,
+) -> Result<quinn::Connection> {
+    let opened = match silent {
+        Some(silent) => Err(silent.into()),
+        None => client::open(endpoint, target.tailnet()?).await,
+    };
     let offline = target.node.as_ref().filter(|n| !n.online);
     explain_offline(opened, offline.map(|n| n.short_name()))
 }
@@ -172,10 +180,10 @@ pub(crate) async fn open_routes_multi(
     route: Route,
     traffic: Traffic,
 ) -> Result<Vec<PeerConn>> {
-    let target = client::locate(device, port).await?;
-    let tailnet = net::client_for(traffic)?;
+    let target = &client::locate(device, port).await?;
+    let tailnet = &net::client_for(traffic)?;
     let has_tailnet = target.tailnet.is_some();
-    let tailnet_up = tailnet_reachable(&target);
+    let tailnet_up = tailnet_reachable(target);
     let has_saved_lan = target.saved.is_some();
     let opened = select_route_with(
         route,
@@ -183,7 +191,7 @@ pub(crate) async fn open_routes_multi(
         tailnet_up,
         has_saved_lan,
         || async {
-            let paths: Vec<OpenedLan> = client::open_lan_multi(&tailnet, &target, traffic).await?;
+            let paths: Vec<OpenedLan> = client::open_lan_multi(tailnet, target, traffic).await?;
             let locals: Vec<std::net::Ipv4Addr> = paths.iter().map(|p| p.local_ip).collect();
             let via = crate::traffic::lan_route_label(&locals);
             Ok(paths
@@ -196,8 +204,8 @@ pub(crate) async fn open_routes_multi(
                 })
                 .collect())
         },
-        || async {
-            let conn = open_tailscale(&tailnet, &target).await?;
+        |silent| async move {
+            let conn = open_tailscale(tailnet, target, silent).await?;
             Ok(vec![PeerConn {
                 endpoint: tailnet.clone(),
                 conn,
@@ -208,7 +216,7 @@ pub(crate) async fn open_routes_multi(
     )
     .await?;
     if opened.first().is_some_and(|p| p.ticket.is_none()) {
-        spawn_auto_pair(tailnet, &target);
+        spawn_auto_pair(tailnet.clone(), target);
     }
     Ok(opened)
 }
@@ -270,6 +278,9 @@ pub(crate) async fn call_tailscale_with<E: serde::de::DeserializeOwned + Default
 
 /// Internal seam for route selection and fallback policy, testable in-process
 /// without live Tailscale discovery, local NIC enumeration, or QUIC sockets.
+///
+/// `dial_tailnet` is told when LAN pairing already got no answer from the
+/// host's Tailscale address.
 async fn select_route_with<T, LanFn, LanFut, TailFn, TailFut>(
     route: Route,
     has_tailnet: bool,
@@ -281,16 +292,16 @@ async fn select_route_with<T, LanFn, LanFut, TailFn, TailFut>(
 where
     LanFn: FnOnce() -> LanFut,
     LanFut: Future<Output = Result<T>>,
-    TailFn: FnOnce() -> TailFut,
+    TailFn: FnOnce(Option<NoAnswer>) -> TailFut,
     TailFut: Future<Output = Result<T>>,
 {
     match route {
         Route::Tailscale if !tailnet_reachable && has_saved_lan => match dial_lan().await {
             Ok(connected) => Ok(connected),
-            Err(_) if has_tailnet => dial_tailnet().await,
+            Err(e) if has_tailnet => dial_tailnet(e.downcast_ref().copied()).await,
             Err(e) => Err(e),
         },
-        Route::Tailscale => dial_tailnet().await,
+        Route::Tailscale => dial_tailnet(None).await,
         Route::Lan | Route::LocalWifi => dial_lan().await,
         Route::Auto => match dial_lan().await {
             Ok(connected) => Ok(connected),
@@ -298,7 +309,7 @@ where
             Err(e) => {
                 log::info!("LAN unavailable, using Tailscale: {e:#}");
                 crate::events::emit(&crate::events::ChildEvent::SessionLanUnavailable);
-                dial_tailnet().await
+                dial_tailnet(e.downcast_ref().copied()).await
             }
         },
     }
@@ -308,7 +319,7 @@ where
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use anyhow::bail;
+    use anyhow::{Context, bail};
 
     use super::*;
 
@@ -341,7 +352,7 @@ mod tests {
                 lan_calls.fetch_add(1, Ordering::Relaxed);
                 Ok("lan")
             },
-            || async { Ok("tailscale") },
+            |_| async { Ok("tailscale") },
         )
         .await
         .unwrap();
@@ -358,7 +369,7 @@ mod tests {
             false,
             true,
             || async { Ok("Wi-Fi") },
-            || async {
+            |_| async {
                 tail_calls.fetch_add(1, Ordering::Relaxed);
                 Ok("Tailscale")
             },
@@ -379,7 +390,7 @@ mod tests {
                 true,
                 true,
                 || async { bail!("no shared subnet") },
-                || async {
+                |_| async {
                     tail_calls.fetch_add(1, Ordering::Relaxed);
                     Ok("tailscale")
                 },
@@ -400,7 +411,7 @@ mod tests {
             true,
             true,
             || async { Ok("Ethernet") },
-            || async {
+            |_| async {
                 tail_calls.fetch_add(1, Ordering::Relaxed);
                 Ok("Tailscale")
             },
@@ -416,11 +427,39 @@ mod tests {
             true,
             true,
             || async { bail!("lan timeout") },
-            || async { Ok("Tailscale") },
+            |_| async { Ok("Tailscale") },
         )
         .await
         .unwrap();
         assert_eq!(fallback, "Tailscale");
+    }
+
+    #[tokio::test]
+    async fn fallback_knows_when_pairing_already_found_tailscale_silent() {
+        let addr: SocketAddr = "100.64.0.10:47820".parse().unwrap();
+        for (route, up) in [(Route::Auto, true), (Route::Tailscale, false)] {
+            for silent in [true, false] {
+                let told = select_route_with(
+                    route,
+                    true,
+                    up,
+                    true,
+                    || async {
+                        // Only silence at the Tailscale address counts.
+                        let e = if silent {
+                            NoAnswer(addr).into()
+                        } else {
+                            anyhow::anyhow!("no answer from 192.168.1.6:47820")
+                        };
+                        Err(e).context("LAN pairing over Tailscale failed")
+                    },
+                    |silent| async move { Ok(silent.map(|NoAnswer(addr)| addr)) },
+                )
+                .await
+                .unwrap();
+                assert_eq!(told, silent.then_some(addr));
+            }
+        }
     }
 
     #[tokio::test]
@@ -432,7 +471,7 @@ mod tests {
             false,
             true,
             || async { bail!("saved LAN host unreachable") },
-            || async {
+            |_| async {
                 tail_calls.fetch_add(1, Ordering::Relaxed);
                 Ok("Tailscale")
             },
