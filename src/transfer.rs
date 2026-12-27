@@ -17,7 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -115,6 +115,13 @@ pub(crate) fn should_compress(name: &str) -> bool {
 }
 /// How long either side waits for the other to make progress.
 pub(crate) const STALL: Duration = Duration::from_secs(30);
+/// How long to wait for the other side when it may first have to hash `bytes`
+/// of a file, on top of `base`. A lost connection ends the wait much sooner.
+fn hash_wait(base: Duration, bytes: u64) -> Duration {
+    // As slow as a disk or network share is expected to read.
+    const SLOWEST: u64 = 5 * 1024 * 1024;
+    base + Duration::from_secs((bytes / SLOWEST).min(3600))
+}
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Minimum interval between updating the host's live transfer snapshot.
 const TRACKER_UPDATE_EVERY: Duration = Duration::from_millis(250);
@@ -1313,6 +1320,7 @@ async fn save(
     } else {
         if resume.is_some() {
             reply_resume(send, part.written, compressed).await?;
+            part.wait_for_sender_hash();
         }
         part.receive(
             recv,
@@ -1397,6 +1405,8 @@ pub(crate) struct Part {
     syncing: Option<tokio::task::JoinHandle<std::io::Result<u64>>>,
     /// Set when what arrived can't be trusted, so the part isn't kept.
     discard: bool,
+    /// How long to wait for the first byte.
+    first_wait: Duration,
     _claim: Option<Claim>,
 }
 
@@ -1468,8 +1478,15 @@ impl Part {
             hasher,
             syncing: None,
             discard: false,
+            first_wait: STALL,
             _claim: claim,
         })
+    }
+
+    /// Allows for older senders, which hash the part this side already has before
+    /// they send the rest.
+    pub(crate) fn wait_for_sender_hash(&mut self) {
+        self.first_wait = hash_wait(STALL, self.written);
     }
 
     /// Writes the rest of a file of `bytes` from `recv`, which must end there.
@@ -1490,11 +1507,12 @@ impl Part {
         let mut last = (Instant::now(), self.written, 0.0f64);
         let mut limiter = RateLimiter::from_global();
         let raw_chunk = limiter.raw_chunk_size(RAW_CHUNK);
+        let mut stall = self.first_wait;
         while self.written < bytes {
             let max_step = if compressed { CHUNK } else { raw_chunk };
             let want = (bytes - self.written).min(max_step as u64) as usize;
             let count = if compressed {
-                read_chunk(recv, &mut buf[..want], &mut encoded).await?;
+                read_chunk(recv, &mut buf[..want], &mut encoded, stall).await?;
                 self.file
                     .write_all(&buf[..want])
                     .await
@@ -1511,7 +1529,7 @@ impl Part {
                 let mut read_err = None;
                 while filled < want {
                     let wait = if filled == 0 {
-                        STALL
+                        stall
                     } else {
                         let rem = Duration::from_millis(100).saturating_sub(batch_start.elapsed());
                         if rem.is_zero() {
@@ -1555,6 +1573,7 @@ impl Part {
                 }
                 filled
             };
+            stall = STALL;
             limiter.pace(count as u64).await;
             if self.written >= next && self.written < bytes {
                 next = self.written + CHECKPOINT;
@@ -1571,7 +1590,7 @@ impl Part {
                 }
             }
         }
-        let extra = tokio::time::timeout(STALL, recv.read(&mut buf[..1]))
+        let extra = tokio::time::timeout(stall, recv.read(&mut buf[..1]))
             .await
             .context("the sender did not finish")??;
         if extra.is_some() {
@@ -1901,7 +1920,7 @@ pub(crate) async fn serve_multipath_lane(
             while pos < buf.len() {
                 let step = (buf.len() - pos).min(CHUNK);
                 if state.compressed {
-                    read_chunk(&mut recv, &mut buf[pos..pos + step], &mut encoded).await?;
+                    read_chunk(&mut recv, &mut buf[pos..pos + step], &mut encoded, STALL).await?;
                 } else {
                     read_chunk_bytes(&mut recv, &mut buf[pos..pos + step]).await?;
                 }
@@ -1995,15 +2014,132 @@ pub(crate) fn hash_file(path: &Path) -> Result<[u8; 32]> {
 fn hash_prefix(file: &mut std::fs::File, bytes: u64) -> Result<ring::digest::Context> {
     file.seek(SeekFrom::Start(0))?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut buf = vec![0u8; RAW_CHUNK];
+    hash_next(file, &mut ctx, bytes, &AtomicBool::new(false))?;
+    Ok(ctx)
+}
+
+/// Adds the next `bytes` of `file` to `ctx`, unless `stop` is set meanwhile.
+fn hash_next(
+    file: &mut std::fs::File,
+    ctx: &mut ring::digest::Context,
+    bytes: u64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut buf = vec![0u8; bytes.min(RAW_CHUNK as u64) as usize];
     let mut remaining = bytes;
     while remaining > 0 {
+        ensure!(!stop.load(Ordering::Relaxed), "the transfer ended");
         let want = remaining.min(RAW_CHUNK as u64) as usize;
         file.read_exact(&mut buf[..want])?;
         ctx.update(&buf[..want]);
         remaining -= want as u64;
     }
-    Ok(ctx)
+    Ok(())
+}
+
+type Hashing = tokio::task::JoinHandle<Result<(std::fs::File, ring::digest::Context)>>;
+
+/// SHA-256 of a file while it is sent from part-way. The part the host already
+/// has is read in the background, because the host gives up when nothing
+/// arrives for `STALL`. Once that has caught up with what is sent, the bytes
+/// going out are hashed directly.
+struct SendHash {
+    state: SendHashState,
+    /// Ends the background read when the transfer is dropped.
+    stop: Arc<AtomicBool>,
+}
+
+// There is one per file being sent, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum SendHashState {
+    /// Covers everything sent so far.
+    Current(ring::digest::Context),
+    /// The task is hashing up to `to`, which is behind what is sent.
+    Behind { task: Hashing, to: u64 },
+}
+
+impl SendHash {
+    /// How far behind is close enough to wait for.
+    const NEAR: u64 = 8 * RAW_CHUNK as u64;
+
+    /// Starts with the first `offset` bytes of the file at `path`.
+    fn start(path: &Path, offset: u64) -> Self {
+        let ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = if offset == 0 {
+            SendHashState::Current(ctx)
+        } else {
+            let (path, stop) = (path.to_path_buf(), stop.clone());
+            let task = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                tests::hold_hash(&path);
+                let file = std::fs::File::open(&path)?;
+                Self::read(file, ctx, offset, &stop)
+            });
+            SendHashState::Behind { task, to: offset }
+        };
+        Self { state, stop }
+    }
+
+    fn read(
+        mut file: std::fs::File,
+        mut ctx: ring::digest::Context,
+        bytes: u64,
+        stop: &AtomicBool,
+    ) -> Result<(std::fs::File, ring::digest::Context)> {
+        hash_next(&mut file, &mut ctx, bytes, stop)?;
+        Ok((file, ctx))
+    }
+
+    /// Takes in `chunk`, which was just sent and ends at `sent` in the file.
+    async fn sent(&mut self, chunk: &[u8], sent: u64) -> Result<()> {
+        match &mut self.state {
+            SendHashState::Current(ctx) => ctx.update(chunk),
+            SendHashState::Behind { task, .. } if !task.is_finished() => {}
+            SendHashState::Behind { .. } => {
+                let near = self.catch_up(sent).await? <= Self::NEAR;
+                if near && let SendHashState::Behind { task, .. } = &mut self.state {
+                    let (_, ctx) = task.await??;
+                    self.state = SendHashState::Current(ctx);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Once the task is done, starts it on the bytes up to `sent`. Returns how
+    /// many those are.
+    async fn catch_up(&mut self, sent: u64) -> Result<u64> {
+        let SendHashState::Behind { task, to } = &mut self.state else {
+            return Ok(0);
+        };
+        let (file, ctx) = (&mut *task).await??;
+        let gap = sent - *to;
+        let stop = self.stop.clone();
+        *task = tokio::task::spawn_blocking(move || Self::read(file, ctx, gap, &stop));
+        *to = sent;
+        Ok(gap)
+    }
+
+    /// The SHA-256 of the whole file, of which all `bytes` are sent.
+    async fn finish(mut self, bytes: u64) -> Result<[u8; 32]> {
+        self.catch_up(bytes).await?;
+        if let SendHashState::Behind { task, .. } = &mut self.state {
+            let (_, ctx) = task.await??;
+            self.state = SendHashState::Current(ctx);
+        }
+        let new = ring::digest::Context::new(&ring::digest::SHA256);
+        match std::mem::replace(&mut self.state, SendHashState::Current(new)) {
+            SendHashState::Current(ctx) => Ok(ctx.finish().as_ref().try_into().unwrap()),
+            SendHashState::Behind { .. } => unreachable!("the hash just caught up"),
+        }
+    }
+}
+
+impl Drop for SendHash {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Throttles `sweep` to at most once every 5 minutes per folder so syncing a
@@ -2337,6 +2473,7 @@ async fn send_once(
     };
     let (sent, sha256) = stream_file(
         &mut file,
+        path,
         &mut send,
         &mut recv,
         &name,
@@ -2756,9 +2893,10 @@ where
     let res = await_upload_confirmation(
         ctrl_recv,
         copied,
-        local_sha256,
+        std::future::ready(Ok(local_sha256)),
         require_verify,
-        Duration::from_secs(120),
+        // The host now hashes the whole file from disk.
+        hash_wait(Duration::from_secs(120), bytes),
     )
     .await?;
     *reached = (*reached).max(bytes);
@@ -2768,7 +2906,7 @@ where
 async fn await_upload_confirmation(
     recv: &mut quinn::RecvStream,
     copied: Result<()>,
-    local_sha256: [u8; 32],
+    local_sha256: impl Future<Output = Result<[u8; 32]>>,
     require_verify: bool,
     ok_wait: Duration,
 ) -> Result<(Sent, [u8; 32])> {
@@ -2781,6 +2919,7 @@ async fn await_upload_confirmation(
         tokio::time::timeout(wait, proto::read_msg_with::<UploadReply, FileDigest>(recv)).await;
     match (reply, copied) {
         (Ok(Ok(Some((UploadReply::Saved { name: saved }, digest)))), Ok(())) => {
+            let local_sha256 = local_sha256.await?;
             let verified = match digest.sha256 {
                 Some(remote_sha256) => {
                     ensure!(
@@ -2840,8 +2979,10 @@ async fn await_resume_with_existing(
     recv: &mut quinn::RecvStream,
     bytes: u64,
 ) -> Result<(FileStart, FileDigest)> {
-    // The host may first hash an existing file or wait for an earlier attempt to let go.
-    let reply = tokio::time::timeout(Duration::from_secs(120), proto::read_resume_reply(recv))
+    // The host may first hash an existing file or the part it has, or wait for
+    // an earlier attempt to let go.
+    let wait = hash_wait(Duration::from_secs(120), bytes);
+    let reply = tokio::time::timeout(wait, proto::read_resume_reply(recv))
         .await
         .context("the host did not answer")??;
     match reply {
@@ -2855,8 +2996,10 @@ async fn await_resume_with_existing(
 
 /// Waits for the offset in original bytes and the agreed file encoding.
 pub(crate) async fn await_resume(recv: &mut quinn::RecvStream, bytes: u64) -> Result<FileStart> {
-    // The host may first wait for an earlier attempt to let go of the file.
-    let reply = tokio::time::timeout(Duration::from_secs(60), proto::read_msg_with(recv))
+    // The host may first wait for an earlier attempt to let go of the file, and
+    // hash the part it has.
+    let wait = hash_wait(Duration::from_secs(60), bytes);
+    let reply = tokio::time::timeout(wait, proto::read_msg_with(recv))
         .await
         .context("the host did not answer")??;
     match reply {
@@ -2920,9 +3063,14 @@ async fn read_chunk(
     recv: &mut quinn::RecvStream,
     dest: &mut [u8],
     encoded: &mut Vec<u8>,
+    stall: Duration,
 ) -> Result<()> {
     let mut header = [0; size_of::<u32>()];
-    read_chunk_bytes(recv, &mut header).await?;
+    let first = tokio::time::timeout(stall, recv.read(&mut header))
+        .await
+        .context("the sender stopped sending")??
+        .context("the sender stopped within a file chunk")?;
+    read_chunk_bytes(recv, &mut header[first..]).await?;
     let header = u32::from_le_bytes(header);
     let len = (header & !COMPRESSED_CHUNK) as usize;
     if header & COMPRESSED_CHUNK != 0 {
@@ -2989,12 +3137,14 @@ async fn write_chunk_bytes(send: &mut quinn::SendStream, mut data: &[u8]) -> Res
     Ok(())
 }
 
-/// Sends `file`, `bytes` long, from `start.offset` on `send`, finishes the stream
-/// and returns the host's `UploadReply::Saved` outcome and the local SHA-256.
+/// Sends `file`, opened from `path` and `bytes` long, from `start.offset` on
+/// `send`, finishes the stream and returns the host's `UploadReply::Saved`
+/// outcome and the local SHA-256.
 /// Raises `reached` to the furthest point in the file it got.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stream_file(
     file: &mut tokio::fs::File,
+    path: &Path,
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     name: &str,
@@ -3005,19 +3155,9 @@ pub(crate) async fn stream_file(
     folder: Option<&FolderProgress>,
 ) -> Result<(Sent, [u8; 32])> {
     let FileStart { offset, compressed } = start;
-    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut hash = SendHash::start(path, offset);
     if offset > 0 {
-        file.seek(SeekFrom::Start(0)).await?;
-        let mut buf = vec![0u8; CHUNK];
-        let mut remaining = offset;
-        while remaining > 0 {
-            let want = remaining.min(CHUNK as u64) as usize;
-            file.read_exact(&mut buf[..want])
-                .await
-                .with_context(|| format!("could not read {name} to verify resumed portion"))?;
-            hasher.update(&buf[..want]);
-            remaining -= want as u64;
-        }
+        file.seek(SeekFrom::Start(offset)).await?;
         if let Some(folder) = folder {
             folder.add_resumed(offset);
             log::debug!(
@@ -3060,8 +3200,10 @@ pub(crate) async fn stream_file(
             let count = write_chunk(file, send, &mut buf[..want], compressed, &mut encoded)
                 .await
                 .with_context(|| format!("could not send {name}"))?;
-            hasher.update(&buf[..count]);
             sent += count as u64;
+            hash.sent(&buf[..count], sent)
+                .await
+                .with_context(|| format!("could not read {name} to verify it"))?;
             *reached = (*reached).max(sent);
             limiter.pace(count as u64).await;
             if let Some(folder) = folder {
@@ -3074,7 +3216,11 @@ pub(crate) async fn stream_file(
         anyhow::Ok(())
     }
     .await;
-    let local_sha256: [u8; 32] = hasher.finish().as_ref().try_into().unwrap();
+    let local_sha256 = async {
+        hash.finish(bytes)
+            .await
+            .with_context(|| format!("could not read {name} to verify it"))
+    };
 
     // When the host refuses part-way, its reply says why.
     await_upload_confirmation(
@@ -4397,6 +4543,164 @@ portal /run/user/1000/doc fuse.portal rw 0 0
             "unexpected error: {err:#}"
         );
         conn.close(0u32.into(), b"done");
+        Ok(())
+    }
+
+    static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Keeps `SendHash` from reading a file, as a very slow disk would.
+    struct Hold(PathBuf);
+
+    impl Hold {
+        fn new(path: &Path) -> Self {
+            HELD.lock().unwrap().push(path.to_path_buf());
+            Self(path.to_path_buf())
+        }
+    }
+
+    impl Drop for Hold {
+        fn drop(&mut self) {
+            HELD.lock().unwrap().retain(|p| p != &self.0);
+        }
+    }
+
+    pub(super) fn hold_hash(path: &Path) {
+        while HELD.lock().unwrap().iter().any(|p| p == path) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Resumes a half-sent file whose first half can't be hashed until the
+    /// host has saved the file and `meanwhile` ran.
+    async fn resume_with_held_hash(
+        name: &str,
+        meanwhile: impl FnOnce(&Path, usize),
+    ) -> Result<Sent> {
+        let dir = tempfile::tempdir()?;
+        let inbox = dir.path().join("inbox");
+        std::fs::create_dir(&inbox)?;
+        let (server, cert) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let to = inbox.clone();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            let folder = Arc::new(move || anyhow::Ok(to.clone()));
+            receive_into(conn, "laptop".into(), folder).await
+        });
+        let path = dir.path().join(name);
+        let data: Vec<u8> = (0..5 * CHUNK + 3).map(|i| (i % 253) as u8).collect();
+        std::fs::write(&path, &data)?;
+        let half = data.len() / 2;
+        let key = file_key(&path, &std::fs::metadata(&path)?).unwrap();
+        let id = part_id("laptop", &key, name, data.len() as u64);
+        let part = inbox.join(format!("{PART_PREFIX}{id}.part"));
+        std::fs::write(&part, &data[..half])?;
+        std::fs::write(part.with_extension("resume"), half.to_string())?;
+
+        let client = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
+        let conn = client.connect(addr, net::CERT_NAME)?.await?;
+        let hold = Hold::new(&path);
+        let sending = {
+            let (conn, path) = (conn.clone(), path.clone());
+            tokio::spawn(async move { send_once(&conn, &path, true, true, &mut 0).await })
+        };
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while names(&inbox) != [name] {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("the rest of the file waited for the hash")?;
+        assert_eq!(std::fs::read(inbox.join(name))?, data);
+        assert!(!sending.is_finished(), "reported before it was verified");
+        meanwhile(&path, half);
+        drop(hold);
+        let sent = sending.await?;
+        conn.close(0u32.into(), b"done");
+        sent
+    }
+
+    #[tokio::test]
+    async fn resume_sends_the_rest_before_the_earlier_part_is_hashed() -> Result<()> {
+        // Raw, then compressed.
+        for name in ["film.mp4", "disk.img"] {
+            let sent = resume_with_held_hash(name, |_, _| {}).await?;
+            assert!(sent.verified && !sent.skipped);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resume_rejects_a_file_edited_while_it_is_hashed() {
+        // In the part the host had, then in the part just sent.
+        for in_rest in [false, true] {
+            let err = resume_with_held_hash("film.mp4", |path, half| {
+                let mut data = std::fs::read(path).unwrap();
+                data[if in_rest { half + 1 } else { 1 }] ^= 0xff;
+                std::fs::write(path, data).unwrap();
+            })
+            .await
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_fails_when_the_earlier_part_can_no_longer_be_read() {
+        let err = resume_with_held_hash("film.mp4", |path, _| {
+            std::fs::write(path, "short").unwrap();
+        })
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("to verify it"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn send_hash_covers_the_whole_file_however_far_it_falls_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("data");
+        let data: Vec<u8> = (0..12 * RAW_CHUNK + 17).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&path, &data)?;
+        let whole = hash_file(&path)?;
+        let bytes = data.len() as u64;
+        for offset in [0, 1, RAW_CHUNK + 5, data.len() - 1, data.len()] {
+            // The hash of the first `offset` bytes is done after this many chunks.
+            for ready_after in [0, 1, 11, 99] {
+                let mut hold = Some(Hold::new(&path));
+                let mut hash = SendHash::start(&path, offset as u64);
+                let mut sent = offset;
+                for (i, chunk) in data[offset..].chunks(RAW_CHUNK).enumerate() {
+                    if i == ready_after {
+                        hold = None;
+                        while let SendHashState::Behind { task, .. } = &hash.state
+                            && !task.is_finished()
+                        {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    sent += chunk.len();
+                    hash.sent(chunk, sent as u64).await?;
+                    // Close behind, it goes on with the bytes being sent.
+                    if i == ready_after && i < 8 {
+                        assert!(matches!(hash.state, SendHashState::Current(_)));
+                    }
+                }
+                drop(hold);
+                assert_eq!(hash.finish(bytes).await?, whole, "{offset} {ready_after}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allows_an_older_sender_time_to_hash_what_the_part_holds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut part = Part::open(dir.path(), None, 0).await?;
+        for (written, extra) in [(0, 0), (4 << 30, 819), (u64::MAX, 3600)] {
+            part.written = written;
+            part.wait_for_sender_hash();
+            assert_eq!(part.first_wait, STALL + Duration::from_secs(extra));
+        }
         Ok(())
     }
 

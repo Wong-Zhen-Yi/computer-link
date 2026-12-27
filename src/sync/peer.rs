@@ -482,6 +482,7 @@ impl Peer {
         let mut reached = 0;
         transfer::stream_file(
             &mut file,
+            &path,
             &mut send,
             &mut recv,
             rel,
