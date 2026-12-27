@@ -40,13 +40,23 @@ fn revision(value: Option<&str>) -> &str {
         .map_or("unknown", update::short)
 }
 
-fn report(name: &str, state: update::Health) {
+fn report(name: &str, state: update::Health, postponed: update::HealthPostponed) {
     println!(
         "{name}   running {}   installed {}   auto {}",
         revision(state.running.as_deref()),
         revision(state.installed.as_deref()),
         if state.automatic { "on" } else { "off" }
     );
+    if let Some(commit) = postponed.commit {
+        println!(
+            "  Postponed {}   {}",
+            revision(Some(&commit)),
+            postponed
+                .reason
+                .unwrap_or_else(|| "Waiting for host resources".into())
+                .escape_debug()
+        );
+    }
     if let Some(failed) = state.failed {
         println!(
             "  Failed {}   {}",
@@ -66,7 +76,8 @@ pub async fn health(retry: Option<String>, port: u16) -> Result<()> {
         return Ok(());
     }
     let upstream = tokio::task::spawn_blocking(update::fetch_upstream_commit);
-    report("This program", update::health(None)?);
+    let (local_health, local_postponed) = update::health_with_postponed(None)?;
+    report("This program", local_health, local_postponed);
     let status = tailnet::status().await;
     let mut jobs = tokio::task::JoinSet::new();
     if let Ok(status) = &status {
@@ -99,11 +110,16 @@ async fn peer_health(name: String, addr: SocketAddr) -> Result<()> {
     let wait = Duration::from_secs(4);
     let reply = tokio::time::timeout(
         wait,
-        peer::call_tailscale(addr, Request::UpdateHealth, wait, b"health"),
+        peer::call_tailscale_with::<update::HealthPostponed>(
+            addr,
+            Request::UpdateHealth,
+            wait,
+            b"health",
+        ),
     )
     .await;
     match reply {
-        Ok(Ok(Some(Reply::UpdateHealth(state)))) => report(&name, state),
+        Ok(Ok(Some((Reply::UpdateHealth(state), postponed)))) => report(&name, state, postponed),
         _ => {
             let endpoint = net::client()?;
             match tokio::time::timeout(wait, client::probe(&endpoint, addr, None)).await {

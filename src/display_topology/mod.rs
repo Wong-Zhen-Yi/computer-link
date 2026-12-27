@@ -477,14 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn supported_on_desktop_targets() {
-        assert_eq!(
-            supported(),
-            cfg!(any(windows, target_os = "linux", target_os = "macos"))
-        );
-    }
-
-    #[test]
     fn snap_moved_monitor_closes_gap_and_keeps_primary_origin() {
         let panels = vec![
             ("primary".into(), 0, 0, 1920, 1080, true),

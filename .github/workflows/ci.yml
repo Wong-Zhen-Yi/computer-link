@@ -31,8 +31,8 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --release --all-targets -- -D warnings
-      - run: cargo test --release
+      - run: cargo clippy --profile ci --all-targets -- -D warnings
+      - run: cargo test --profile ci
 
   macos:
     name: macOS (build only, experimental)

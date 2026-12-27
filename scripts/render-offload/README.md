@@ -27,5 +27,8 @@ Machine names, addresses and paths are not in these scripts. They come from
 variables `RENDER_OFFLOAD_MOUNT` (shared drive mount point) and
 `RENDER_OFFLOAD_RUBICON_DIR` (Rubicon checkout).
 
+Test the worker with `python3 scripts/render-offload/test_render_worker.py`
+(`py -3` on Windows). It uses a temporary home folder. `cargo test` runs it too.
+
 How jobs, folders and run records work is described in
 [`docs/design.md`](../../docs/design.md) under "Compute pool jobs".
