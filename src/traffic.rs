@@ -189,7 +189,7 @@ pub(crate) fn classify_interfaces(names: &[&str]) -> HashMap<String, (Option<Med
         #[cfg(target_os = "linux")]
         let classified = {
             let m = medium(name);
-            let is_virt = m.is_none();
+            let is_virt = m.is_none() && (is_linux_interface_down(name) || is_virtual_name(name));
             (m, is_virt)
         };
         #[cfg(windows)]
@@ -201,7 +201,15 @@ pub(crate) fn classify_interfaces(names: &[&str]) -> HashMap<String, (Option<Med
     out
 }
 
-#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+#[cfg(target_os = "linux")]
+fn is_linux_interface_down(name: &str) -> bool {
+    let dir = std::path::Path::new("/sys/class/net").join(name);
+    fs::read_to_string(dir.join("operstate"))
+        .map(|s| s.trim() == "down")
+        .unwrap_or(false)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
 fn is_virtual_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let prefixes = [
@@ -225,6 +233,11 @@ fn is_virtual_name(name: &str) -> bool {
         "stf",
         "anpi",
         "ipsec",
+        "podman",
+        "cni",
+        "flannel",
+        "calico",
+        "kube",
     ];
     prefixes.iter().any(|p| lower.starts_with(p)) || is_virtual_label(&lower)
 }
@@ -266,7 +279,7 @@ fn macos_media_map() -> std::collections::HashMap<String, Medium> {
             buffer: *mut c_char,
             buffer_size: isize,
             encoding: u32,
-        ) -> bool;
+        ) -> u8;
         fn CFRelease(cf: *const c_void);
     }
 
@@ -293,7 +306,7 @@ fn macos_media_map() -> std::collections::HashMap<String, Medium> {
                 K_CF_STRING_ENCODING_UTF8,
             )
         };
-        if !ok {
+        if ok == 0 {
             return None;
         }
         CStr::from_bytes_until_nul(&buf)
@@ -354,12 +367,13 @@ fn is_virtual_label(label: &str) -> bool {
         "wireguard",
         "vpn",
         "bridge",
+        "local area connection*",
     ];
     VIRTUAL.iter().any(|v| label.contains(v))
 }
 
 /// Reads an adapter's name or hardware description.
-#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn medium_from_label(label: &str) -> Option<Medium> {
     if is_virtual_label(label) {
         return None;
@@ -478,6 +492,7 @@ mod tests {
         assert_eq!(medium_from_label("Wi-Fi"), Some(Medium::WiFi));
         assert_eq!(medium_from_label("Ethernet 2"), Some(Medium::Ethernet));
         assert_eq!(medium_from_label("vEthernet (WSL)"), None);
+        assert_eq!(medium_from_label("Local Area Connection* 11"), None);
         assert_eq!(medium_from_label("Tailscale"), None);
         assert_eq!(medium_from_label("Thunderbolt Bridge"), None);
         assert_eq!(

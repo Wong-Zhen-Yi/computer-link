@@ -115,7 +115,8 @@ pub(crate) async fn open_target_route(
         tailnet_up,
         has_saved_lan,
         || async {
-            let (endpoint, conn, ticket) = client::open_lan(tailnet, target, traffic).await?;
+            let (endpoint, conn, ticket) =
+                client::open_lan(tailnet, target, traffic, route != Route::LocalWifi).await?;
             let via = crate::traffic::bound_link_label(&endpoint);
             Ok(PeerConn {
                 endpoint,
@@ -191,7 +192,8 @@ pub(crate) async fn open_routes_multi(
         tailnet_up,
         has_saved_lan,
         || async {
-            let paths: Vec<OpenedLan> = client::open_lan_multi(tailnet, target, traffic).await?;
+            let paths: Vec<OpenedLan> =
+                client::open_lan_multi(tailnet, target, traffic, route != Route::LocalWifi).await?;
             let locals: Vec<std::net::Ipv4Addr> = paths.iter().map(|p| p.local_ip).collect();
             let via = crate::traffic::lan_route_label(&locals);
             Ok(paths

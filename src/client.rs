@@ -598,8 +598,10 @@ pub(crate) async fn open_lan(
     tailnet: &quinn::Endpoint,
     target: &Located,
     traffic: Traffic,
+    allow_tailscale_refresh: bool,
 ) -> Result<(quinn::Endpoint, quinn::Connection, proto::LanTicket)> {
-    let mut opened = open_lan_paths(tailnet, target, traffic, false).await?;
+    let mut opened =
+        open_lan_paths(tailnet, target, traffic, false, allow_tailscale_refresh).await?;
     let first = opened.remove(0);
     Ok((first.endpoint, first.conn, first.ticket))
 }
@@ -612,8 +614,9 @@ pub(crate) async fn open_lan_multi(
     tailnet: &quinn::Endpoint,
     target: &Located,
     traffic: Traffic,
+    allow_tailscale_refresh: bool,
 ) -> Result<Vec<OpenedLan>> {
-    open_lan_paths(tailnet, target, traffic, true).await
+    open_lan_paths(tailnet, target, traffic, true, allow_tailscale_refresh).await
 }
 
 async fn open_lan_paths(
@@ -621,14 +624,17 @@ async fn open_lan_paths(
     target: &Located,
     traffic: Traffic,
     multipath: bool,
+    allow_tailscale_refresh: bool,
 ) -> Result<Vec<OpenedLan>> {
-    let local = lan::addresses();
+    let (local, local_media) = lan::addresses_with_media();
     anyhow::ensure!(!local.is_empty(), "this computer has no LAN address");
     let port = target.port;
     let local = &local;
+    let local_media = &local_media;
     let from_saved = |saved: SavedHost| async move {
         let conns = connect_lan_paths(
             local,
+            local_media,
             &saved.addresses,
             &saved.wired_addresses,
             &saved.wifi_addresses,
@@ -655,6 +661,7 @@ async fn open_lan_paths(
             let allow_multi = multipath && access.key.is_some();
             let conns = connect_lan_paths(
                 local,
+                local_media,
                 &pair.addresses,
                 &media.wired,
                 &media.wifi,
@@ -686,30 +693,54 @@ async fn open_lan_paths(
     let Some(saved) = &target.saved else {
         return from_fresh(pair_and_remember(tailnet, target).await?).await;
     };
-    if target.tailnet.is_none() {
+    if target.tailnet.is_none() || !allow_tailscale_refresh {
         return from_saved(saved.clone()).await;
     }
 
-    // If this computer has a wired Ethernet link up, but the saved pairing
-    // only knows a Wi-Fi (or non-wired) route, refresh the pairing once per
-    // local-Ethernet-config cooldown so a newly plugged-in cable is discovered
-    // and preferred over Wi-Fi instead of sticking to the stale Wi-Fi pairing.
-    let (local_wired, _) = lan::local_media();
-    let needs_wired_discovery = !local_wired.is_empty()
-        && !lan::has_wired_route(
+    // If this computer has a wired Ethernet link up, Tailscale sees the peer
+    // online, and the saved pairing only knows a non-wired (e.g. Wi-Fi) route,
+    // probe a fresh Tailscale pairing concurrently with the saved LAN dial so a
+    // newly connected Ethernet cable is discovered and preferred without
+    // stalling offline/LAN-only setups or swallowing `NoAnswer`.
+    let (local_wired, _) = lan::split_local_media(local, local_media);
+    let peer_online_on_tailnet = target.node.as_ref().is_none_or(|n| n.online);
+    let needs_wired_discovery = peer_online_on_tailnet
+        && !local_wired.is_empty()
+        && !lan::has_wired_route_with(
             local,
+            local_media,
             &saved.addresses,
             &saved.wired_addresses,
             &saved.wifi_addresses,
         )
         && should_probe_wired_refresh(&saved.name, &local_wired);
     if needs_wired_discovery {
-        if let Ok(fresh) = pair_and_remember(tailnet, target).await
-            && let Ok(opened) = from_fresh(fresh).await
-        {
-            return Ok(opened);
+        let (saved_res, pair_res) = tokio::join!(
+            from_saved(saved.clone()),
+            tokio::time::timeout(WIRED_DISCOVERY_TIMEOUT, pair_and_remember(tailnet, target))
+        );
+        match (saved_res, pair_res) {
+            (Ok(saved_conns), Ok(Ok(fresh))) => {
+                let has_wired = lan::has_wired_route_with(
+                    local,
+                    local_media,
+                    &fresh.0.addresses,
+                    &fresh.2.wired,
+                    &fresh.2.wifi,
+                );
+                if has_wired && let Ok(fresh_conns) = from_fresh(fresh).await {
+                    for dropped in saved_conns {
+                        close_endpoint_soon(dropped.endpoint, b"wired LAN path is preferred");
+                    }
+                    return Ok(fresh_conns);
+                }
+                return Ok(saved_conns);
+            }
+            (Ok(saved_conns), _) => return Ok(saved_conns),
+            (Err(_), Ok(Ok(fresh))) => return from_fresh(fresh).await,
+            (Err(_), Ok(Err(pair_err))) => return Err(pair_err),
+            (Err(saved_err), Err(_)) => return Err(saved_err),
         }
-        return from_saved(saved.clone()).await;
     }
 
     // The host lists every LAN address it has, so once it answers without the
@@ -732,26 +763,38 @@ async fn open_lan_paths(
 }
 
 const WIRED_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
+const WIRED_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Limits fresh Tailscale pairings triggered to detect a newly attached wired
-/// Ethernet cable to once per 5 minutes per `(peer, local_wired_ips)`. Plugging
-/// in a cable changes `local_wired_ips`, immediately bypassing the cooldown.
+/// Ethernet cable to once per 5 minutes per peer for a given `local_wired` IP
+/// set. Bounded to one entry per peer; plugging in a cable changes
+/// `local_wired` and immediately bypasses the cooldown.
 fn should_probe_wired_refresh(peer: &str, local_wired: &[Ipv4Addr]) -> bool {
     use std::sync::OnceLock;
-    type RefreshMap = HashMap<(String, Vec<Ipv4Addr>), Instant>;
+    type RefreshMap = HashMap<String, (Vec<Ipv4Addr>, Instant)>;
     static LAST: OnceLock<Mutex<RefreshMap>> = OnceLock::new();
     let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap();
-    let key = (peer.to_ascii_lowercase(), local_wired.to_vec());
+    let key = peer.to_ascii_lowercase();
     let now = Instant::now();
-    if guard
-        .get(&key)
-        .is_some_and(|at| now.duration_since(*at) < WIRED_REFRESH_COOLDOWN)
+    if let Some((prev_ips, at)) = guard.get(&key)
+        && prev_ips.as_slice() == local_wired
+        && now.duration_since(*at) < WIRED_REFRESH_COOLDOWN
     {
         return false;
     }
-    guard.insert(key, now);
+    guard.insert(key, (local_wired.to_vec(), now));
     true
+}
+
+/// Closes a superseded QUIC endpoint and gives Quinn a short background drain
+/// window so `CONNECTION_CLOSE` packets leave on the wire instead of leaving
+/// half-open connections on the host.
+fn close_endpoint_soon(endpoint: quinn::Endpoint, reason: &'static [u8]) {
+    endpoint.close(0u32.into(), reason);
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(100), endpoint.wait_idle()).await;
+    });
 }
 
 /// How long the saved LAN pairing gets before the client also pairs over
@@ -926,8 +969,10 @@ const LAN_GRACE: Duration = Duration::from_millis(250);
 /// shares, pinning `certificate`, and keeps the preferred one (wired Ethernet
 /// over Wi-Fi, then lowest round-trip time) among those that answer within
 /// [`LAN_GRACE`] of the first.
+#[allow(clippy::too_many_arguments)]
 async fn connect_lan(
     local: &[(String, Ipv4Addr, u8)],
+    local_media: &HashMap<String, (Option<crate::traffic::Medium>, bool)>,
     addresses: &[Ipv4Addr],
     remote_wired: &[Ipv4Addr],
     remote_wifi: &[Ipv4Addr],
@@ -937,6 +982,7 @@ async fn connect_lan(
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let mut kept = connect_lan_paths(
         local,
+        local_media,
         addresses,
         remote_wired,
         remote_wifi,
@@ -957,6 +1003,7 @@ async fn connect_lan(
 #[allow(clippy::too_many_arguments)]
 async fn connect_lan_paths(
     local: &[(String, Ipv4Addr, u8)],
+    local_media: &HashMap<String, (Option<crate::traffic::Medium>, bool)>,
     addresses: &[Ipv4Addr],
     remote_wired: &[Ipv4Addr],
     remote_wifi: &[Ipv4Addr],
@@ -965,7 +1012,7 @@ async fn connect_lan_paths(
     traffic: Traffic,
     multipath: bool,
 ) -> Result<Vec<(Ipv4Addr, quinn::Endpoint, quinn::Connection)>> {
-    let routes = lan::routes_ranked(local, addresses, remote_wired, remote_wifi);
+    let routes = lan::routes_ranked_with(local, local_media, addresses, remote_wired, remote_wifi);
     anyhow::ensure!(
         !routes.is_empty(),
         "no shared LAN: the host is on {}",
@@ -1033,7 +1080,7 @@ async fn connect_lan_paths(
             kept.push((mine, endpoint, conn));
         } else {
             log::info!("leaving the lower-priority LAN path from {mine} to {remote}");
-            endpoint.close(0u32.into(), b"another LAN path is preferred");
+            close_endpoint_soon(endpoint, b"another LAN path is preferred");
         }
     }
     Ok(kept)
@@ -1112,7 +1159,9 @@ async fn quickest_ranked<T: 'static, K: Ord>(
             },
         };
         let Some(result) = next else { break };
-        let (tier, outcome) = result?;
+        let Ok((tier, outcome)) = result else {
+            continue;
+        };
         if let Some(pos) = pending_tiers.iter().position(|&p| p == tier) {
             pending_tiers.swap_remove(pos);
         }
@@ -1237,9 +1286,10 @@ pub struct Probed {
 /// pairing, for when Tailscale can't reach it. With `peer`, the host's short
 /// name, also swaps "Connect over" choices with it (`routes`).
 pub async fn probe_lan(saved: &SavedHost, port: u16, peer: Option<&str>) -> Result<Probed> {
-    let local = lan::addresses();
+    let (local, local_media) = lan::addresses_with_media();
     let (endpoint, conn) = connect_lan(
         &local,
+        &local_media,
         &saved.addresses,
         &saved.wired_addresses,
         &saved.wifi_addresses,

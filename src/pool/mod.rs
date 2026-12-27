@@ -240,18 +240,81 @@ impl PoolConfig {
 
 /// Resolves a configured pool worker alias (for example `ubuntu` -> `wong2014-ms-7d14`)
 /// to its Tailscale/saved device name, when the alias differs from the device name.
+///
+/// Reads only the pool config JSON (never probing `/mnt/room-pc` or other
+/// network mounts), so calling it from async handlers never blocks on a stale mount.
 pub(crate) fn resolve_worker_device(query: &str) -> Option<String> {
     let q = query.trim();
     if q.is_empty() {
         return None;
     }
-    let cfg = PoolConfig::load().ok()?;
+    let cfg = load_workers_only()?;
     let worker = cfg.find_worker(q)?;
     if worker.device.eq_ignore_ascii_case(q) {
         None
     } else {
         Some(worker.device)
     }
+}
+
+fn load_workers_only() -> Option<PoolConfig> {
+    let path = PoolConfig::config_path().ok()?;
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(cfg) = serde_json::from_str::<PoolConfig>(&text)
+    {
+        return Some(cfg);
+    }
+    let legacy = home_dir()?
+        .join(".config")
+        .join("render-offload")
+        .join("workers.json");
+    let text = std::fs::read_to_string(legacy).ok()?;
+    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let excluded: Vec<String> = raw
+        .get("excluded")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut workers = Vec::new();
+    if let Some(map) = raw.get("workers").and_then(|v| v.as_object()) {
+        for (name, val) in map {
+            if val.get("kind").and_then(|v| v.as_str()) == Some("local") {
+                continue;
+            }
+            let device = val
+                .get("device")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name)
+                .to_owned();
+            let os = val
+                .get("os")
+                .and_then(|v| v.as_str())
+                .unwrap_or("windows")
+                .to_owned();
+            workers.push(WorkerConfig {
+                name: name.clone(),
+                device,
+                os,
+                cpu_slots: 2,
+                gpu_slots: 1,
+                uses_worker_script: val.get("worker_script").is_some(),
+                enabled: true,
+            });
+        }
+    }
+    Some(PoolConfig {
+        version: 1,
+        default_via: "auto".to_owned(),
+        remote_staging_root: "cl-renders".to_owned(),
+        local_min_free_mib: 5120,
+        mount_local: None,
+        excluded,
+        workers,
+    })
 }
 
 fn detect_local_mount() -> Option<String> {
@@ -645,7 +708,11 @@ fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatu
         .iter()
         .map(|j| format!("{}({}/{}, owner={})", j.job, j.kind, j.lane, j.owner))
         .collect();
-    let busy = gs.heavy_lock_held || !gs.running.is_empty();
+    let is_cpu_lane = |lane: &str| lane.to_ascii_lowercase().starts_with("cpu");
+    let cpu_slots_used = gs.running.iter().filter(|j| is_cpu_lane(&j.lane)).count();
+    let cpu_slots_total = worker.cpu_slots.max(1);
+    let cpu_busy = cpu_slots_used >= cpu_slots_total;
+    let busy = gs.heavy_lock_held || gs.running.iter().any(|j| !is_cpu_lane(&j.lane));
     NodeStatus {
         name: worker.name.clone(),
         device: worker.device.clone(),
@@ -659,9 +726,9 @@ fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatu
         ram_total_mib: gs.ram_total_mib,
         ram_free_mib: gs.ram_free_mib,
         busy,
-        cpu_busy: busy,
-        cpu_slots_used: gs.running.len(),
-        cpu_slots_total: worker.cpu_slots,
+        cpu_busy,
+        cpu_slots_used,
+        cpu_slots_total,
         queued_jobs: gs.waiting.len(),
         active_jobs,
         gpu_name: gs.gpu_name.clone(),
@@ -1821,11 +1888,41 @@ mod tests {
     }
 
     #[test]
-    fn node_from_guard_carries_cpu_count() {
-        let w = worker("room-pc", "room-pc");
-        let snap = guard::local_snapshot();
+    fn node_from_guard_carries_cpu_count_and_separates_cpu_from_heavy_lanes() {
+        let mut w = worker("room-pc", "room-pc");
+        w.cpu_slots = 2;
+        let mut snap = guard::local_snapshot();
         assert!(snap.cpu_count >= 1);
+        snap.heavy_lock_held = false;
+        snap.running = vec![guard::ManagedJobInfo {
+            run_id: "cpu-1".into(),
+            job: "build".into(),
+            owner: "test".into(),
+            priority: 50,
+            kind: "build".into(),
+            lane: "cpu0".into(),
+            status: "running".into(),
+            pid: 1,
+            pgid: 1,
+            rss_mib: 512,
+            reserved_ram_mib: 1024,
+            reserved_vram_mib: 0,
+            memory_limit_mib: None,
+            managed_by_pool: true,
+            whole_gpu: false,
+            started_ms: None,
+        }];
         let node = node_from_guard(&w, snap.clone());
         assert_eq!(node.cpu_count, snap.cpu_count);
+        assert_eq!(node.cpu_slots_used, 1);
+        assert_eq!(node.cpu_slots_total, 2);
+        assert!(
+            !node.cpu_busy,
+            "one CPU job on a 2-slot worker leaves a slot free"
+        );
+        assert!(
+            !node.busy,
+            "a CPU-lane job should not mark the heavy/GPU lane busy"
+        );
     }
 }

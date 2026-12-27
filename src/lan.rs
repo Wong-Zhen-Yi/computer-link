@@ -116,11 +116,20 @@ pub(crate) fn local_address_rank(ip: Ipv4Addr, medium: Option<Medium>, is_virtua
     }
 }
 
+pub(crate) type LocalAddresses = Vec<(String, Ipv4Addr, u8)>;
+pub(crate) type InterfaceMedia = HashMap<String, (Option<Medium>, bool)>;
+
 /// This computer's LAN addresses with their prefix lengths, ordered so wired
 /// Ethernet interfaces come before Wi-Fi and virtual adapters come last.
-pub fn addresses() -> Vec<(String, Ipv4Addr, u8)> {
+pub fn addresses() -> LocalAddresses {
+    addresses_with_media().0
+}
+
+/// Like [`addresses`], also returning the classified interface media map so
+/// callers that rank multiple peer address lists only query OS interfaces once.
+pub(crate) fn addresses_with_media() -> (LocalAddresses, InterfaceMedia) {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     };
     let raw: Vec<_> = interfaces
         .into_iter()
@@ -133,7 +142,8 @@ pub fn addresses() -> Vec<(String, Ipv4Addr, u8)> {
         .collect();
     let names: Vec<&str> = raw.iter().map(|(n, _, _)| n.as_str()).collect();
     let media = traffic::classify_interfaces(&names);
-    sort_and_dedup_addresses(raw, &media)
+    let sorted = sort_and_dedup_addresses(raw, &media);
+    (sorted, media)
 }
 
 fn sort_and_dedup_addresses(
@@ -153,15 +163,20 @@ fn sort_and_dedup_addresses(
 /// lists so peers can prefer wired Ethernet addresses over Wi-Fi ones even
 /// when both share the same subnet.
 pub fn local_media() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
-    let addrs = addresses();
-    let names: Vec<&str> = addrs.iter().map(|(n, _, _)| n.as_str()).collect();
-    let media = traffic::classify_interfaces(&names);
+    let (addrs, media) = addresses_with_media();
+    split_local_media(&addrs, &media)
+}
+
+pub(crate) fn split_local_media(
+    addrs: &[(String, Ipv4Addr, u8)],
+    media: &HashMap<String, (Option<Medium>, bool)>,
+) -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
     let mut wired = Vec::new();
     let mut wifi = Vec::new();
     for (name, ip, _) in addrs {
-        match media.get(&name).copied().unwrap_or((None, false)) {
-            (Some(Medium::Ethernet), false) => wired.push(ip),
-            (Some(Medium::WiFi), false) => wifi.push(ip),
+        match media.get(name).copied().unwrap_or((None, false)) {
+            (Some(Medium::Ethernet), false) => wired.push(*ip),
+            (Some(Medium::WiFi), false) => wifi.push(*ip),
             _ => {}
         }
     }
@@ -296,13 +311,14 @@ pub(crate) fn routes_ranked_with(
 
 /// Returns whether this computer currently has a wired Ethernet LAN route to
 /// `host`.
-pub fn has_wired_route(
+pub(crate) fn has_wired_route_with(
     local: &[(String, Ipv4Addr, u8)],
+    media: &HashMap<String, (Option<Medium>, bool)>,
     host: &[Ipv4Addr],
     remote_wired: &[Ipv4Addr],
     remote_wifi: &[Ipv4Addr],
 ) -> bool {
-    routes_ranked(local, host, remote_wired, remote_wifi)
+    routes_ranked_with(local, media, host, remote_wired, remote_wifi)
         .first()
         .is_some_and(|r| r.tier <= WIRED_MAX_TIER)
 }
