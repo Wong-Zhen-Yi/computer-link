@@ -964,6 +964,22 @@ mod tests {
     }
 
     #[test]
+    fn a_command_or_a_script_file_says_what_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.ps1");
+        std::fs::write(&script, "\u{feff}Get-Date").unwrap();
+        assert_eq!(
+            command_or_script(None, Some(&script), None).unwrap(),
+            ("Get-Date".to_owned(), Some("powershell".to_owned()))
+        );
+        assert!(command_or_script(None, None, None).is_err());
+        assert!(command_or_script(Some("dir".into()), Some(&script), None).is_err());
+        let unknown = dir.path().join("check.txt");
+        std::fs::write(&unknown, "dir").unwrap();
+        assert!(command_or_script(None, Some(&unknown), None).is_err());
+    }
+
+    #[test]
     fn long_output_keeps_its_start_and_end() {
         let mut kept = Captured::default();
         kept.push(&[b'a'; OUTPUT_HEAD]);

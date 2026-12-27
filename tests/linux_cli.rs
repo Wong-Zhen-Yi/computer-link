@@ -93,10 +93,12 @@ fn mcp_answers_over_stdio() {
         .iter()
         .find(|tool| tool["name"] == "run_command")
         .unwrap();
+    // Either `command` or `script_file` says what to run.
     assert_eq!(
         command["inputSchema"]["required"],
-        serde_json::json!(["device", "command"])
+        serde_json::json!(["device"])
     );
+    assert!(command["inputSchema"]["properties"]["script_file"].is_object());
     let monitors = tools
         .iter()
         .find(|tool| tool["name"] == "list_monitors")
