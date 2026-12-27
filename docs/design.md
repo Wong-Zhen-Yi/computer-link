@@ -185,9 +185,18 @@ to sample capture intervals without recording screen contents.
   key with the host's addresses, certificate and an `enabled` toggle (`lan::saved`,
   defaulting to `true`). `Route::Auto` is the default, preferring local
   Wi-Fi/Ethernet on a shared subnet over Tailscale. When a saved pairing exists,
-  `open_lan_paths` tries it directly first without touching Tailscale and
-  re-pairs over Tailscale only if the saved address does not answer (for
-  example, after a DHCP IP change). Connections that succeed over Tailscale
+  `open_lan_paths` tries it alone for 250 ms (`LAN_HEAD_START`), or until it
+  fails, without touching Tailscale. If the saved address hasn't answered by
+  then (for example, after a DHCP IP change), it also pairs over Tailscale while
+  the saved attempt goes on, and keeps whichever LAN connection opens first
+  (`race_lan`). Dropping the other attempt closes it. If the fresh pairing shows
+  that the host no longer has the saved address or certificate, the saved attempt
+  isn't waited for. Once the host has been asked to pair, the viewer always
+  receives and saves the answer, even when the saved attempt wins, because the
+  host replaces its oldest key each time. The Tailscale session itself isn't
+  raced: it starts only after both LAN attempts fail. If pairing got no answer
+  from the host's Tailscale address (`NoAnswer`), `peer` reports that instead of
+  dialing the same address again. Connections that succeed over Tailscale
   also opportunistically save or refresh the LAN pairing in the background
   (preserving a user's disabled toggle), and choosing **Local Wi-Fi (no
   Tailscale)** under **Connect over** pairs immediately over Tailscale and

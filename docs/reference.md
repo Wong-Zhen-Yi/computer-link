@@ -1262,7 +1262,7 @@ Tailscale), the viewer saves the host's LAN addresses, certificate and LAN key
 on Linux). By default (**Auto**), connections prefer the direct local Wi-Fi or
 Ethernet path on the same subnet over Tailscale, using the saved pairing
 directly without touching Tailscale and re-pairing over Tailscale only if the
-host's LAN address changes. If Tailscale later can't reach the host (one of the
+host's saved LAN address doesn't answer within a quarter of a second. If Tailscale later can't reach the host (one of the
 computers lost its internet connection, or Tailscale isn't running), the viewer
 connects over the LAN with that saved pairing instead. Pick **Tailscale only**
 under **Connect over** for a computer to disable its saved local pairing and

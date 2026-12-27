@@ -3,7 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -351,6 +352,7 @@ async fn reconnect(opts: Options, viewer: proto::Viewer) -> Result<Connected> {
 
 /// Where a host can be reached: over Tailscale, through a saved LAN pairing,
 /// or both.
+#[derive(Clone)]
 pub(crate) struct Located {
     /// The host's Tailscale address, when Tailscale knows it.
     pub tailnet: Option<SocketAddr>,
@@ -453,13 +455,25 @@ pub(crate) async fn resolve(
     Ok((SocketAddr::new(ip, port), Some(node.clone())))
 }
 
+/// Why [`open`] failed when nothing at the address answered.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NoAnswer(pub SocketAddr);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no answer from {}; is `cl host` running there?", self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
 pub(crate) async fn open(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
 ) -> Result<quinn::Connection> {
     let connecting = endpoint.connect(addr, net::CERT_NAME)?;
     match tokio::time::timeout(Duration::from_secs(5), connecting).await {
-        Err(_) => bail!("no answer from {addr}; is `cl host` running there?"),
+        Err(_) => Err(NoAnswer(addr).into()),
         Ok(Err(quinn::ConnectionError::ConnectionClosed(c)))
             if c.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED =>
         {
@@ -554,10 +568,10 @@ pub(crate) struct OpenedLan {
 /// too, so callers can wait for it to close cleanly, and the ticket or saved
 /// key to redeem on the connection.
 ///
-/// Pairs over Tailscale for a fresh ticket and saves the pairing. When
-/// Tailscale can't reach the host (either computer lost its internet
-/// connection), uses the pairing saved last time instead, so the LAN keeps
-/// working without Tailscale.
+/// Tries the pairing saved last time first, so the LAN keeps working without
+/// Tailscale. If it hasn't answered within [`LAN_HEAD_START`], also pairs over
+/// Tailscale for a fresh ticket and the host's current addresses, and uses
+/// whichever LAN connection opens first ([`race_lan`]).
 pub(crate) async fn open_lan(
     tailnet: &quinn::Endpoint,
     target: &Located,
@@ -615,23 +629,7 @@ async fn open_lan_paths(
                 .collect::<Vec<_>>(),
         )
     };
-    let paired = || async {
-        let addr = target.tailnet()?;
-        let (pair, access) = pair_lan(tailnet, addr).await?;
-        if let Some(saved) = build_saved_host(
-            target.name(&access.name),
-            target
-                .node
-                .as_ref()
-                .map(|n| n.dns().to_string())
-                .unwrap_or_default(),
-            addr.ip(),
-            &pair,
-            &access,
-        ) && let Err(e) = saved::remember_host(saved)
-        {
-            log::warn!("could not save the LAN pairing: {e:#}");
-        }
+    let from_fresh = |(pair, access): (proto::LanPair, proto::LanAccess)| async move {
         let allow_multi = multipath && access.key.is_some();
         let conns = connect_lan_paths(
             local,
@@ -661,20 +659,127 @@ async fn open_lan_paths(
         anyhow::Ok(out)
     };
 
-    // Prefer the saved LAN pairing first so devices on the same Wi-Fi connect
-    // directly without touching Tailscale. If the saved pairing does not answer
-    // (for example, the host's DHCP address changed), re-pair over Tailscale.
-    match &target.saved {
-        None => paired().await,
-        Some(saved) => match from_saved(saved.clone()).await {
-            Ok(opened) => Ok(opened),
-            Err(e) if target.tailnet.is_some() => {
-                log::info!("the saved LAN pairing did not answer ({e:#}); pairing over Tailscale");
-                paired().await
-            }
-            Err(e) => Err(e),
-        },
+    let Some(saved) = &target.saved else {
+        return from_fresh(pair_and_remember(tailnet, target).await?).await;
+    };
+    if target.tailnet.is_none() {
+        return from_saved(saved.clone()).await;
     }
+    // The host lists every LAN address it has, so once it answers without the
+    // ones being tried, or with another certificate, the saved pairing can't.
+    let superseded = |(pair, _): &(proto::LanPair, proto::LanAccess)| {
+        pair.certificate != saved.certificate
+            || !lan::routes(local, &saved.addresses)
+                .iter()
+                .any(|(_, theirs)| pair.addresses.contains(theirs))
+    };
+    race_lan(
+        from_saved(saved.clone()),
+        LAN_HEAD_START,
+        pair_and_remember(tailnet, target),
+        superseded,
+        from_fresh,
+    )
+    .await
+}
+
+/// How long the saved LAN pairing gets before the client also pairs over
+/// Tailscale. A LAN handshake takes two round trips, and [`LAN_GRACE`] can
+/// follow it, so a working LAN connects without any pairing traffic.
+const LAN_HEAD_START: Duration = Duration::from_millis(250);
+
+/// Tries the `saved` LAN pairing alone for `head_start`, then alongside
+/// `pair` and `dial`, and returns the first LAN connection to open. Dropping
+/// the other attempt closes whatever it had opened. A failure on one side
+/// waits for the other, unless the new pairing shows the saved one is
+/// `superseded`. When both fail, returns why pairing did.
+async fn race_lan<T, P, Dial>(
+    saved: impl Future<Output = Result<T>>,
+    head_start: Duration,
+    pair: impl Future<Output = Result<P>>,
+    superseded: impl Fn(&P) -> bool,
+    dial: impl FnOnce(P) -> Dial,
+) -> Result<T>
+where
+    Dial: Future<Output = Result<T>>,
+{
+    let mut saved = pin!(saved);
+    let mut saved_failed = match tokio::time::timeout(head_start, &mut saved).await {
+        Ok(Ok(opened)) => return Ok(opened),
+        Ok(Err(e)) => {
+            log::info!("the saved LAN pairing did not answer ({e:#}); pairing over Tailscale");
+            true
+        }
+        Err(_) => {
+            log::info!("the saved LAN pairing has not answered yet; also pairing over Tailscale");
+            false
+        }
+    };
+    let saved_is_old = AtomicBool::new(false);
+    let mut fresh = pin!(async {
+        let paired = pair.await?;
+        saved_is_old.store(superseded(&paired), Ordering::Relaxed);
+        dial(paired).await
+    });
+    loop {
+        tokio::select! {
+            biased;
+            opened = &mut saved, if !saved_failed => match opened {
+                Ok(opened) => return Ok(opened),
+                Err(e) => {
+                    log::info!("the saved LAN pairing did not answer ({e:#})");
+                    saved_failed = true;
+                }
+            },
+            opened = &mut fresh => match opened {
+                Err(e) if !saved_failed && !saved_is_old.load(Ordering::Relaxed) => {
+                    return saved.await.map_err(|saved| {
+                        log::info!("the saved LAN pairing did not answer ({saved:#})");
+                        e
+                    });
+                }
+                opened => return opened,
+            },
+        }
+    }
+}
+
+/// Pairs over Tailscale and saves the pairing for next time.
+///
+/// Dropping this before the host is asked abandons it. After that it finishes
+/// in the background: the host has already issued a new key and keeps only the
+/// last few per device, so losing its answers would wear out the saved one.
+async fn pair_and_remember(
+    tailnet: &quinn::Endpoint,
+    target: &Located,
+) -> Result<(proto::LanPair, proto::LanAccess)> {
+    let addr = target.tailnet()?;
+    let conn = open_to_pair(tailnet, addr).await?;
+    let target = target.clone();
+    tokio::spawn(async move {
+        let (pair, access) = ask_to_pair(conn).await?;
+        let dns = target.node.as_ref().map(|n| n.dns().to_string());
+        let name = target.name(&access.name);
+        if let Some(host) =
+            build_saved_host(name, dns.unwrap_or_default(), addr.ip(), &pair, &access)
+        {
+            let known = target.saved.is_some();
+            let save = tokio::task::spawn_blocking(move || {
+                if known {
+                    // Keeps the user's choice if they turn the pairing off meanwhile.
+                    saved::refresh_host(host)
+                } else {
+                    saved::remember_host(host)
+                }
+            });
+            if let Err(e) = save.await.context("saving LAN pairing panicked")? {
+                log::warn!("could not save the LAN pairing: {e:#}");
+            }
+        }
+        anyhow::Ok((pair, access))
+    })
+    .await
+    .context("LAN pairing stopped")?
 }
 
 fn build_saved_host(
@@ -911,9 +1016,16 @@ async fn pair_lan(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
 ) -> Result<(proto::LanPair, proto::LanAccess)> {
-    let conn = open(endpoint, addr)
+    ask_to_pair(open_to_pair(endpoint, addr).await?).await
+}
+
+async fn open_to_pair(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<quinn::Connection> {
+    open(endpoint, addr)
         .await
-        .context("LAN pairing over Tailscale failed")?;
+        .context("LAN pairing over Tailscale failed")
+}
+
+async fn ask_to_pair(conn: quinn::Connection) -> Result<(proto::LanPair, proto::LanAccess)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
@@ -4353,6 +4465,148 @@ mod tests {
         server_conn.close(0u32.into(), b"desktop session ended");
         let _ = conn.closed().await;
         assert_eq!(taken_over_reason(&conn), None);
+        Ok(())
+    }
+
+    /// A saved LAN address that is never heard from.
+    async fn silent() -> Result<&'static str> {
+        std::future::pending().await
+    }
+
+    #[tokio::test]
+    async fn saved_lan_that_answers_never_pairs_over_tailscale() {
+        let got = race_lan(
+            async { Ok("saved") },
+            LAN_HEAD_START,
+            async { panic!("paired although the saved LAN answered") },
+            |_: &()| false,
+            |_| async { Ok("fresh") },
+        )
+        .await;
+        assert_eq!(got.unwrap(), "saved");
+    }
+
+    #[tokio::test]
+    async fn fresh_pairing_wins_while_the_saved_address_is_silent() {
+        for moved in [false, true] {
+            let got = race_lan(
+                silent(),
+                Duration::ZERO,
+                async { Ok("pairing") },
+                |_| moved,
+                |paired| async move { Ok(paired) },
+            )
+            .await;
+            assert_eq!(got.unwrap(), "pairing");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_lan_that_fails_at_once_does_not_wait_for_the_head_start() {
+        let got = race_lan(
+            async { bail!("another certificate") },
+            Duration::MAX,
+            async { Ok(()) },
+            |_| false,
+            |_| async { Ok("fresh") },
+        )
+        .await;
+        assert_eq!(got.unwrap(), "fresh");
+    }
+
+    #[tokio::test]
+    async fn slow_saved_lan_still_wins_when_the_fresh_pairing_fails() {
+        // Fails before the host answers, then after.
+        for reachable in [false, true] {
+            let (failed, wait) = tokio::sync::oneshot::channel::<()>();
+            let got = race_lan(
+                async {
+                    let _ = wait.await;
+                    Ok("saved")
+                },
+                Duration::ZERO,
+                async {
+                    ensure!(reachable, "Tailscale is down");
+                    Ok(failed)
+                },
+                |_| false,
+                |failed| async move {
+                    std::mem::drop(failed);
+                    bail!("no answer")
+                },
+            )
+            .await;
+            assert_eq!(got.unwrap(), "saved");
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_saved_address_is_not_waited_for() {
+        let got = race_lan(
+            silent(),
+            Duration::ZERO,
+            async { Ok(()) },
+            |_| true,
+            |_| async { bail!("no shared LAN") },
+        )
+        .await;
+        assert_eq!(got.unwrap_err().to_string(), "no shared LAN");
+    }
+
+    #[tokio::test]
+    async fn pairing_failure_is_reported_when_both_lan_attempts_fail() {
+        let got = race_lan::<&str, (), _>(
+            async {
+                tokio::task::yield_now().await;
+                bail!("saved address is silent")
+            },
+            Duration::ZERO,
+            async { bail!("Tailscale is down") },
+            |_| false,
+            |_| silent(),
+        )
+        .await;
+        assert_eq!(got.unwrap_err().to_string(), "Tailscale is down");
+    }
+
+    /// The host replaces its oldest key when it answers, so an answer nobody
+    /// waits for any more still has to be received and saved.
+    #[tokio::test]
+    async fn pairing_the_host_was_asked_for_finishes_after_losing_the_race() -> Result<()> {
+        let (server, certificate) = net::test_server("127.0.0.1:0".parse()?)?;
+        let addr = server.local_addr()?;
+        let (asked, was_asked) = tokio::sync::oneshot::channel();
+        let (abandoned, was_abandoned) = tokio::sync::oneshot::channel::<()>();
+        let host = tokio::spawn(async move {
+            let conn = server.accept().await.context("no client")?.await?;
+            let (mut send, mut recv) = conn.accept_bi().await?;
+            proto::read_hello(&mut recv).await?.context("no hello")?;
+            let _ = asked.send(());
+            let _ = was_abandoned.await;
+            let pair = proto::LanPair {
+                addresses: Vec::new(),
+                certificate: certificate.to_vec(),
+                ticket: Default::default(),
+            };
+            // No key, so the viewer writes nothing to this user's settings.
+            let access = proto::LanAccess::default();
+            proto::write_msg_with(&mut send, &Reply::LanPair(pair), &access).await?;
+            anyhow::Ok(conn.closed().await)
+        });
+        let endpoint = net::client()?;
+        let target = Located {
+            tailnet: Some(addr),
+            node: None,
+            saved: None,
+            port: addr.port(),
+        };
+        tokio::select! {
+            _ = pair_and_remember(&endpoint, &target) => bail!("the host has not answered yet"),
+            asked = was_asked => asked?,
+        }
+        let _ = abandoned.send(());
+        let closed = tokio::time::timeout(Duration::from_secs(5), host).await???;
+        assert!(closed.to_string().contains("LAN pairing done"), "{closed}");
         Ok(())
     }
 
