@@ -1205,6 +1205,39 @@ fn wanted_mount(mount: &Mount) -> bool {
         || path.starts_with("/run"))
 }
 
+/// Filters `/proc/mounts` entries and keeps one canonical mount per backing
+/// block device (preferring `/` and otherwise the shortest mount path), so
+/// bind mounts of the same partition are not shown twice.
+#[cfg(any(target_os = "linux", test))]
+fn select_mounts(mounts: Vec<Mount>) -> Vec<Mount> {
+    let mut by_device: std::collections::HashMap<String, Mount> = std::collections::HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for mount in mounts {
+        if !wanted_mount(&mount) {
+            continue;
+        }
+        let key = mount.device.clone();
+        match by_device.get(&key) {
+            None => {
+                order.push(key.clone());
+                by_device.insert(key, mount);
+            }
+            Some(existing) => {
+                fn rank(m: &str) -> (bool, usize, &str) {
+                    (m != "/", m.len(), m)
+                }
+                if rank(&mount.mount) < rank(&existing.mount) {
+                    by_device.insert(key, mount);
+                }
+            }
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| by_device.remove(&key))
+        .collect()
+}
+
 /// `nvme0n1p2` to `nvme0n1`, and `sda1` to `sda`.
 #[cfg(any(target_os = "linux", test))]
 fn disk_of(device: &str) -> Option<String> {
@@ -1564,13 +1597,12 @@ fn uptime() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::HashSet;
     use std::fs;
     use std::path::{Path, PathBuf};
 
     use super::{
         Drive, Fan, Gpu, MIN_DRIVE, RaplSample, disk_of, finish_drives, parse_meminfo,
-        parse_mounts, parse_net_dev, percent, rapl_kind, wanted_mount,
+        parse_mounts, parse_net_dev, percent, rapl_kind, select_mounts,
     };
 
     pub(super) fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
@@ -1724,11 +1756,7 @@ mod linux {
         let text = fs::read_to_string("/proc/mounts").unwrap_or_default();
         let temps = disk_temps();
         let mut drives = Vec::new();
-        let mut seen = HashSet::new();
-        for mount in parse_mounts(&text) {
-            if !wanted_mount(&mount) || !seen.insert(mount.mount.clone()) {
-                continue;
-            }
+        for mount in select_mounts(parse_mounts(&text)) {
             let Some((used, total)) = usage(&mount.mount) else {
                 continue;
             };
@@ -2750,6 +2778,27 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
         let _ = sampler.sample();
         assert_eq!(sampler.rapl.len(), 1);
         assert_eq!(sampler.rapl[0].energy, 1_000);
+    }
+
+    #[test]
+    fn select_mounts_deduplicates_bind_mounts_to_shortest_path() {
+        let mounts = parse_mounts(
+            "/dev/nvme0n1p2 / ext4 rw 0 0\n\
+             /dev/sda1 /home/user/snap/steam/common/.local/share/Steam/steamapps ext4 rw 0 0\n\
+             /dev/sda1 /mnt/sata-ssd ext4 rw 0 0\n\
+             /dev/nvme0n1p2 /var/snap/firefox ext4 rw 0 0\n",
+        );
+        let selected: Vec<_> = select_mounts(mounts)
+            .into_iter()
+            .map(|m| (m.device, m.mount))
+            .collect();
+        assert_eq!(
+            selected,
+            vec![
+                ("/dev/nvme0n1p2".to_owned(), "/".to_owned()),
+                ("/dev/sda1".to_owned(), "/mnt/sata-ssd".to_owned()),
+            ]
+        );
     }
 
     #[cfg(target_os = "macos")]

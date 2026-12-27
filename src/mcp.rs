@@ -170,6 +170,9 @@ fn run() -> Result<()> {
             send(&out, &reply);
         }
     }
+    for (_, cancel) in lock(&running).drain() {
+        let _ = cancel.send(());
+    }
     if let Some(rt) = runtime {
         rt.block_on(computer_use::end());
         rt.shutdown_timeout(Duration::from_millis(200));

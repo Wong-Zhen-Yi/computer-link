@@ -546,6 +546,27 @@ pub fn segmented<T: PartialEq + Copy>(
     segmented_options(ui, value, group, &items);
 }
 
+/// Width needed to render `options` on a single row without wrapping.
+pub fn segmented_options_width<T>(ui: &Ui, options: &[Segment<'_, T>]) -> f32 {
+    let font = theme::regular(12.5);
+    let badge_font = theme::mono(10.5);
+    let inner: f32 = options
+        .iter()
+        .map(|option| {
+            let label_w = text_width(ui, option.label, font.clone()).ceil();
+            let badge_w = option
+                .badge
+                .map(|(text, _, _)| {
+                    (text_width(ui, text, badge_font.clone()).ceil() + 10.0).max(16.0)
+                })
+                .unwrap_or(0.0);
+            let extra = if badge_w > 0.0 { badge_w + 6.0 } else { 0.0 };
+            label_w + extra + 22.0
+        })
+        .sum();
+    inner + 4.0
+}
+
 /// A row of mutually exclusive choices where individual options may be disabled.
 /// Wraps into multiple rows when the options are wider than `ui.available_width()`.
 pub fn segmented_options<T: PartialEq + Copy>(
@@ -877,7 +898,8 @@ pub fn dialog<R>(
                 })
                 .inner
         });
-    let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let escape = !egui::Popup::is_any_open(ctx)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let close = response.should_close() || escape;
     (response.inner, close)
 }

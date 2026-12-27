@@ -731,11 +731,11 @@ fn call_row(ui: &mut Ui, entry: &Entry, now: u64, open: bool) -> bool {
             child.add(Spinner::default().color(theme::ACCENT));
         }
         AgentOutcome::Done { .. } => {
-            painter.text(
-                status,
-                Align2::CENTER_CENTER,
-                "✓",
-                small.clone(),
+            // The UI font has no ✓ on Windows; paint the vector check icon instead.
+            widgets::paint_icon(
+                &painter,
+                Rect::from_center_size(status, vec2(12.0, 12.0)),
+                widgets::Icon::Check,
                 theme::GREEN,
             );
         }
@@ -924,25 +924,31 @@ fn describe(entry: &Entry) -> String {
     text
 }
 
+/// Collapses newlines and control whitespace so single-line row previews never
+/// show missing-glyph boxes for `\n` or `\t`.
+fn compact_inline(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// The arguments' values without the ones the row already shows.
 fn arguments_summary(arguments: &str) -> String {
     let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(arguments) else {
-        return arguments.to_owned();
+        return compact_inline(arguments);
     };
     let values: Vec<String> = fields
         .iter()
         .filter(|(name, _)| !matches!(name.as_str(), "device" | "port" | "via"))
         .map(|(_, value)| match value {
-            serde_json::Value::String(text) => text.clone(),
+            serde_json::Value::String(text) => compact_inline(text),
             serde_json::Value::Array(items) => items
                 .iter()
                 .map(|item| {
                     item.as_str()
-                        .map_or_else(|| item.to_string(), str::to_owned)
+                        .map_or_else(|| compact_inline(&item.to_string()), compact_inline)
                 })
                 .collect::<Vec<_>>()
                 .join(", "),
-            other => other.to_string(),
+            other => compact_inline(&other.to_string()),
         })
         .collect();
     values.join(" · ")
@@ -1053,6 +1059,10 @@ mod tests {
         assert_eq!(
             arguments_summary(r#"{"device":"pc","paths":["a","b"],"to":"C:/x","port":1}"#),
             "a, b · C:/x"
+        );
+        assert_eq!(
+            arguments_summary(r#"{"device":"pc","command":"echo hi\n\tprintf ok\r\n"}"#),
+            "echo hi printf ok"
         );
         assert_eq!(arguments_summary("not json…"), "not json…");
         assert_eq!(agent_name("claude-code 2.1"), "Claude Code");

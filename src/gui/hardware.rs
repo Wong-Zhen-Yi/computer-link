@@ -561,6 +561,8 @@ fn headline_with_inline_fans(
 
                 ui.scope(|ui| {
                     ui.spacing_mut().slider_width = 62.0;
+                    ui.visuals_mut().widgets.inactive.bg_fill = theme::LINE_STRONG;
+                    ui.visuals_mut().slider_trailing_fill = true;
                     let response = ui
                         .add_enabled(
                             !controls.busy,
@@ -778,6 +780,8 @@ fn fan_control_row(
         let slider_w = (ui.available_width() - max_reserve).max(40.0);
         ui.scope(|ui| {
             ui.spacing_mut().slider_width = slider_w;
+            ui.visuals_mut().widgets.inactive.bg_fill = theme::LINE_STRONG;
+            ui.visuals_mut().slider_trailing_fill = true;
             let response = ui.add_enabled(
                 !controls.busy,
                 egui::Slider::new(&mut value, 0..=100)
@@ -1255,7 +1259,7 @@ fn gpu_block(
 
 /// The full mount, which the row truncates, plus the disk name when there is one.
 fn drive_tip(drive: &Drive) -> String {
-    if drive.disk.is_empty() {
+    if drive.disk.is_empty() || drive.disk.eq_ignore_ascii_case(&drive.mount) {
         drive.mount.clone()
     } else {
         format!("{}\n{}", drive.mount, drive.disk)
@@ -1269,7 +1273,7 @@ fn drive_block(ui: &mut Ui, drive: &Drive) {
         .map(|c| heat_color(c, DRIVE_HOT))
         .unwrap_or(theme::FAINT);
     headline(ui, &drive.mount, &right, color).on_hover_text(drive_tip(drive));
-    let disk = if drive.disk.is_empty() {
+    let disk = if drive.disk.is_empty() || drive.disk.eq_ignore_ascii_case(&drive.mount) {
         String::new()
     } else {
         format!(" · {}", drive.disk)
