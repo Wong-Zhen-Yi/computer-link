@@ -115,40 +115,82 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
             Err(_) => None,
         };
     }
+    let stdout_text = stdout.text();
     let stderr_text = powershell::plain_errors(&stderr.text());
-    let nothing_found = remote.powershell
-        && status.is_some_and(|s| s.code() == Some(1))
-        && stderr_text.trim().is_empty();
+    let ps_outcome = if remote.powershell {
+        powershell_outcome(
+            status.and_then(|s| s.code()),
+            &stdout_text,
+            &stderr_text,
+            stderr.truncated(),
+        )
+    } else {
+        None
+    };
     let mut answer = json!({
         "exit_code": status.and_then(|s| s.code()),
-        "stdout": stdout.text(),
+        "stdout": stdout_text,
         "stdout_truncated": stdout.truncated(),
         "stderr_truncated": stderr.truncated(),
     });
-    let hint = match status {
-        Some(_) if nothing_found => Some(
-            "PowerShell ends with 1 when its last command found nothing or reported failure, even \
-             if that was silenced. It wrote no error, so judge by stdout."
-                .to_owned(),
-        ),
-        Some(status) => remote.hint(status, &stderr_text),
-        None => {
+    let (failed, hint) = match (status, ps_outcome) {
+        (Some(_), Some(outcome)) => (outcome.failed, outcome.hint.map(str::to_owned)),
+        (Some(status), None) => (!status.success(), remote.hint(status, &stderr_text)),
+        (None, _) => {
             answer["timed_out"] = true.into();
-            Some(format!(
-                "SSH timed out after {timeout} s. The remote command may still be running: check on it \
-                 before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT}), or \
-                 pool_submit for long work."
-            ))
+            (
+                true,
+                Some(format!(
+                    "SSH timed out after {timeout} s. The remote command may still be running: check on it \
+                     before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT}), or \
+                     pool_submit for long work."
+                )),
+            )
         }
     };
     answer["stderr"] = stderr_text.into();
     if let Some(hint) = hint {
         answer["hint"] = hint.into();
     }
-    Reply::json(
-        &answer,
-        !nothing_found && !status.is_some_and(|s| s.success()),
-    )
+    Reply::json(&answer, failed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct PowerShellOutcome {
+    failed: bool,
+    hint: Option<&'static str>,
+}
+
+/// Interprets a PowerShell exit code 1 with an empty, untruncated error stream.
+/// When stdout has output, this commonly comes from a silenced cmdlet miss at
+/// the end of a query; when stdout is also empty, treat it as a failure so
+/// genuine silent failures (`exit 1`, failing native tools) are not hidden.
+fn powershell_outcome(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    stderr_truncated: bool,
+) -> Option<PowerShellOutcome> {
+    if exit_code != Some(1) || !stderr.trim().is_empty() || stderr_truncated {
+        return None;
+    }
+    if stdout.trim().is_empty() {
+        Some(PowerShellOutcome {
+            failed: true,
+            hint: Some(
+                "PowerShell exited with 1 and wrote no output. Either the command failed \
+                 silently, or its last command found nothing with errors silenced.",
+            ),
+        })
+    } else {
+        Some(PowerShellOutcome {
+            failed: false,
+            hint: Some(
+                "PowerShell ends with 1 when its last command found nothing or reported failure, \
+                 even if that was silenced. It wrote no error, so judge by stdout.",
+            ),
+        })
+    }
 }
 
 /// The options of `cl run`.
@@ -1150,6 +1192,81 @@ mod tests {
         assert!(win.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
         let lin = mkdir_command("linux", "~/work/out dir").unwrap();
         assert_eq!(lin, "mkdir -p \"$HOME\"/'work/out dir'");
+    }
+
+    #[test]
+    fn powershell_outcome_keeps_silent_failures_failed_and_explains_empty_vs_present_stdout() {
+        // Genuine silent failure (empty stdout, empty stderr, exit 1) stays failed
+        // and does not tell the caller to judge by stdout.
+        let silent = powershell_outcome(Some(1), "", "", false).unwrap();
+        assert!(silent.failed);
+        let hint = silent.hint.unwrap();
+        assert!(hint.contains("no output"), "{hint}");
+        assert!(!hint.contains("judge by stdout"), "{hint}");
+
+        let whitespace = powershell_outcome(Some(1), " \r\n\t ", "", false).unwrap();
+        assert!(whitespace.failed);
+
+        // Exit 1 with real stdout and no stderr is not marked as a tool error.
+        let with_output = powershell_outcome(Some(1), "Alpha.log line\r\n", "", false).unwrap();
+        assert!(!with_output.failed);
+        assert!(with_output.hint.unwrap().contains("judge by stdout"));
+
+        // Non-empty stderr, truncated stderr, or other exit codes fall back to normal failure.
+        assert_eq!(powershell_outcome(Some(1), "ok", "boom", false), None);
+        assert_eq!(powershell_outcome(Some(1), "ok", "", true), None);
+        assert_eq!(powershell_outcome(Some(2), "ok", "", false), None);
+        assert_eq!(powershell_outcome(Some(0), "", "", false), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn real_powershell_silent_failure_and_silenced_miss_are_classified_accurately() {
+        async fn run_ps(script: &str) -> (Option<i32>, String, String, Option<PowerShellOutcome>) {
+            let inv = powershell::invocation("powershell.exe", script);
+            let mut cmd = Command::new("cmd.exe");
+            cmd.args(["/d", "/c", &inv.command])
+                .creation_flags(crate::CREATE_NO_WINDOW);
+            let (mut out, mut err) = (Captured::default(), Captured::default());
+            let status = capture(&mut cmd, inv.stdin.as_deref(), &mut out, &mut err)
+                .await
+                .unwrap();
+            let stdout = out.text();
+            let stderr = powershell::plain_errors(&err.text());
+            let outcome = powershell_outcome(status.code(), &stdout, &stderr, err.truncated());
+            (status.code(), stdout, stderr, outcome)
+        }
+
+        // Genuine silent failure: `exit 1` stays failed and does not say "judge by stdout".
+        let (code, stdout, stderr, outcome) = run_ps("exit 1").await;
+        assert_eq!(code, Some(1));
+        assert!(stdout.trim().is_empty(), "{stdout:?}");
+        assert!(stderr.trim().is_empty(), "{stderr:?}");
+        let outcome = outcome.expect("exit 1 with empty streams should classify");
+        assert!(outcome.failed);
+        assert!(!outcome.hint.unwrap().contains("judge by stdout"));
+
+        // Failing native command with no output also stays failed.
+        let (code, _, _, outcome) = run_ps("cmd /c exit 2").await;
+        assert_eq!(code, Some(1));
+        assert!(outcome.unwrap().failed);
+
+        // Silenced cmdlet miss after real output is not marked failed.
+        let (code, stdout, stderr, outcome) = run_ps(
+            "Write-Output 'alive'; Get-Process definitely_no_such_proc_cl_test -ErrorAction SilentlyContinue",
+        )
+        .await;
+        assert_eq!(code, Some(1));
+        assert!(stdout.contains("alive"), "{stdout:?}");
+        assert!(stderr.trim().is_empty(), "{stderr:?}");
+        let outcome = outcome.expect("silenced miss with stdout should classify");
+        assert!(!outcome.failed);
+        assert!(outcome.hint.unwrap().contains("judge by stdout"));
+
+        // Explicit non-1 exit code falls through to standard failure handling.
+        let (code, _, _, outcome) = run_ps("exit 2").await;
+        assert_eq!(code, Some(2));
+        assert_eq!(outcome, None);
     }
 
     #[test]

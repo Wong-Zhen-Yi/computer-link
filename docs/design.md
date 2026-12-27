@@ -1852,8 +1852,10 @@ Anything `cmd.exe` might have to act on (`&`, `%NAME%`, a pipe after the
 closing quote) is left as it is. PowerShell writes CLIXML to a redirected error
 stream; it is turned back into text and progress records are dropped. PowerShell
 also exits with 1 when its last command merely found nothing, so exit code 1
-with an empty error stream isn't reported as a failed tool call. The exit code
-still shows, with a hint. `script_file` (`cl run --script`) reads the script on
+with non-empty stdout and an empty, untruncated error stream isn't reported as a
+failed tool call. The exit code still shows, with a hint; exit code 1 with no
+output at all still reports a failed tool call so genuine silent failures aren't
+hidden. `script_file` (`cl run --script`) reads the script on
 the agent's computer. The connection
 runs in batch mode without a PTY, and both output pipes are drained
 concurrently, keeping the first 8 KiB and last 24 KiB of each. The login is
