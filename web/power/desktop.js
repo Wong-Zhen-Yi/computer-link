@@ -86,17 +86,19 @@ function show(text, action) {
 }
 
 function send(message) {
-  if (live && !document.hidden) sendControl(message);
+  if (live && !document.hidden && !prefs.viewOnly) sendControl(message);
 }
 
 function sendControl(message) {
   const input = session?.channel;
-  if (input?.readyState !== "open") return;
+  if (input?.readyState !== "open") return false;
   try {
     if (input.bufferedAmount >= MAX_BUFFERED_INPUT) throw new Error("Input is backed up.");
     input.send(JSON.stringify(message));
+    return true;
   } catch {
     failSession("The connection to " + name + " was lost.", true);
+    return false;
   }
 }
 
@@ -935,7 +937,7 @@ typing.addEventListener("compositionend", () => { composing = false; });
 const NAMED = /^(Backspace|Enter|Tab|Escape|Delete|Home|End|PageUp|PageDown|Arrow(Left|Right|Up|Down)|F\d\d?)$/;
 // On the page, so an iPad's hardware keyboard works without the field.
 document.addEventListener("keydown", event => {
-  if (!live || event.isComposing || event.keyCode === 229) return;
+  if (!live || prefs.viewOnly || event.isComposing || event.keyCode === 229) return;
   if (document.querySelector("dialog[open]")) return;
   const extra = [];
   if (event.ctrlKey) extra.push("ControlLeft");
@@ -1006,13 +1008,13 @@ for (const dialog of document.querySelectorAll("dialog")) {
 for (const [opener, id] of [
   ["choose", "screens-sheet"],
   ["more", "more-sheet"],
+  ["view-only", "more-sheet"],
   ["bar-clip", "clip-sheet"],
   ["bar-files", "desk-files-sheet"],
 ]) {
   const sheet = byId(id);
   byId(opener)?.addEventListener("click", () => {
     sheet.showModal();
-    document.activeElement?.blur();
   });
 }
 
@@ -1023,6 +1025,10 @@ function syncSessionUi() {
   }
   for (const btn of byId("opt-fps").querySelectorAll("button")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.val === prefs.fps));
+  }
+  byId("view-only").hidden = byId("view-note").hidden = !prefs.viewOnly;
+  for (const id of ["keyboard", "bar-clip", "open-clip", "shortcuts-title", "shortcuts", "gestures-title", "gestures"]) {
+    byId(id).hidden = prefs.viewOnly;
   }
   const vo = byId("opt-viewonly");
   vo.textContent = prefs.viewOnly ? "On" : "Off";
@@ -1097,28 +1103,37 @@ byId("disconnect-now").addEventListener("click", () => {
 });
 
 // Clipboard sheet
+const clipStatus = byId("clip-status");
+byId("clip-sheet").addEventListener("close", () => { clipStatus.textContent = ""; });
 byId("clip-copy-local").addEventListener("click", () => {
   const area = byId("clip-remote");
-  if (!area.value) return;
+  if (!area.value) {
+    clipStatus.textContent = "Nothing to copy yet.";
+    return;
+  }
   area.focus();
   area.select();
-  try {
-    document.execCommand("copy");
-    deskToast("Copied to this device.");
-  } catch {
-    deskToast("Select the text above to copy.");
-  }
+  let copied = false;
+  try { copied = document.execCommand("copy"); } catch {}
+  clipStatus.textContent = copied ? "Copied to this device." : "Use Copy on the selected text above.";
 });
 byId("clip-put").addEventListener("click", () => {
   const text = byId("clip-local").value;
   if (!text) return;
-  sendControl({ t: "clipboard", text });
+  if (!live || prefs.viewOnly || !sendControl({ t: "clipboard", text })) {
+    clipStatus.textContent = "Wait for an interactive connection before sending.";
+    return;
+  }
   byId("clip-sheet").close();
   deskToast("Sent to " + name + "’s clipboard.");
 });
 byId("clip-type").addEventListener("click", () => {
   const text = byId("clip-local").value;
   if (!text) return;
+  if (!live || prefs.viewOnly) {
+    clipStatus.textContent = "Wait for an interactive connection before typing.";
+    return;
+  }
   byId("clip-sheet").close();
   typeText(text);
 });
@@ -1134,6 +1149,7 @@ byId("desk-upload-go").addEventListener("click", async () => {
   if (!files.length) { status.textContent = "Choose at least one file first."; return; }
   prog.hidden = false;
   cancelBtn.hidden = false;
+  input.disabled = true;
   byId("desk-upload-go").disabled = true;
   let sent = 0;
   try {
@@ -1164,6 +1180,7 @@ byId("desk-upload-go").addEventListener("click", async () => {
     deskUploadXhr = null;
     prog.hidden = true;
     cancelBtn.hidden = true;
+    input.disabled = false;
     byId("desk-upload-go").disabled = false;
   }
 });

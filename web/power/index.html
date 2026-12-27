@@ -63,7 +63,7 @@
             <span class="badge commit-badge mono" hidden></span>
           </div>
         </div>
-        <button class="jobs-banner" type="button" hidden aria-label="Running jobs"></button>
+        <button class="jobs-banner" type="button" hidden></button>
         <dl class="readings" aria-label="Hardware"></dl>
         <p class="hint"></p>
         <div class="primary-row">
@@ -126,7 +126,7 @@
       <h2 id="find-title">Computers</h2>
       <button data-close class="close-btn" type="button">Close</button>
     </div>
-    <input id="find-query" type="search" placeholder="Filter by name, IP, or OS" autocomplete="off" autocapitalize="off">
+    <input id="find-query" type="search" aria-label="Filter computers" placeholder="Filter by name, IP, or OS" autocomplete="off" autocapitalize="off">
     <div id="find-groups" class="sheet-body"></div>
     <form id="manual-form" class="manual-box">
       <label for="manual-target">Not listed? Open by Tailscale name or IP</label>
@@ -144,12 +144,12 @@
       <button data-close class="close-btn" type="button">Close</button>
     </div>
     <div class="subtabs" role="tablist" aria-label="File views">
-      <button type="button" role="tab" data-files-tab="send" aria-selected="true">Send</button>
-      <button type="button" role="tab" data-files-tab="browse" aria-selected="false">Browse</button>
-      <button type="button" role="tab" data-files-tab="received" aria-selected="false">Received</button>
-      <button type="button" role="tab" data-files-tab="sync" aria-selected="false">Sync &amp; Backups</button>
+      <button type="button" role="tab" id="files-send-tab" data-files-tab="send" aria-selected="true">Send</button>
+      <button type="button" role="tab" id="files-browse-tab" data-files-tab="browse" aria-selected="false">Browse</button>
+      <button type="button" role="tab" id="files-received-tab" data-files-tab="received" aria-selected="false">Received</button>
+      <button type="button" role="tab" id="files-sync-tab" data-files-tab="sync" aria-selected="false">Sync &amp; Backups</button>
     </div>
-    <div id="files-send-pane" role="tabpanel">
+    <div id="files-send-pane" aria-labelledby="files-send-tab" role="tabpanel">
       <label for="upload-folder">Destination folder on computer (optional)</label>
       <input id="upload-folder" type="text" placeholder="Default received-files folder" autocapitalize="off" spellcheck="false">
       <label for="upload-input">Choose files or photos</label>
@@ -158,10 +158,10 @@
         <button id="upload-go" class="primary" type="button">Send selected</button>
         <button id="upload-cancel" class="danger" type="button" hidden>Cancel</button>
       </div>
-      <progress id="upload-progress" max="100" value="0" hidden></progress>
-      <p id="upload-status"></p>
+      <progress id="upload-progress" aria-label="Current file upload" max="100" value="0" hidden></progress>
+      <p id="upload-status" role="status"></p>
     </div>
-    <div id="files-browse-pane" role="tabpanel" hidden>
+    <div id="files-browse-pane" aria-labelledby="files-browse-tab" role="tabpanel" hidden>
       <div id="browse-places" class="chips"></div>
       <div class="browse-bar">
         <button id="browse-up" class="sm-btn" type="button" disabled>Up</button>
@@ -170,11 +170,11 @@
       </div>
       <div id="browse-list" class="list"></div>
     </div>
-    <div id="files-received-pane" role="tabpanel" hidden>
+    <div id="files-received-pane" aria-labelledby="files-received-tab" role="tabpanel" hidden>
       <p id="received-folder" class="mono muted"></p>
       <div id="received-list" class="list"></div>
     </div>
-    <div id="files-sync-pane" role="tabpanel" hidden>
+    <div id="files-sync-pane" aria-labelledby="files-sync-tab" role="tabpanel" hidden>
       <h3>1-to-1 Folder Sync</h3>
       <form id="sync-form">
         <label for="sync-local">Local folder (on relay computer)</label>
@@ -192,7 +192,7 @@
         <label class="check-row"><input id="sync-verify" type="checkbox"> Verify SHA-256 after sync</label>
         <button id="sync-run" class="primary" type="submit">Run sync now</button>
       </form>
-      <p id="sync-status"></p>
+      <p id="sync-status" role="status"></p>
       <h3>Scheduled Backups</h3>
       <div id="backups-list" class="list"></div>
     </div>

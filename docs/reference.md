@@ -595,6 +595,9 @@ cl monitors identify room-pc
    panel watches for the computer to come online or go offline). **Settings**
    holds the Wake-on-LAN MAC address and Computer Link port. A desktop in use
    shows its screens without pictures.
+   In **Files**, an upload continues to the original computer if you close
+   the sheet. Reopen **Files** to see progress or cancel. Opening **Files**
+   on a different computer clears staged files, folder paths and sync options.
    Any phone on your Tailscale account can open the panel. It is
    reachable only from this computer's Tailscale address, not from the LAN or
    the public internet.
@@ -644,6 +647,8 @@ The picture fills the screen, and the whole picture works as a trackpad:
   (receive copies from the computer, copy to device, send to computer clipboard,
   or type text), **Send files**, Shortcuts, Touch gestures, Connection stats, and
   **Disconnect**.
+- In **View only**, tap the **View only** button in the session bar to return
+  to the options and enable input again. Changing this setting reconnects.
 - Add the panel to the Home Screen to use it without the browser's bars.
 
 ### Clipboard sync
@@ -1466,6 +1471,11 @@ the current executable and a launcher. Run the staged `cl benchmark` (Windows
 ```sh
 cargo test
 ```
+
+The optional phone panel checks use simulated computers and make no requests
+to your hosts. With Node.js 22 or later, the `playwright` package and its
+Chromium browser installed, run `node --test tests/phone_panel.cjs`. Set
+`BROWSER=webkit` to run the same checks with Playwright’s WebKit browser.
 
 Release builds are incremental too: after the first `--release` build, a small
 edit recompiles only what it changed. If a build fails while linking (`linking with`),

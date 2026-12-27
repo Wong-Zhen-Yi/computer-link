@@ -805,7 +805,17 @@ the address (`/power/#<address>`). On an iPad the neighbours show at the edges.
 A page draws the computer's screens to scale (`screens.js`, shared with the
 desktop page), and tapping one opens the desktop on it. Below are the hardware
 readings, tool sheets (`tools.js`), hosting/session controls, and power actions,
-plus a sheet for the MAC address and port.
+plus a sheet for the MAC address and port. Only the selected card’s controls
+participate in keyboard navigation. The computer and file tabs use the arrow
+keys to move focus and Enter or Space to select, so exploring tabs does not
+start network requests. Job statistics wrap below the job name when needed.
+Offline cards omit the preview and unavailable tools.
+
+The Files sheet captures the address, port and destination folder at the
+start of each upload batch. Changing the target clears the staged files,
+folder and sync options. An ongoing upload keeps its original destination
+and names that computer in the progress message. Browsing cancels superseded
+directory reads and enables **Send here** only after a successful listing.
 
 The panel and desktop use vertically scrolling sheets. Long host names and
 paths wrap, and fan sliders move to their own line when space is tight.
@@ -874,6 +884,9 @@ use that.
   `/power/sessions`. The page asks its browser to hold sound for 60 ms, and
   video not at all. The host needs no code for this, and a try that fails never
   takes over a session.
+- **View only.** The session bar replaces Keyboard with a View only button
+  that opens session options. The page hides clipboard and shortcut controls
+  and suppresses remote input while keeping local zoom and session controls.
 - **Addresses.** Browsers hide their addresses behind `.local` names there.
   The bridge uses each candidate's port with the Tailscale address the request
   came from. It listens on a fresh UDP port on its own Tailscale address and
@@ -1735,6 +1748,9 @@ to the list. **Send** on the selected device row runs `cl send` without
 `--replace` (numbered copies, stop/resume and SHA-256 verification). This row
 shows the remote folder, inline progress and disabled/Wake guidance. Route
 information, speed limits and the local receive folder sit below it.
+The destination picker and both file panes reserve breadcrumb space for the
+current folder before adding ancestors. The picker clears any selection
+hidden by its filter and disables saving while a path is being edited or loaded.
 For browsing, downloading, replacing, and 1-to-1 folder
 sync, **Browse and sync files** opens the two-pane split browser
 (`src/gui/files/`). Each pane

@@ -16,6 +16,7 @@ use eframe::egui::{
     Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
+use super::files::{Breadcrumb, breadcrumbs};
 use super::task::{BgTask, PollState};
 use super::view::TransferRowAction;
 use super::widgets::{self, Button, Icon, Kind};
@@ -498,6 +499,9 @@ impl RemoteFolderPicker {
     }
 
     fn effective_destination(&self) -> Option<String> {
+        if self.editing_path || self.pending.is_some() {
+            return None;
+        }
         let list = self.list.as_ref()?;
         if let Some(sub) = &self.selected_subfolder {
             Some(super::files::join_remote(&list.path, sub))
@@ -695,7 +699,7 @@ impl Gui {
                                 picker.editing_path = false;
                             }
                         });
-                    } else if let Some(list) = picker.list.clone() {
+                    } else if let Some(list) = &picker.list {
                         ui.horizontal(|ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -719,72 +723,14 @@ impl Gui {
                                 navigate = Some(Some(list.path.clone()));
                             }
                             ui.add_space(2.0);
-                            let crumbs = super::files::split_breadcrumbs(&list.path);
-                            let total = crumbs.len();
-                            let start = total.saturating_sub(4);
-                            if start > 0 {
-                                ui.label(
-                                    RichText::new("… /")
-                                        .font(theme::mono(12.0))
-                                        .color(theme::FAINT),
-                                );
-                            }
-                            for (idx, (label, target_path)) in
-                                crumbs.into_iter().enumerate().skip(start)
-                            {
-                                if idx > start {
-                                    ui.label(
-                                        RichText::new("/")
-                                            .font(theme::mono(12.0))
-                                            .color(theme::FAINT),
-                                    );
-                                }
-                                let is_last = idx + 1 == total;
-                                let color = if is_last { theme::TEXT } else { theme::MUTED };
-                                let tip = if is_last {
-                                    format!("{target_path}\nClick to type a path directly")
-                                } else {
-                                    target_path.clone()
-                                };
-                                let resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(label)
-                                                .font(theme::mono(12.0))
-                                                .color(color),
-                                        )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(if is_last {
-                                        CursorIcon::Text
-                                    } else {
-                                        CursorIcon::PointingHand
-                                    })
-                                    .on_hover_text(tip);
-                                if resp.clicked() {
-                                    if is_last {
-                                        picker.typed.clone_from(&list.path);
-                                        picker.editing_path = true;
-                                        picker.focus_path_edit = true;
-                                    } else {
-                                        navigate = Some(Some(target_path));
-                                    }
-                                }
-                            }
-                            let rest_w = ui.available_width();
-                            if rest_w > 6.0 {
-                                let (_, rest) =
-                                    ui.allocate_exact_size(vec2(rest_w, 22.0), Sense::click());
-                                if rest
-                                    .on_hover_cursor(CursorIcon::Text)
-                                    .on_hover_text("Click to type a folder path")
-                                    .clicked()
-                                {
+                            match breadcrumbs(ui, &list.path) {
+                                Some(Breadcrumb::Open(parent)) => navigate = Some(Some(parent)),
+                                Some(Breadcrumb::Edit) => {
                                     picker.typed.clone_from(&list.path);
                                     picker.editing_path = true;
                                     picker.focus_path_edit = true;
                                 }
+                                None => {}
                             }
                         });
                     }
@@ -825,8 +771,17 @@ impl Gui {
                     });
             }
 
+            if picker
+                .selected_subfolder
+                .as_ref()
+                .is_some_and(|name| !super::files::contains_ignore_case(name, picker.filter.trim()))
+            {
+                picker.selected_subfolder = None;
+            }
+
             // Pressing Enter while a subfolder is highlighted opens that subfolder.
             if !loading
+                && !picker.editing_path
                 && !ui.ctx().egui_wants_keyboard_input()
                 && let (Some(list), Some(sub)) = (&picker.list, &picker.selected_subfolder)
                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -984,7 +939,11 @@ impl Gui {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(RichText::new("Destination:").small().color(theme::MUTED));
-                let preview = effective.as_deref().unwrap_or("—");
+                let preview = if picker.editing_path {
+                    "Open the folder with Go before saving."
+                } else {
+                    effective.as_deref().unwrap_or("—")
+                };
                 ui.add(
                     egui::Label::new(RichText::new(preview).font(theme::mono(12.0)).color(
                         if effective.is_some() {
@@ -1029,7 +988,7 @@ impl Gui {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     if ui
                         .add_enabled(
-                            !loading && effective.is_some(),
+                            effective.is_some(),
                             Button::new(&primary_label).kind(Kind::Primary),
                         )
                         .on_hover_text(effective.clone().unwrap_or_default())
@@ -3231,6 +3190,62 @@ mod tests {
         click_picker_text(&ctx, &mut app, &rects, "Choose \"Backups\"");
         assert_eq!(app.send_folder_for("room-pc"), Some(r"D:\Backups"));
         assert!(app.remote_folder_picker.is_none());
+    }
+
+    #[test]
+    fn picker_drops_hidden_selection_and_cannot_save_the_old_path_during_edit() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        app.open_remote_folder_picker_for_test(
+            "room-pc".into(),
+            FolderList {
+                path: "/home/work".into(),
+                parent: Some("/home".into()),
+                folders: vec!["Archive".into(), "Photos".into()],
+                places: vec![],
+            },
+        );
+        let picker = app.remote_folder_picker.as_mut().unwrap();
+        picker.selected_subfolder = Some("Archive".into());
+        picker.filter = "photos".into();
+        run_picker_frame(&ctx, &mut app, Default::default());
+        let picker = app.remote_folder_picker.as_mut().unwrap();
+        assert_eq!(picker.selected_subfolder, None);
+        picker.editing_path = true;
+        picker.typed = "/home/other".into();
+        run_picker_frame(&ctx, &mut app, Default::default());
+        let (_, rects) = run_picker_frame(&ctx, &mut app, Default::default());
+        click_picker_text(&ctx, &mut app, &rects, "Save here");
+        assert!(app.remote_folder_picker.is_some());
+        assert_eq!(app.send_folder_for("room-pc"), None);
+    }
+
+    #[test]
+    fn picker_keeps_current_folder_clickable_after_long_ancestors() {
+        let (ctx, mut app) = new_transfers_app("room-pc");
+        for root in [r"D:\Projects", "/home/user", "/Users/user"] {
+            let parent = super::super::files::join_remote(root, &"Long".repeat(30));
+            let path = super::super::files::join_remote(&parent, "Exports");
+            app.open_remote_folder_picker_for_test(
+                "room-pc".into(),
+                FolderList {
+                    path: path.clone(),
+                    parent: Some(parent),
+                    folders: vec![],
+                    places: vec![],
+                },
+            );
+            run_picker_frame(&ctx, &mut app, Default::default());
+            let (_, rects) = run_picker_frame(&ctx, &mut app, Default::default());
+            let current = rects.iter().find(|(s, _)| s == "Exports").unwrap().1;
+            assert!(
+                current.width() > 40.0,
+                "current folder was truncated: {current:?}"
+            );
+            click_picker_text(&ctx, &mut app, &rects, "Exports");
+            let picker = app.remote_folder_picker.as_ref().unwrap();
+            assert!(picker.editing_path, "{root}");
+            assert_eq!(picker.typed, path);
+        }
     }
 
     #[test]

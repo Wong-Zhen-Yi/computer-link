@@ -254,7 +254,11 @@ function showCard(card) {
   const reading = readings.get(address);
   const [state] = stateOf(computer);
   const part = selector => card.querySelector(selector);
-  card.toggleAttribute("data-on", address === selected);
+  const active = address === selected;
+  card.toggleAttribute("data-on", active);
+  card.dataset.state = state;
+  // Neighbouring cards are still tap targets on tablets, but their controls are not.
+  for (const section of card.children) section.inert = !active;
   showState(part(".state"), computer);
 
   // Path badge (Direct vs Relay)
@@ -350,12 +354,13 @@ function showCard(card) {
     const box = part(".screens");
     if (screens.length) drawScreens(box, screens, { label: "Connect to", pick: connectTo });
     else box.replaceChildren();
-    box.classList.toggle("off", !screens.length);
+    part(".view").hidden = !screens.length;
   }
 
   const pill = part(".preview-pill");
   pill.hidden = !(reading?.reachable && !reading.busy && screens.length);
   pill.dataset.live = String(livePreview);
+  pill.setAttribute("aria-pressed", livePreview);
   setText(pill, livePreview ? "Live preview · 2s" : "Live preview · Off");
 
   const asleep = (state === "offline" || state === "idle") && !computer.relay;
@@ -411,7 +416,9 @@ function showCard(card) {
 function show() {
   drawCards();
   for (const tab of byId("tabs").children) {
-    tab.setAttribute("aria-selected", tab.dataset.address === selected);
+    const active = tab.dataset.address === selected;
+    tab.setAttribute("aria-selected", active);
+    tab.tabIndex = active ? 0 : -1;
     const comp = find(tab.dataset.address);
     if (comp) tab.dataset.state = stateOf(comp)[0];
     const countEl = tab.querySelector(".tab-jobs");
@@ -427,10 +434,34 @@ function show() {
 
 // ------------------------------------------------- Choosing (in the address)
 
+// Selecting a tab can start network requests. Arrows move focus, Enter or Space selects.
+for (const list of document.querySelectorAll('[role="tablist"]')) {
+  list.addEventListener("keydown", event => {
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const tabs = [...list.children];
+    const index = tabs.indexOf(event.target);
+    if (index < 0) return;
+    let next;
+    switch (event.key) {
+      case "ArrowLeft": next = (index + tabs.length - 1) % tabs.length; break;
+      case "ArrowRight": next = (index + 1) % tabs.length; break;
+      case "Home": next = 0; break;
+      case "End": next = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    tabs[next].focus();
+  });
+}
+
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 function centre(behavior = "instant") {
   for (const [box, sideways] of [[deck, behavior], [byId("tabs"), "smooth"]]) {
     const item = [...box.children].find(child => child.dataset.address === selected);
-    if (item) box.scrollTo({ left: item.offsetLeft - box.offsetLeft + (item.offsetWidth - box.clientWidth) / 2, behavior: sideways });
+    if (item) box.scrollTo({
+      left: item.offsetLeft - box.offsetLeft + (item.offsetWidth - box.clientWidth) / 2,
+      behavior: reducedMotion.matches ? "instant" : sideways,
+    });
   }
 }
 
@@ -614,6 +645,7 @@ async function loadComputers(forceRefresh = false) {
     const found = await panelRequest(path, response => response.json(), { signal });
     if (signal.aborted) return;
     await loadSessions(signal);
+    if (signal.aborted) return;
     for (const [addr, dev] of manualComputers) {
       if (!found.some(c => c.address === addr)) found.push(dev);
     }
@@ -627,7 +659,10 @@ async function loadComputers(forceRefresh = false) {
     }
     note.hidden = computers.length > 1;
     note.textContent = "To see other computers here, install Computer Link on them and sign in to the same Tailscale account.";
-    if (!first && find(selected)) show();
+    if (!computers.length) {
+      selected = null;
+      show();
+    } else if (find(selected)) show();
     else route();
     if (before !== cardsDrawn) centre();
     if (first) say("");

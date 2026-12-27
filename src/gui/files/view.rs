@@ -1003,6 +1003,92 @@ impl Gui {
     }
 }
 
+pub(in crate::gui) enum Breadcrumb {
+    Open(String),
+    Edit,
+}
+
+/// Keep the current folder visible and editable even when a parent has a long name.
+pub(in crate::gui) fn breadcrumbs(ui: &mut Ui, path: &str) -> Option<Breadcrumb> {
+    let crumbs = split_breadcrumbs(path);
+    let last = crumbs.len().checked_sub(1)?;
+    let width = |text| widgets::text_width(ui, text, theme::mono(12.0));
+    let gap = ui.spacing().item_spacing.x;
+    let separator = width("/") + 2.0 * gap;
+    let prefix = width("… /") + gap;
+    let available = ui.available_width();
+    let mut used = width(&crumbs[last].0);
+    let mut start = last;
+    while start > last.saturating_sub(3) {
+        let next = used + separator + width(&crumbs[start - 1].0);
+        let remaining = if start > 1 {
+            available - prefix
+        } else {
+            available
+        };
+        if next > remaining {
+            break;
+        }
+        used = next;
+        start -= 1;
+    }
+    let divider = |ui: &mut Ui, text: &str| {
+        ui.label(
+            RichText::new(text)
+                .font(theme::mono(12.0))
+                .color(theme::FAINT),
+        );
+    };
+    if start > 0 && available > prefix + 40.0 {
+        divider(ui, "… /");
+    }
+    let mut click = None;
+    for (idx, (label, target)) in crumbs.into_iter().enumerate().skip(start) {
+        if idx > start {
+            divider(ui, "/");
+        }
+        let current = idx == last;
+        let color = if current { theme::TEXT } else { theme::MUTED };
+        let tip = if current {
+            format!("{path}\nClick to type a folder path")
+        } else {
+            target.clone()
+        };
+        if ui
+            .add(
+                egui::Label::new(RichText::new(label).font(theme::mono(12.0)).color(color))
+                    .truncate()
+                    .sense(Sense::click()),
+            )
+            .on_hover_cursor(if current {
+                CursorIcon::Text
+            } else {
+                CursorIcon::PointingHand
+            })
+            .on_hover_text(tip)
+            .clicked()
+        {
+            click = Some(if current {
+                Breadcrumb::Edit
+            } else {
+                Breadcrumb::Open(target)
+            });
+        }
+    }
+    let rest = ui.available_width();
+    if rest > 4.0
+        && ui
+            .allocate_exact_size(vec2(rest, 22.0), Sense::click())
+            .1
+            .on_hover_cursor(CursorIcon::Text)
+            .on_hover_text("Click to type a folder path")
+            .clicked()
+    {
+        click = Some(Breadcrumb::Edit);
+    }
+    click
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_pane(
     ui: &mut Ui,
@@ -1177,71 +1263,17 @@ pub(super) fn show_pane(
                     ui.horizontal(|ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.x = 2.0;
-                        let crumbs = split_breadcrumbs(&path);
-                        let total = crumbs.len();
-                        let start = total.saturating_sub(4);
-                        if start > 0 {
-                            ui.label(
-                                RichText::new("… /")
-                                    .font(theme::mono(12.0))
-                                    .color(theme::FAINT),
-                            );
-                        }
-                        for (idx, (label, target_path)) in
-                            crumbs.into_iter().enumerate().skip(start)
-                        {
-                            if idx > start {
-                                ui.label(
-                                    RichText::new("/")
-                                        .font(theme::mono(12.0))
-                                        .color(theme::FAINT),
-                                );
-                            }
-                            let is_last = idx + 1 == total;
-                            let color = if is_last { theme::TEXT } else { theme::MUTED };
-                            let tip = if is_last {
-                                format!("{target_path}\nClick to type a folder path")
-                            } else {
-                                target_path.clone()
-                            };
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        RichText::new(label).font(theme::mono(12.0)).color(color),
-                                    )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                                .on_hover_cursor(if is_last {
-                                    CursorIcon::Text
-                                } else {
-                                    CursorIcon::PointingHand
-                                })
-                                .on_hover_text(tip);
-                            if resp.clicked() {
-                                action.interacted = true;
-                                if is_last {
-                                    pane.typed = path.clone();
+                        if let Some(click) = breadcrumbs(ui, &path) {
+                            action.interacted = true;
+                            match click {
+                                Breadcrumb::Open(parent) => {
+                                    nav = Some(Navigation::to(Some(parent)))
+                                }
+                                Breadcrumb::Edit => {
+                                    pane.typed = path;
                                     pane.editing_path = true;
                                     pane.focus_path_edit = true;
-                                } else {
-                                    nav = Some(Navigation::to(Some(target_path)));
                                 }
-                            }
-                        }
-                        let rest_w = ui.available_width();
-                        if rest_w > 4.0 {
-                            let (_, rest) =
-                                ui.allocate_exact_size(vec2(rest_w, 22.0), Sense::click());
-                            if rest
-                                .on_hover_cursor(CursorIcon::Text)
-                                .on_hover_text("Click to type a folder path")
-                                .clicked()
-                            {
-                                action.interacted = true;
-                                pane.typed = path.clone();
-                                pane.editing_path = true;
-                                pane.focus_path_edit = true;
                             }
                         }
                     });
