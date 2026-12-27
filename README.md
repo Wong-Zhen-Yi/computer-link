@@ -177,6 +177,8 @@ cl pool cancel <run_id>
 - **Failures say why.** `wait`, `jobs` and `pool_run` return the worker's reason (`error`): a missing program, a timeout, not enough memory. "unknown run_id" means the run really doesn't exist; an unreachable worker is reported as such.
 - **Cancel by run id.** A job name works only when one live run has it. With several, nothing is cancelled and they are listed with their owners (exit code 2).
 
+- **Desktop GUI Renders tab.** Open **Renders** in the launcher's Screen card to see every computer in the compute pool together: live load-guard RAM/VRAM status, running/queued/recent pool jobs with on-demand logs and cancel, detected host render/encode/build processes, and a lightweight grid of rendered images, 3D objects, and videos (small lazy thumbnails capped in memory and released when leaving the tab).
+
 The worker that runs jobs on Windows, `render-worker.py`, and the `render-offload` command live in [`scripts/render-offload/`](scripts/render-offload/README.md).
 
 ## FAQ & Troubleshooting

@@ -1242,6 +1242,242 @@ fn read_tail_lines(path: &Path, tail: usize) -> Result<(usize, String)> {
     Ok((slice.len(), bounded))
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct WorkerRunRecord {
+    run_id: String,
+    job: String,
+    #[serde(default)]
+    owner: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    worker_pid: Option<u32>,
+    #[serde(default)]
+    pid: Option<u32>,
+    #[serde(default)]
+    queued_ms: Option<u64>,
+    #[serde(default)]
+    started_ms: Option<u64>,
+    #[serde(default)]
+    finished_ms: Option<u64>,
+    #[serde(default)]
+    exit_code: Option<i32>,
+    #[serde(default)]
+    out_dir: Option<String>,
+    #[serde(default)]
+    cmd: Option<String>,
+    #[serde(default)]
+    log_file: Option<String>,
+    #[serde(default)]
+    cancel_file: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn local_worker_runs_dir(staging_root: &str) -> Option<PathBuf> {
+    Some(home_dir()?.join(staging_root).join("_runs"))
+}
+
+fn read_worker_runs_in(
+    runs_dir: &Path,
+    target_name: &str,
+    limit: usize,
+) -> (Vec<JobRecord>, Vec<JobRecord>) {
+    let Ok(entries) = fs::read_dir(runs_dir) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // Cap disk reads so a worker with thousands of old runs stays instantaneous.
+    let read_cap = limit.saturating_mul(2).clamp(24, 120);
+    let mut active = Vec::new();
+    let mut recent = Vec::new();
+    for (_, path) in files.into_iter().take(read_cap) {
+        let Some(mut st) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<WorkerRunRecord>(&text).ok())
+        else {
+            continue;
+        };
+        if is_active_status(&st.status)
+            && let Some(wp) = st.worker_pid
+            && !is_local_pid_alive(wp)
+        {
+            st.status = "lost".to_owned();
+            if st.error.is_none() {
+                st.error = Some("the worker process for this job is no longer running".to_owned());
+            }
+        }
+        let live = is_active_status(&st.status);
+        if !live && recent.len() >= limit {
+            continue;
+        }
+        let (out_files, markdown_images) = match &st.out_dir {
+            Some(dir) if is_finished_status(&st.status) => local_results(dir),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let rec = JobRecord {
+            label: Some(readable_job_label(&st.job, st.cmd.as_deref())),
+            run_id: st.run_id,
+            job: st.job,
+            target: target_name.to_owned(),
+            status: st.status,
+            kind: st.kind,
+            lane: st.lane,
+            pid: st.pid,
+            exit_code: st.exit_code,
+            started_ms: st.started_ms,
+            finished_ms: st.finished_ms,
+            log_file: st.log_file,
+            owner: st.owner,
+            cmd: st.cmd,
+            queued_ms: st.queued_ms,
+            error: st.error,
+            out_dir: st.out_dir,
+            out_files,
+            markdown_images,
+        };
+        if live {
+            active.push(rec.clone());
+        }
+        if recent.len() < limit {
+            recent.push(rec);
+        }
+    }
+    (active, recent)
+}
+
+fn read_local_submit_records(limit: usize) -> Vec<SubmitRecord> {
+    let Some(home) = home_dir() else {
+        return Vec::new();
+    };
+    let dir = home
+        .join(".cache")
+        .join("computer-link")
+        .join("pool-submits");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .map(|p| {
+            let mtime = fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            (mtime, p)
+        })
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files
+        .into_iter()
+        .take(limit.clamp(16, 80))
+        .filter_map(|(_, path)| {
+            serde_json::from_str::<SubmitRecord>(&fs::read_to_string(path).ok()?).ok()
+        })
+        .collect()
+}
+
+/// Fast, purely local snapshot of pool runs on this computer: detached local
+/// runs (`pool-runs`), local worker runs (`~/<staging_root>/_runs`), and
+/// locally pulled submit records (`pool-submits`). Never spawns SSH.
+pub(crate) fn read_local_jobs_snapshot(
+    staging_root: &str,
+    local_name: &str,
+    limit: usize,
+) -> JobsReport {
+    let limit = limit.clamp(1, 100);
+    let target = if local_name.trim().is_empty() {
+        "local"
+    } else {
+        local_name.trim()
+    };
+    let (mut active, mut recent) = read_local_runs(limit);
+    for rec in active.iter_mut().chain(recent.iter_mut()) {
+        rec.target = target.to_owned();
+    }
+    let mut seen: std::collections::HashSet<String> = active
+        .iter()
+        .chain(recent.iter())
+        .map(|r| r.run_id.clone())
+        .collect();
+
+    if let Some(runs_dir) = local_worker_runs_dir(staging_root) {
+        let (w_active, w_recent) = read_worker_runs_in(&runs_dir, target, limit);
+        for rec in w_active {
+            if seen.insert(rec.run_id.clone()) {
+                active.push(rec);
+            }
+        }
+        for rec in w_recent {
+            if !recent.iter().any(|r| r.run_id == rec.run_id) {
+                recent.push(rec);
+            }
+        }
+    }
+
+    // Include pulled remote submits so their rendered outputs stay visible even
+    // when the remote worker is offline or before a remote SSH refresh runs.
+    for sub in read_local_submit_records(limit) {
+        if !sub.pulled {
+            continue;
+        }
+        let Some(out_dir) = sub.out.as_deref() else {
+            continue;
+        };
+        if recent.iter().any(|r| r.run_id == sub.run_id) {
+            continue;
+        }
+        let (out_files, markdown_images) = local_results(out_dir);
+        if out_files.is_empty() {
+            continue;
+        }
+        let cmd = (!sub.cmd.is_empty()).then_some(sub.cmd);
+        let owner = (!sub.owner.is_empty()).then_some(sub.owner);
+        recent.push(JobRecord {
+            label: Some(readable_job_label(&sub.job, cmd.as_deref())),
+            run_id: sub.run_id,
+            job: sub.job,
+            target: sub.target,
+            status: "done".to_owned(),
+            kind: None,
+            lane: None,
+            pid: None,
+            exit_code: Some(0),
+            started_ms: Some(sub.submitted_ms),
+            finished_ms: None,
+            log_file: None,
+            owner,
+            cmd,
+            queued_ms: Some(sub.submitted_ms),
+            error: None,
+            out_dir: Some(out_dir.to_owned()),
+            out_files,
+            markdown_images,
+        });
+    }
+
+    active.sort_by_key(|a| std::cmp::Reverse(a.started_ms.or(a.queued_ms)));
+    recent.sort_by_key(|a| std::cmp::Reverse(a.started_ms.or(a.queued_ms)));
+    recent.truncate(limit);
+    JobsReport { active, recent }
+}
+
 /// Fetches log tail for a detached job by `run_id`.
 pub async fn job_logs(
     cfg: &PoolConfig,
@@ -1249,8 +1485,7 @@ pub async fn job_logs(
     target_hint: Option<&str>,
     tail: usize,
 ) -> Result<LogsReport> {
-    if target_hint.is_none_or(|t| t.eq_ignore_ascii_case("local"))
-        && let Ok(sf) = local_state_file(run_id)
+    if let Ok(sf) = local_state_file(run_id)
         && sf.is_file()
     {
         let st: LocalRunState = serde_json::from_str(&fs::read_to_string(&sf)?)?;
@@ -1261,6 +1496,23 @@ pub async fn job_logs(
             lines,
             text,
         });
+    }
+    // Check local worker runs (`~/<staging_root>/_runs/<run_id>.json`) so log
+    // inspection works directly on worker hosts (e.g. Windows) without SSH.
+    if let Some(runs_dir) = local_worker_runs_dir(&cfg.remote_staging_root) {
+        let wf = runs_dir.join(format!("{run_id}.json"));
+        if wf.is_file()
+            && let Ok(st) = serde_json::from_str::<WorkerRunRecord>(&fs::read_to_string(&wf)?)
+            && let Some(log_file) = st.log_file
+        {
+            let (lines, text) = read_tail_lines(Path::new(&log_file), tail)?;
+            return Ok(LogsReport {
+                run_id: run_id.to_owned(),
+                target: "local".to_owned(),
+                lines,
+                text,
+            });
+        }
     }
 
     let cl = current_exe_or_cl();
@@ -1580,7 +1832,7 @@ struct LocalLive {
 
 /// Every local job that can still be cancelled: detached runs that are queued,
 /// waiting for admission or running, and jobs started with `pool run`.
-fn local_live_jobs() -> Vec<LocalLive> {
+fn local_live_jobs(staging_root: &str) -> Vec<LocalLive> {
     let mut live: Vec<LocalLive> = read_local_states()
         .into_iter()
         .filter(|st| is_active_status(&st.status))
@@ -1628,6 +1880,44 @@ fn local_live_jobs() -> Vec<LocalLive> {
             });
         }
     }
+    if let Some(runs_dir) = local_worker_runs_dir(staging_root)
+        && let Ok(entries) = fs::read_dir(&runs_dir)
+    {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(st) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<WorkerRunRecord>(&text).ok())
+            else {
+                continue;
+            };
+            if !is_active_status(&st.status)
+                || live.iter().any(|l| l.run_id == st.run_id)
+                || st.worker_pid.is_some_and(|wp| !is_local_pid_alive(wp))
+            {
+                continue;
+            }
+            let cancel_file = st
+                .cancel_file
+                .map(PathBuf::from)
+                .or_else(|| {
+                    active_jobs_dir()
+                        .ok()
+                        .map(|d| d.join(format!("{}.cancel", st.run_id)))
+                })
+                .unwrap_or_else(|| runs_dir.join(format!("{}.cancel", st.run_id)));
+            live.push(LocalLive {
+                run_id: st.run_id,
+                job: st.job,
+                status: st.status,
+                owner: st.owner,
+                cancel_file,
+            });
+        }
+    }
     live
 }
 
@@ -1636,7 +1926,7 @@ fn local_live_jobs() -> Vec<LocalLive> {
 /// belong to different agents, so nothing is cancelled and they are listed.
 pub async fn cancel_job(cfg: &PoolConfig, target_id: &str) -> Result<CancelReport> {
     let mut canceled: HashMap<String, Vec<String>> = HashMap::new();
-    let local = local_live_jobs();
+    let local = local_live_jobs(&cfg.remote_staging_root);
 
     // Live remote runs, so a job name can be checked across every machine first.
     let mut remote: Vec<(WorkerConfig, CancelMatch)> = Vec::new();
@@ -1892,6 +2182,59 @@ mod tests {
         let (count, text) = read_tail_lines(&log, 2)?;
         assert_eq!(count, 2);
         assert_eq!(text, "l4\nl5");
+        Ok(())
+    }
+
+    #[test]
+    fn read_worker_runs_loads_finished_outputs_and_marks_dead_active_runs_lost() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let runs = dir.path().join("_runs");
+        let out = dir.path().join("hero/runs/r-done/out");
+        fs::create_dir_all(&runs)?;
+        fs::create_dir_all(&out)?;
+        fs::write(out.join("frame01.png"), b"png")?;
+        fs::write(out.join("mesh.glb"), b"glb")?;
+
+        fs::write(
+            runs.join("r-done.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "r-done",
+                "job": "hero-render",
+                "owner": "alice",
+                "kind": "render",
+                "lane": "gpu",
+                "status": "done",
+                "exit_code": 0,
+                "queued_ms": 1000,
+                "started_ms": 1100,
+                "finished_ms": 2500,
+                "out_dir": out.to_string_lossy(),
+                "cmd": "blender -b hero.blend -f 1",
+                "log_file": dir.path().join("job.r-done.log").to_string_lossy(),
+            }))?,
+        )?;
+        fs::write(
+            runs.join("r-dead.json"),
+            serde_json::to_vec(&json!({
+                "run_id": "r-dead",
+                "job": "stale-bake",
+                "status": "running",
+                "worker_pid": 0,
+                "queued_ms": 500,
+            }))?,
+        )?;
+
+        let (active, recent) = read_worker_runs_in(&runs, "room-pc", 10);
+        assert!(active.is_empty(), "dead worker run should not be active");
+        assert_eq!(recent.len(), 2);
+        let done = recent.iter().find(|r| r.run_id == "r-done").unwrap();
+        assert_eq!(done.target, "room-pc");
+        assert_eq!(done.status, "done");
+        assert_eq!(done.out_files.len(), 2);
+        assert_eq!(done.markdown_images.len(), 1);
+        let dead = recent.iter().find(|r| r.run_id == "r-dead").unwrap();
+        assert_eq!(dead.status, "lost");
+        assert!(dead.error.is_some());
         Ok(())
     }
 }
