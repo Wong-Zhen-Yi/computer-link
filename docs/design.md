@@ -1226,6 +1226,12 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
      `~/.local/share/Alterra/heavy.lock` when present) must not be held; when
      present, background builds hold that same lock for the build duration
      without creating a second lock file.
+   - An automatic build by the background host or the launcher also waits until
+     the newest commit is 30 minutes old, because commits land in bursts and
+     every build but the last is thrown away. It stops waiting once the newest
+     commit is 4 hours ahead of the running build. The host holds back its
+     update requests to other computers for as long, unless it already runs
+     that commit. `cl`, `cl update` and the launcher's button never wait for this.
    If any check fails, the build is postponed and retried later; `update.json`
    records `postponed` and `postponed_reason` without marking `failed`, and
    `cl health` / `Reply::UpdateHealth` and the launcher header control display
