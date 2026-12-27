@@ -1388,18 +1388,31 @@ pub async fn wait_job(
     let mut found_worker = None;
     let mut last_doc = None;
     let mut unreachable = Vec::new();
-    for w in workers {
-        match worker_json_call(&w, via, &format!(r#"job-status "{run_id}""#)).await {
-            // A worker that has the run always reports its status; an answer
-            // without one means it does not know the id.
-            Ok(doc) if doc.get("status").is_some() => {
-                found_worker = Some(w);
-                last_doc = Some(doc);
-                break;
+    // Retry transient SSH/transport failures (such as a banner timeout on a
+    // busy worker) a couple of times before giving up on the initial lookup.
+    for attempt in 0..3 {
+        unreachable.clear();
+        for w in &workers {
+            match worker_json_call(w, via, &format!(r#"job-status "{run_id}""#)).await {
+                // A worker that has the run always reports its status; an answer
+                // without one means it does not know the id.
+                Ok(doc) if doc.get("status").is_some() => {
+                    found_worker = Some(w.clone());
+                    last_doc = Some(doc);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => unreachable.push(format!("{}: {e:#}", w.name)),
             }
-            Ok(_) => {}
-            Err(e) => unreachable.push(format!("{}: {e:#}", w.name)),
         }
+        if found_worker.is_some()
+            || unreachable.is_empty()
+            || attempt == 2
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        tokio::time::sleep(poll.min(Duration::from_secs(2))).await;
     }
     let Some(worker) = found_worker else {
         if unreachable.is_empty() {

@@ -473,6 +473,16 @@ pub struct LanAccess {
     pub os: String,
 }
 
+/// The second extension a host appends to `Reply::LanPair` (after `LanAccess`):
+/// which of its LAN addresses belong to wired Ethernet vs Wi-Fi adapters so
+/// viewers prefer wired LAN over Wi-Fi even on a shared subnet. Older hosts
+/// send none, which decodes as empty vectors.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanMedia {
+    pub wired: Vec<Ipv4Addr>,
+    pub wifi: Vec<Ipv4Addr>,
+}
+
 /// The extension a viewer appends to the `Hello` that starts a desktop
 /// session. Older viewers send none, and older hosts ignore it.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
@@ -1272,6 +1282,21 @@ pub async fn write_msg_with<T: Serialize, E: Serialize>(
     finish_and_write_frame(send, &mut buf).await
 }
 
+/// Writes `msg` with two trailing extensions (`ext1`, then `ext2`) in the same
+/// frame. Older readers decode only the extensions they know about.
+pub async fn write_msg_with2<T: Serialize, E1: Serialize, E2: Serialize>(
+    send: &mut quinn::SendStream,
+    msg: &T,
+    ext1: &E1,
+    ext2: &E2,
+) -> Result<()> {
+    let mut buf = vec![0u8; 4];
+    buf = postcard::to_extend(msg, buf)?;
+    buf = postcard::to_extend(ext1, buf)?;
+    buf = postcard::to_extend(ext2, buf)?;
+    finish_and_write_frame(send, &mut buf).await
+}
+
 /// Writes one load reading: `HostLoad`, then `HostHardware`, then `HostActivity`,
 /// then `HostFans`, then `HostActivityPrecision`, then `HostJobs`.
 pub async fn write_load(
@@ -1372,7 +1397,21 @@ pub async fn read_msg_with<T: DeserializeOwned, E: DeserializeOwned + Default>(
     Ok(Some(split_ext(&body)?))
 }
 
-#[cfg(test)]
+/// Reads one message and two trailing extensions (see `write_msg_with2`),
+/// defaulting any extension an older peer omitted.
+pub async fn read_msg_with2<
+    T: DeserializeOwned,
+    E1: DeserializeOwned + Default,
+    E2: DeserializeOwned + Default,
+>(
+    recv: &mut quinn::RecvStream,
+) -> Result<Option<(T, E1, E2)>> {
+    let Some(body) = read_frame(recv).await? else {
+        return Ok(None);
+    };
+    Ok(Some(split_ext2(&body)?))
+}
+
 fn split_ext2<T, E1, E2>(body: &[u8]) -> Result<(T, E1, E2)>
 where
     T: DeserializeOwned,

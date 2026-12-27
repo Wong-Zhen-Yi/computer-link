@@ -1155,8 +1155,13 @@ async fn handle(
                     .await
                 }
                 Err(e) => {
-                    log::warn!("remote update failed: {e:#}");
-                    reply(&mut send, Reply::Refused(format!("{e:#}"))).await
+                    let msg = format!("{e:#}");
+                    if msg.starts_with("update postponed:") {
+                        log::info!("remote update postponed: {msg}");
+                    } else {
+                        log::warn!("remote update failed: {msg}");
+                    }
+                    reply(&mut send, Reply::Refused(msg)).await
                 }
             };
         }
@@ -1294,6 +1299,7 @@ async fn handle(
                 let refused = Reply::Refused("the host has no LAN address".into());
                 return reply(&mut send, refused).await;
             }
+            let (wired, wifi) = lan::local_media();
             let ticket = match shared.tickets.issue(peer.device.clone()) {
                 Ok(ticket) => ticket,
                 Err(e) => return reply(&mut send, Reply::Refused(e.to_string())).await,
@@ -1315,7 +1321,8 @@ async fn handle(
                 name: shared.name(),
                 os: std::env::consts::OS.to_string(),
             };
-            return reply_with(&mut send, pair, access).await;
+            let media = proto::LanMedia { wired, wifi };
+            return reply_with2(&mut send, pair, access, media).await;
         }
         (None, Request::LanProbe { key }) => {
             return match shared.redeem_saved_key(ip, key) {
@@ -1621,6 +1628,21 @@ async fn reply_with(
 ) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(2), async {
         proto::write_msg_with(send, &reply, &ext).await?;
+        send.finish()?;
+        let _ = send.stopped().await;
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+async fn reply_with2(
+    send: &mut quinn::SendStream,
+    reply: Reply,
+    ext1: impl serde::Serialize,
+    ext2: impl serde::Serialize,
+) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        proto::write_msg_with2(send, &reply, &ext1, &ext2).await?;
         send.finish()?;
         let _ = send.stopped().await;
         anyhow::Ok(())

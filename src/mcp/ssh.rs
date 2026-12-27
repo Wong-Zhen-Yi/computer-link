@@ -339,12 +339,22 @@ impl Remote {
             check_user(user)?;
         }
 
+        let resolved_alias = crate::pool::resolve_worker_device(device);
+        let lookup_saved = || {
+            lan::saved::find_host(device)
+                .or_else(|| resolved_alias.as_deref().and_then(lan::saved::find_host))
+        };
         let (name, os, tailscale_ip) = match tailnet::status().await {
-            Ok(status) => match find(&status, device) {
+            Ok(status) => match find(&status, device).or_else(|orig_err| {
+                resolved_alias
+                    .as_deref()
+                    .and_then(|alias| find(&status, alias).ok())
+                    .ok_or(orig_err)
+            }) {
                 Ok((ip, node)) => (node.short_name().to_owned(), node.os.clone(), Some(ip)),
                 Err(err) if via == Route::Tailscale => return Err(err),
                 Err(err) => {
-                    if let Some(saved) = lan::saved::find_host(device) {
+                    if let Some(saved) = lookup_saved() {
                         (saved.name.clone(), saved.os.clone(), saved.tailscale)
                     } else {
                         return Err(err);
@@ -353,7 +363,7 @@ impl Remote {
             },
             Err(err) if via == Route::Tailscale => return Err(err),
             Err(err) => {
-                if let Some(saved) = lan::saved::find_host(device) {
+                if let Some(saved) = lookup_saved() {
                     (saved.name.clone(), saved.os.clone(), saved.tailscale)
                 } else {
                     return Err(err);
@@ -840,7 +850,17 @@ pub(super) fn find<'a>(
         None => node.matches_name(device),
     });
     let node = matches.next().with_context(|| {
-        format!("no owned Tailscale computer matches `{device}`; use list_devices")
+        let mut available: Vec<&str> = status.hosts().map(tailnet::Node::short_name).collect();
+        available.sort_unstable();
+        available.dedup();
+        if available.is_empty() {
+            format!("no owned Tailscale computer matches `{device}`; use list_devices")
+        } else {
+            format!(
+                "no owned Tailscale computer matches `{device}` (available: {}); use list_devices",
+                available.join(", ")
+            )
+        }
     })?;
     ensure!(
         matches.next().is_none(),
@@ -943,9 +963,9 @@ async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> s
     }
 }
 
-/// Picks the SSH address for `name`: prefers a reachable saved LAN IP when
-/// `via` allows it, pinning `tailscale_ip` as `HostKeyAlias` so OpenSSH checks
-/// the same trusted host key.
+/// Picks the SSH address for `name`: prefers a reachable wired Ethernet LAN IP
+/// over Wi-Fi when `via` allows it, pinning `tailscale_ip` as `HostKeyAlias`
+/// so OpenSSH checks the same trusted host key.
 async fn resolve_ssh_address(
     name: &str,
     device: &str,
@@ -956,15 +976,14 @@ async fn resolve_ssh_address(
     if via != Route::Tailscale {
         let saved = lan::saved::find_host(name).or_else(|| lan::saved::find_host(device));
         if let Some(saved) = saved {
-            let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
-                .into_iter()
-                .map(|(_, ip, prefix)| (ip, prefix))
-                .collect();
-            let candidates: Vec<Ipv4Addr> = lan::routes(&local, &saved.addresses)
-                .into_iter()
-                .map(|(_, host_ip)| host_ip)
-                .collect();
-            if let Some(lan_ip) = probe_first_reachable(&candidates, port).await {
+            let local = lan::addresses();
+            let ranked = lan::routes_ranked(
+                &local,
+                &saved.addresses,
+                &saved.wired_addresses,
+                &saved.wifi_addresses,
+            );
+            if let Some(lan_ip) = probe_best_reachable(&ranked, port).await {
                 let alias = tailscale_ip.or(saved.tailscale);
                 return Ok((IpAddr::V4(lan_ip), alias));
             }
@@ -978,17 +997,64 @@ async fn resolve_ssh_address(
     Ok((ip, None))
 }
 
-async fn probe_first_reachable(ips: &[Ipv4Addr], port: u16) -> Option<Ipv4Addr> {
-    for &ip in ips {
-        let addr = SocketAddr::new(IpAddr::V4(ip), port);
-        if matches!(
-            tokio::time::timeout(LAN_SSH_PROBE_TIMEOUT, TcpStream::connect(addr)).await,
-            Ok(Ok(_))
-        ) {
-            return Some(ip);
+/// Probes candidate LAN SSH endpoints concurrently and returns the highest-tier
+/// reachable address (wired Ethernet before Wi-Fi). If a lower-tier address
+/// (e.g. Wi-Fi) answers first while a higher-tier wired Ethernet probe is still
+/// in flight, waits up to [`LAN_SSH_PROBE_TIMEOUT`] for the wired probe.
+async fn probe_best_reachable(routes: &[lan::RankedRoute], port: u16) -> Option<Ipv4Addr> {
+    // Deduplicate remote IPs, keeping each IP's best (lowest) tier.
+    let mut candidates: Vec<(Ipv4Addr, u8)> = Vec::new();
+    for r in routes {
+        if let Some(existing) = candidates.iter_mut().find(|(ip, _)| *ip == r.remote) {
+            existing.1 = existing.1.min(r.tier);
+        } else {
+            candidates.push((r.remote, r.tier));
         }
     }
-    None
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    let mut pending_tiers: Vec<u8> = candidates.iter().map(|(_, t)| *t).collect();
+    for (ip, tier) in candidates {
+        let addr = SocketAddr::new(IpAddr::V4(ip), port);
+        set.spawn(async move {
+            let ok = matches!(
+                tokio::time::timeout(LAN_SSH_PROBE_TIMEOUT, TcpStream::connect(addr)).await,
+                Ok(Ok(_))
+            );
+            (ip, tier, ok)
+        });
+    }
+
+    let mut best: Option<(Ipv4Addr, u8)> = None;
+    let deadline = tokio::time::Instant::now() + LAN_SSH_PROBE_TIMEOUT;
+    loop {
+        let next = match best {
+            None => set.join_next().await,
+            Some(_) => match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some(joined) = next else { break };
+        let Ok((ip, tier, ok)) = joined else {
+            continue;
+        };
+        if let Some(pos) = pending_tiers.iter().position(|&p| p == tier) {
+            pending_tiers.swap_remove(pos);
+        }
+        if ok && best.is_none_or(|(_, best_tier)| tier < best_tier) {
+            best = Some((ip, tier));
+        }
+        if let Some((_, best_tier)) = best
+            && pending_tiers.iter().all(|&p| p >= best_tier)
+        {
+            break;
+        }
+    }
+    best.map(|(ip, _)| ip)
 }
 
 #[cfg(unix)]
@@ -1348,5 +1414,49 @@ mod tests {
             assert_eq!(wrapped, raw);
             assert!(!wrapped.to_ascii_lowercase().contains("schtasks"));
         }
+    }
+
+    #[test]
+    fn unknown_device_error_lists_available_computers() {
+        let status: tailnet::Status = serde_json::from_value(json!({
+            "Self": { "UserID": 7, "TailscaleIPs": ["100.64.0.1"] },
+            "Peer": {
+                "own": { "UserID": 7, "HostName": "wong2014-ms-7d14", "DNSName": "wong2014-ms-7d14.tail.ts.net.",
+                         "TailscaleIPs": ["100.64.0.2"] },
+            }
+        }))
+        .unwrap();
+        let err = find(&status, "ubuntu").unwrap_err().to_string();
+        assert!(
+            err.contains("no owned Tailscale computer matches `ubuntu`"),
+            "{err}"
+        );
+        assert!(err.contains("available: wong2014-ms-7d14"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn probe_best_reachable_prefers_wired_tier_over_wifi_tier() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Put an unreachable Wi-Fi candidate first and a reachable Ethernet
+        // candidate second, plus verify lowest tier wins when multiple answer.
+        let routes = vec![
+            lan::RankedRoute {
+                local: Ipv4Addr::LOCALHOST,
+                remote: Ipv4Addr::new(127, 0, 0, 2),
+                tier: 10,
+                local_medium: Some(crate::traffic::Medium::WiFi),
+            },
+            lan::RankedRoute {
+                local: Ipv4Addr::LOCALHOST,
+                remote: Ipv4Addr::LOCALHOST,
+                tier: 0,
+                local_medium: Some(crate::traffic::Medium::Ethernet),
+            },
+        ];
+        assert_eq!(
+            probe_best_reachable(&routes, port).await,
+            Some(Ipv4Addr::LOCALHOST)
+        );
     }
 }

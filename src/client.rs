@@ -384,12 +384,15 @@ impl Located {
 /// Finds `device` on Tailscale, or in the saved LAN pairings when Tailscale
 /// isn't running or can't find it.
 pub(crate) async fn locate(device: &str, port: u16) -> Result<Located> {
+    let alias = crate::pool::resolve_worker_device(device);
+    let lookup_saved =
+        || saved::find_host(device).or_else(|| alias.as_deref().and_then(saved::find_host));
     match resolve(device, port).await {
         Ok((addr, node)) => {
             let saved = node
                 .as_ref()
                 .and_then(|n| saved::find_host(n.short_name()))
-                .or_else(|| saved::find_host(device));
+                .or_else(lookup_saved);
             Ok(Located {
                 tailnet: Some(addr),
                 node,
@@ -397,7 +400,7 @@ pub(crate) async fn locate(device: &str, port: u16) -> Result<Located> {
                 port,
             })
         }
-        Err(e) => match saved::find_host(device) {
+        Err(e) => match lookup_saved() {
             Some(saved) => {
                 log::info!("{e:#}; using the LAN pairing saved for {}", saved.name);
                 Ok(Located {
@@ -430,9 +433,28 @@ pub(crate) async fn resolve(
             (node, ip)
         }
         Err(_) => {
-            let node = status.find(device).with_context(|| {
-                format!("no device named `{device}` on your tailnet; `cl devices` lists them")
-            })?;
+            let node = status
+                .find(device)
+                .or_else(|| {
+                    crate::pool::resolve_worker_device(device).and_then(|alias| status.find(&alias))
+                })
+                .with_context(|| {
+                    let mut available: Vec<&str> =
+                        status.hosts().map(tailnet::Node::short_name).collect();
+                    available.sort_unstable();
+                    available.dedup();
+                    if available.is_empty() {
+                        format!(
+                            "no device named `{device}` on your tailnet; `cl devices` lists them"
+                        )
+                    } else {
+                        format!(
+                            "no device named `{device}` on your tailnet (available: {}); \
+                             `cl devices` lists them",
+                            available.join(", ")
+                        )
+                    }
+                })?;
             let ip = node
                 .ipv4()
                 .with_context(|| format!("{} has no Tailscale IPv4 address", node.short_name()))?;
@@ -600,10 +622,7 @@ async fn open_lan_paths(
     traffic: Traffic,
     multipath: bool,
 ) -> Result<Vec<OpenedLan>> {
-    let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
-        .into_iter()
-        .map(|(_, ip, p)| (ip, p))
-        .collect();
+    let local = lan::addresses();
     anyhow::ensure!(!local.is_empty(), "this computer has no LAN address");
     let port = target.port;
     let local = &local;
@@ -611,6 +630,8 @@ async fn open_lan_paths(
         let conns = connect_lan_paths(
             local,
             &saved.addresses,
+            &saved.wired_addresses,
+            &saved.wifi_addresses,
             &saved.certificate,
             port,
             traffic,
@@ -629,35 +650,38 @@ async fn open_lan_paths(
                 .collect::<Vec<_>>(),
         )
     };
-    let from_fresh = |(pair, access): (proto::LanPair, proto::LanAccess)| async move {
-        let allow_multi = multipath && access.key.is_some();
-        let conns = connect_lan_paths(
-            local,
-            &pair.addresses,
-            &pair.certificate,
-            port,
-            traffic,
-            allow_multi,
-        )
-        .await?;
-        let mut out = Vec::with_capacity(conns.len());
-        for (idx, (local_ip, endpoint, conn)) in conns.into_iter().enumerate() {
-            let ticket = if idx == 0 {
-                pair.ticket
-            } else {
-                access
-                    .key
-                    .expect("extra multipath connections require a saved LAN key")
-            };
-            out.push(OpenedLan {
-                endpoint,
-                conn,
-                ticket,
-                local_ip,
-            });
-        }
-        anyhow::Ok(out)
-    };
+    let from_fresh =
+        |(pair, access, media): (proto::LanPair, proto::LanAccess, proto::LanMedia)| async move {
+            let allow_multi = multipath && access.key.is_some();
+            let conns = connect_lan_paths(
+                local,
+                &pair.addresses,
+                &media.wired,
+                &media.wifi,
+                &pair.certificate,
+                port,
+                traffic,
+                allow_multi,
+            )
+            .await?;
+            let mut out = Vec::with_capacity(conns.len());
+            for (idx, (local_ip, endpoint, conn)) in conns.into_iter().enumerate() {
+                let ticket = if idx == 0 {
+                    pair.ticket
+                } else {
+                    access
+                        .key
+                        .expect("extra multipath connections require a saved LAN key")
+                };
+                out.push(OpenedLan {
+                    endpoint,
+                    conn,
+                    ticket,
+                    local_ip,
+                });
+            }
+            anyhow::Ok(out)
+        };
 
     let Some(saved) = &target.saved else {
         return from_fresh(pair_and_remember(tailnet, target).await?).await;
@@ -665,11 +689,35 @@ async fn open_lan_paths(
     if target.tailnet.is_none() {
         return from_saved(saved.clone()).await;
     }
+
+    // If this computer has a wired Ethernet link up, but the saved pairing
+    // only knows a Wi-Fi (or non-wired) route, refresh the pairing once per
+    // local-Ethernet-config cooldown so a newly plugged-in cable is discovered
+    // and preferred over Wi-Fi instead of sticking to the stale Wi-Fi pairing.
+    let (local_wired, _) = lan::local_media();
+    let needs_wired_discovery = !local_wired.is_empty()
+        && !lan::has_wired_route(
+            local,
+            &saved.addresses,
+            &saved.wired_addresses,
+            &saved.wifi_addresses,
+        )
+        && should_probe_wired_refresh(&saved.name, &local_wired);
+    if needs_wired_discovery {
+        if let Ok(fresh) = pair_and_remember(tailnet, target).await
+            && let Ok(opened) = from_fresh(fresh).await
+        {
+            return Ok(opened);
+        }
+        return from_saved(saved.clone()).await;
+    }
+
     // The host lists every LAN address it has, so once it answers without the
     // ones being tried, or with another certificate, the saved pairing can't.
-    let superseded = |(pair, _): &(proto::LanPair, proto::LanAccess)| {
+    let local_pairs: Vec<(Ipv4Addr, u8)> = local.iter().map(|(_, ip, p)| (*ip, *p)).collect();
+    let superseded = |(pair, _, _): &(proto::LanPair, proto::LanAccess, proto::LanMedia)| {
         pair.certificate != saved.certificate
-            || !lan::routes(local, &saved.addresses)
+            || !lan::routes(&local_pairs, &saved.addresses)
                 .iter()
                 .any(|(_, theirs)| pair.addresses.contains(theirs))
     };
@@ -681,6 +729,29 @@ async fn open_lan_paths(
         from_fresh,
     )
     .await
+}
+
+const WIRED_REFRESH_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Limits fresh Tailscale pairings triggered to detect a newly attached wired
+/// Ethernet cable to once per 5 minutes per `(peer, local_wired_ips)`. Plugging
+/// in a cable changes `local_wired_ips`, immediately bypassing the cooldown.
+fn should_probe_wired_refresh(peer: &str, local_wired: &[Ipv4Addr]) -> bool {
+    use std::sync::OnceLock;
+    type RefreshMap = HashMap<(String, Vec<Ipv4Addr>), Instant>;
+    static LAST: OnceLock<Mutex<RefreshMap>> = OnceLock::new();
+    let map = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    let key = (peer.to_ascii_lowercase(), local_wired.to_vec());
+    let now = Instant::now();
+    if guard
+        .get(&key)
+        .is_some_and(|at| now.duration_since(*at) < WIRED_REFRESH_COOLDOWN)
+    {
+        return false;
+    }
+    guard.insert(key, now);
+    true
 }
 
 /// How long the saved LAN pairing gets before the client also pairs over
@@ -752,17 +823,22 @@ where
 async fn pair_and_remember(
     tailnet: &quinn::Endpoint,
     target: &Located,
-) -> Result<(proto::LanPair, proto::LanAccess)> {
+) -> Result<(proto::LanPair, proto::LanAccess, proto::LanMedia)> {
     let addr = target.tailnet()?;
     let conn = open_to_pair(tailnet, addr).await?;
     let target = target.clone();
     tokio::spawn(async move {
-        let (pair, access) = ask_to_pair(conn).await?;
+        let (pair, access, media) = ask_to_pair(conn).await?;
         let dns = target.node.as_ref().map(|n| n.dns().to_string());
         let name = target.name(&access.name);
-        if let Some(host) =
-            build_saved_host(name, dns.unwrap_or_default(), addr.ip(), &pair, &access)
-        {
+        if let Some(host) = build_saved_host(
+            name,
+            dns.unwrap_or_default(),
+            addr.ip(),
+            &pair,
+            &access,
+            &media,
+        ) {
             let known = target.saved.is_some();
             let save = tokio::task::spawn_blocking(move || {
                 if known {
@@ -776,7 +852,7 @@ async fn pair_and_remember(
                 log::warn!("could not save the LAN pairing: {e:#}");
             }
         }
-        anyhow::Ok((pair, access))
+        anyhow::Ok((pair, access, media))
     })
     .await
     .context("LAN pairing stopped")?
@@ -788,6 +864,7 @@ fn build_saved_host(
     tailscale: IpAddr,
     pair: &proto::LanPair,
     access: &proto::LanAccess,
+    media: &proto::LanMedia,
 ) -> Option<SavedHost> {
     let key = access.key?;
     Some(SavedHost {
@@ -796,6 +873,8 @@ fn build_saved_host(
         os: access.os.clone(),
         tailscale: Some(tailscale),
         addresses: pair.addresses.clone(),
+        wired_addresses: media.wired.clone(),
+        wifi_addresses: media.wifi.clone(),
         certificate: pair.certificate.clone(),
         key,
         enabled: true,
@@ -814,13 +893,13 @@ pub(crate) async fn pair_and_save_lan(
     node: Option<&tailnet::Node>,
     preserve_enabled: bool,
 ) -> Result<SavedHost> {
-    let (pair, access) = pair_lan(endpoint, addr).await?;
+    let (pair, access, media) = pair_lan(endpoint, addr).await?;
     let name = node
         .map(|n| n.short_name().to_string())
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| access.name.clone());
     let dns = node.map(|n| n.dns().to_string()).unwrap_or_default();
-    let saved = build_saved_host(name, dns, addr.ip(), &pair, &access)
+    let saved = build_saved_host(name, dns, addr.ip(), &pair, &access, &media)
         .context("the host did not issue a reusable LAN key; update Computer Link on the host")?;
     let to_save = saved.clone();
     tokio::task::spawn_blocking(move || {
@@ -839,36 +918,54 @@ pub(crate) async fn pair_and_save_lan(
 const INPUT_PRIORITY: i32 = 10;
 
 /// How much longer the other LAN paths get once the first answers, so a
-/// quicker one (a cable next to Wi-Fi) still wins when it answers a little later.
-const LAN_GRACE: Duration = Duration::from_millis(150);
+/// preferred path (wired Ethernet next to Wi-Fi) still wins when it answers a
+/// little later.
+const LAN_GRACE: Duration = Duration::from_millis(250);
 
 /// Races a QUIC connection to every host address on a subnet this computer
-/// shares, pinning `certificate`, and keeps the one with the lowest round-trip
-/// time among those that answer within [`LAN_GRACE`] of the first.
+/// shares, pinning `certificate`, and keeps the preferred one (wired Ethernet
+/// over Wi-Fi, then lowest round-trip time) among those that answer within
+/// [`LAN_GRACE`] of the first.
 async fn connect_lan(
-    local: &[(Ipv4Addr, u8)],
+    local: &[(String, Ipv4Addr, u8)],
     addresses: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
     certificate: &[u8],
     port: u16,
     traffic: Traffic,
 ) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    let mut kept = connect_lan_paths(local, addresses, certificate, port, traffic, false).await?;
+    let mut kept = connect_lan_paths(
+        local,
+        addresses,
+        remote_wired,
+        remote_wifi,
+        certificate,
+        port,
+        traffic,
+        false,
+    )
+    .await?;
     let (_, endpoint, conn) = kept.remove(0);
     Ok((endpoint, conn))
 }
 
 /// Like [`connect_lan`], but when `multipath` is true keeps up to two
 /// complementary LAN paths (for example wired Ethernet and Wi-Fi) so
-/// unthrottled file transfers can use both simultaneously.
+/// unthrottled file transfers can use both simultaneously, with wired Ethernet
+/// always first.
+#[allow(clippy::too_many_arguments)]
 async fn connect_lan_paths(
-    local: &[(Ipv4Addr, u8)],
+    local: &[(String, Ipv4Addr, u8)],
     addresses: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
     certificate: &[u8],
     port: u16,
     traffic: Traffic,
     multipath: bool,
 ) -> Result<Vec<(Ipv4Addr, quinn::Endpoint, quinn::Connection)>> {
-    let routes = lan::routes(local, addresses);
+    let routes = lan::routes_ranked(local, addresses, remote_wired, remote_wifi);
     anyhow::ensure!(
         !routes.is_empty(),
         "no shared LAN: the host is on {}",
@@ -880,31 +977,45 @@ async fn connect_lan_paths(
     );
 
     let mut attempts = tokio::task::JoinSet::new();
-    for (mine, theirs) in routes {
+    let mut pending_tiers: Vec<u8> = routes.iter().map(|r| r.tier).collect();
+    for route in routes {
         let certificate = certificate.to_vec();
-        let remote = SocketAddr::from((theirs, port));
+        let remote = SocketAddr::from((route.remote, port));
+        let mine = route.local;
+        let tier = route.tier;
+        let medium = route.local_medium;
         attempts.spawn(async move {
-            let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate, traffic)?;
-            let connecting = endpoint.connect(remote, net::CERT_NAME)?;
-            let conn = tokio::time::timeout(Duration::from_secs(2), connecting)
-                .await
-                .map_err(|_| anyhow!("no answer from {remote}"))??;
-            anyhow::Ok((mine, remote, endpoint, conn))
+            let outcome = async {
+                let endpoint = net::lan_client(SocketAddr::from((mine, 0)), certificate, traffic)?;
+                let connecting = endpoint.connect(remote, net::CERT_NAME)?;
+                let conn = tokio::time::timeout(Duration::from_secs(2), connecting)
+                    .await
+                    .map_err(|_| anyhow!("no answer from {remote}"))??;
+                anyhow::Ok((tier, medium, mine, remote, endpoint, conn))
+            }
+            .await;
+            (tier, outcome)
         });
     }
-    let opened = quickest(attempts, LAN_GRACE, |(_, _, _, conn)| conn.rtt())
-        .await
-        .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN")?;
+    let opened = quickest_ranked(
+        attempts,
+        LAN_GRACE,
+        &mut pending_tiers,
+        !multipath,
+        |(tier, _, _, _, _, conn)| (*tier, conn.rtt()),
+    )
+    .await
+    .context("could not reach the host on the LAN; check its firewall allows UDP on the LAN")?;
 
     let keep_indices = if multipath && opened.len() > 1 {
         let candidates: Vec<(Ipv4Addr, Ipv4Addr, Option<crate::traffic::Medium>)> = opened
             .iter()
-            .map(|(mine, remote, _, _)| {
+            .map(|(_, medium, mine, remote, _, _)| {
                 let remote_ip = match remote.ip() {
                     std::net::IpAddr::V4(ip) => ip,
                     std::net::IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
                 };
-                (*mine, remote_ip, crate::traffic::medium_for_ip(*mine))
+                (*mine, remote_ip, *medium)
             })
             .collect();
         select_multipath_indices(&candidates)
@@ -913,7 +1024,7 @@ async fn connect_lan_paths(
     };
 
     let mut kept = Vec::with_capacity(keep_indices.len());
-    for (idx, (mine, remote, endpoint, conn)) in opened.into_iter().enumerate() {
+    for (idx, (_, _, mine, remote, endpoint, conn)) in opened.into_iter().enumerate() {
         if keep_indices.contains(&idx) {
             log::info!(
                 "direct LAN path from {mine} to {remote} ({} ms round trip)",
@@ -921,8 +1032,8 @@ async fn connect_lan_paths(
             );
             kept.push((mine, endpoint, conn));
         } else {
-            log::info!("leaving the slower LAN path from {mine} to {remote}");
-            endpoint.close(0u32.into(), b"another LAN path is quicker");
+            log::info!("leaving the lower-priority LAN path from {mine} to {remote}");
+            endpoint.close(0u32.into(), b"another LAN path is preferred");
         }
     }
     Ok(kept)
@@ -978,8 +1089,61 @@ pub(crate) fn select_multipath_indices(
 }
 
 /// Waits for the first attempt to succeed, then up to `grace` longer for the
+/// rest, and returns every success sorted by `rank` (lowest first). When
+/// `stop_when_unbeatable` is true, stops waiting early once no remaining
+/// in-flight attempt can beat or tie the best opened `tier`.
+async fn quickest_ranked<T: 'static, K: Ord>(
+    mut attempts: tokio::task::JoinSet<(u8, Result<T>)>,
+    grace: Duration,
+    pending_tiers: &mut Vec<u8>,
+    stop_when_unbeatable: bool,
+    rank: impl Fn(&T) -> K,
+) -> Result<Vec<T>> {
+    let mut opened = Vec::new();
+    let mut best_tier: Option<u8> = None;
+    let mut last = anyhow!("no LAN route");
+    let mut deadline = None;
+    loop {
+        let next = match deadline {
+            None => attempts.join_next().await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, attempts.join_next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some(result) = next else { break };
+        let (tier, outcome) = result?;
+        if let Some(pos) = pending_tiers.iter().position(|&p| p == tier) {
+            pending_tiers.swap_remove(pos);
+        }
+        match outcome {
+            Ok(t) => {
+                best_tier = Some(best_tier.map_or(tier, |b| b.min(tier)));
+                opened.push(t);
+                deadline.get_or_insert_with(|| tokio::time::Instant::now() + grace);
+            }
+            Err(e) => {
+                last = e;
+            }
+        }
+        if stop_when_unbeatable
+            && let Some(best) = best_tier
+            && pending_tiers.iter().all(|&p| p > best)
+        {
+            break;
+        }
+    }
+    if opened.is_empty() {
+        return Err(last);
+    }
+    opened.sort_by_key(rank);
+    Ok(opened)
+}
+
+/// Waits for the first attempt to succeed, then up to `grace` longer for the
 /// rest, and returns every success with the lowest `rtt` first. Attempts still
 /// running after that are cancelled. Fails with the last error when none succeed.
+#[cfg(test)]
 async fn quickest<T: 'static>(
     mut attempts: tokio::task::JoinSet<Result<T>>,
     grace: Duration,
@@ -1008,14 +1172,14 @@ async fn quickest<T: 'static>(
     if opened.is_empty() {
         return Err(last);
     }
-    opened.sort_by_key(|t| rtt(t));
+    opened.sort_by_key(rtt);
     Ok(opened)
 }
 
 async fn pair_lan(
     endpoint: &quinn::Endpoint,
     addr: SocketAddr,
-) -> Result<(proto::LanPair, proto::LanAccess)> {
+) -> Result<(proto::LanPair, proto::LanAccess, proto::LanMedia)> {
     ask_to_pair(open_to_pair(endpoint, addr).await?).await
 }
 
@@ -1025,7 +1189,9 @@ async fn open_to_pair(endpoint: &quinn::Endpoint, addr: SocketAddr) -> Result<qu
         .context("LAN pairing over Tailscale failed")
 }
 
-async fn ask_to_pair(conn: quinn::Connection) -> Result<(proto::LanPair, proto::LanAccess)> {
+async fn ask_to_pair(
+    conn: quinn::Connection,
+) -> Result<(proto::LanPair, proto::LanAccess, proto::LanMedia)> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(
         &mut send,
@@ -1037,18 +1203,18 @@ async fn ask_to_pair(conn: quinn::Connection) -> Result<(proto::LanPair, proto::
     .await?;
     let response = tokio::time::timeout(
         Duration::from_secs(5),
-        proto::read_msg_with::<Reply, proto::LanAccess>(&mut recv),
+        proto::read_msg_with2::<Reply, proto::LanAccess, proto::LanMedia>(&mut recv),
     )
     .await
     .context("the host did not answer LAN pairing")?
     .context("LAN pairing failed; update Computer Link on the host")?;
     conn.close(0u32.into(), b"LAN pairing done");
     match response {
-        Some((Reply::LanPair(pair), access)) => {
+        Some((Reply::LanPair(pair), access, media)) => {
             lan::check_certificate(&pair.certificate)?;
-            Ok((pair, access))
+            Ok((pair, access, media))
         }
-        Some((Reply::Refused(reason), _)) => bail!("{reason}"),
+        Some((Reply::Refused(reason), _, _)) => bail!("{reason}"),
         _ => bail!("the host does not support LAN sessions; update Computer Link on the host"),
     }
 }
@@ -1071,13 +1237,12 @@ pub struct Probed {
 /// pairing, for when Tailscale can't reach it. With `peer`, the host's short
 /// name, also swaps "Connect over" choices with it (`routes`).
 pub async fn probe_lan(saved: &SavedHost, port: u16, peer: Option<&str>) -> Result<Probed> {
-    let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
-        .into_iter()
-        .map(|(_, ip, p)| (ip, p))
-        .collect();
+    let local = lan::addresses();
     let (endpoint, conn) = connect_lan(
         &local,
         &saved.addresses,
+        &saved.wired_addresses,
+        &saved.wifi_addresses,
         &saved.certificate,
         port,
         Traffic::Desktop,
@@ -1258,6 +1423,8 @@ pub struct Device {
     pub online: bool,
     /// How Tailscale reaches it: direct, relayed or offline.
     pub path: String,
+    /// Best shared LAN medium detected with this device (`ethernet`, `wifi`, or `lan`).
+    pub lan_link: Option<&'static str>,
     /// Whether Computer Link is hosting there. `None` when the device is offline.
     pub app: Option<String>,
     /// The git commit its host runs, when it is hosting and reports one.
@@ -1269,7 +1436,7 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
     let list: Vec<_> = devices
         .into_iter()
         .map(|d| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "name": d.name,
                 "os": d.os,
                 "address": d.address.map(|ip| ip.to_string()),
@@ -1277,7 +1444,11 @@ pub fn devices_json(devices: Vec<Device>) -> serde_json::Value {
                 "path": d.path,
                 "computer_link": d.app.unwrap_or_else(|| "offline".into()),
                 "commit": d.commit,
-            })
+            });
+            if let Some(link) = d.lan_link {
+                obj["lan_link"] = serde_json::Value::String(link.to_owned());
+            }
+            obj
         })
         .collect();
     serde_json::json!({
@@ -1382,9 +1553,21 @@ pub(crate) async fn survey_matching(
             })
         })
         .collect();
+    let local_lan = lan::addresses();
     let mut devices = Vec::with_capacity(peers.len());
     for (p, probe) in peers.iter().zip(probes) {
         let (app, commit) = probe.await.context("probe task panicked")?;
+        let lan_link = saved
+            .iter()
+            .find(|s| s.matches(p.short_name()))
+            .and_then(|s| {
+                lan::detected_lan_link(
+                    &local_lan,
+                    &s.addresses,
+                    &s.wired_addresses,
+                    &s.wifi_addresses,
+                )
+            });
         devices.push(Device {
             name: p.short_name().to_string(),
             os: p.os.clone(),
@@ -1395,6 +1578,7 @@ pub(crate) async fn survey_matching(
             } else {
                 "offline".to_string()
             },
+            lan_link,
             app,
             commit,
         });
@@ -4241,6 +4425,51 @@ mod tests {
                 None => Err(anyhow!("{name} did not answer")),
             }
         });
+    }
+
+    #[tokio::test]
+    async fn quickest_ranked_prefers_wired_ethernet_over_faster_wifi() {
+        let mut set = tokio::task::JoinSet::new();
+        // Wi-Fi (tier 10) answers immediately with lower RTT than Ethernet (tier 0).
+        set.spawn(async { (10u8, Ok(("wifi", 10u8, Duration::from_millis(1)))) });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            (0u8, Ok(("ethernet", 0u8, Duration::from_millis(5))))
+        });
+        let mut pending = vec![10u8, 0u8];
+        let opened = quickest_ranked(
+            set,
+            Duration::from_millis(250),
+            &mut pending,
+            true,
+            |(_, tier, rtt)| (*tier, *rtt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened[0].0, "ethernet");
+    }
+
+    #[tokio::test]
+    async fn quickest_ranked_returns_immediately_when_top_tier_ethernet_answers_first() {
+        let mut set = tokio::task::JoinSet::new();
+        set.spawn(async { (0u8, Ok(("ethernet", 0u8, Duration::from_millis(2)))) });
+        set.spawn(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            (10u8, Ok(("wifi", 10u8, Duration::from_millis(1))))
+        });
+        let mut pending = vec![0u8, 10u8];
+        let start = Instant::now();
+        let opened = quickest_ranked(
+            set,
+            Duration::from_secs(2),
+            &mut pending,
+            true,
+            |(_, tier, rtt)| (*tier, *rtt),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened[0].0, "ethernet");
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[tokio::test]

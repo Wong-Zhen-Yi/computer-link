@@ -3,7 +3,7 @@
 use std::net::SocketAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -93,6 +93,30 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
 fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a client::Device> {
     let name = name.trim().trim_end_matches('.');
     ensure!(!name.is_empty(), "supply a device from list_devices");
+    if let Some(found) = match_device_in(devices, name)? {
+        return Ok(found);
+    }
+    if let Some(alias) = crate::pool::resolve_worker_device(name)
+        && let Some(found) = match_device_in(devices, &alias)?
+    {
+        return Ok(found);
+    }
+    let mut available: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
+    available.sort_unstable();
+    available.dedup();
+    if available.is_empty() {
+        anyhow::bail!("no owned Tailscale computer matches `{name}`; use list_devices");
+    }
+    anyhow::bail!(
+        "no owned Tailscale computer matches `{name}` (available: {}); use list_devices",
+        available.join(", ")
+    );
+}
+
+fn match_device_in<'a>(
+    devices: &'a [client::Device],
+    name: &str,
+) -> Result<Option<&'a client::Device>> {
     let requested_ip = name.parse().ok();
     let mut matches = devices.iter().filter(|d| match requested_ip {
         Some(ip) => d.address == Some(ip),
@@ -104,14 +128,14 @@ fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a clie
                     .is_some_and(|short| short.eq_ignore_ascii_case(name))
         }
     });
-    let device = matches.next().with_context(|| {
-        format!("no owned Tailscale computer matches `{name}`; use list_devices")
-    })?;
+    let Some(device) = matches.next() else {
+        return Ok(None);
+    };
     ensure!(
         matches.next().is_none(),
         "multiple computers match `{name}`; use a MagicDNS name or Tailscale IP"
     );
-    Ok(device)
+    Ok(Some(device))
 }
 
 fn hosting_addr(device: &client::Device, port: u16) -> Option<SocketAddr> {

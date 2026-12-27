@@ -329,6 +329,12 @@ pub struct SavedHost {
     #[serde(default)]
     pub tailscale: Option<IpAddr>,
     pub addresses: Vec<Ipv4Addr>,
+    /// Subset of `addresses` known to belong to wired Ethernet adapters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wired_addresses: Vec<Ipv4Addr>,
+    /// Subset of `addresses` known to belong to Wi-Fi adapters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wifi_addresses: Vec<Ipv4Addr>,
     #[serde(with = "hex")]
     pub certificate: Vec<u8>,
     #[serde(with = "hex_array")]
@@ -727,6 +733,8 @@ mod tests {
             os: "linux".into(),
             tailscale: Some("100.64.0.9".parse().unwrap()),
             addresses: vec![address.parse().unwrap()],
+            wired_addresses: Vec::new(),
+            wifi_addresses: Vec::new(),
             certificate: vec![1, 2, 3],
             key: LanTicket([key; 32]),
             enabled: true,
@@ -758,6 +766,8 @@ mod tests {
             os: "linux".into(),
             tailscale: None,
             addresses: vec![Ipv4Addr::new(192, 168, 1, 2)],
+            wired_addresses: Vec::new(),
+            wifi_addresses: Vec::new(),
             certificate: vec![1],
             key: LanTicket([1; 32]),
             enabled: true,
@@ -788,6 +798,8 @@ mod tests {
                 os: "linux".into(),
                 tailscale: None,
                 addresses: vec![Ipv4Addr::new(192, 168, 1, n)],
+                wired_addresses: Vec::new(),
+                wifi_addresses: Vec::new(),
                 certificate: vec![n],
                 key: LanTicket([n; 32]),
                 enabled: true,
@@ -824,6 +836,8 @@ mod tests {
             os: "linux".into(),
             tailscale: Some("100.64.0.9".parse().unwrap()),
             addresses: vec![ip.parse().unwrap()],
+            wired_addresses: Vec::new(),
+            wifi_addresses: Vec::new(),
             certificate: vec![1, 2, 3],
             key: LanTicket([key; 32]),
             enabled: true,
