@@ -9,6 +9,7 @@
 
 mod launch;
 mod log;
+mod powershell;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -68,8 +69,13 @@ pass `owner` (your thread's title) so other agents can tell whose job it is; nev
 that is not yours. \
 Rendering, baking and Unreal jobs sent to `auto` wait for a remote worker and never run on a \
 low-memory local machine; pick `local` explicitly to override. \
-For Windows shell commands with pipes, `$variables`, or quotes, pass `shell: \"powershell\"` \
-(and optional `cwd`) to `run_command` so it uses UTF-16LE `-EncodedCommand`. \
+Builds, test suites, renders, bakes and encodes go through `pool_submit` even when they look short: \
+`run_command` takes no lock and other agents can't see it. \
+While a job runs, don't sleep or poll `pool_jobs`; the wait command tells you when it ends. \
+For PowerShell on Windows pass `shell: \"powershell\"` and the bare script to `run_command`, never \
+`powershell -Command \"...\"`. For a script file on this computer pass `script_file`. Python on Windows is \
+`py -3`; `python` there is usually only the Microsoft Store shortcut. \
+When a device refuses the SSH login, don't guess account names or look for keys: tell the user. \
 `send_files` supports `create_dirs: true`. \
 `start_session` opens a desktop window the user watches and controls; the agent cannot see or \
 control the remote screen itself.";
@@ -573,18 +579,26 @@ fn tools() -> Value {
         {
             "name": "run_command",
             "title": "Run a remote command",
-            "description": "Run a non-interactive shell command on one of your Tailscale devices \
-                over SSH. Requires a trusted SSH host key and working non-interactive SSH login. \
-                Returns the exit code, stdout, stderr, and output truncation flags. Use the \
-                remote account's shell syntax. Long output keeps its start and end, and a command \
-                that times out returns what it printed so far. Always runs headlessly without \
-                opening windows on the remote desktop; use `launch_app` when you explicitly want \
-                to open a GUI app on the desktop.",
+            "description": "Run a quick non-interactive command or a script on one of your \
+                Tailscale devices over SSH: look something up, read a log, run a check. Not for \
+                builds, test suites, renders or encodes: those go through `pool_submit`, which \
+                takes the shared locks. Supply `command` in the remote shell's syntax, or \
+                `script_file`. Returns the exit code, stdout, stderr, and output truncation \
+                flags. Long output keeps its start and end, and a command that times out returns \
+                what it printed so far and keeps running. Never opens windows on the remote \
+                desktop; use `launch_app` for a GUI app. If the login is refused, tell the user \
+                instead of trying other account names.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "device": device_schema(),
                     "command": { "type": "string", "minLength": 1 },
+                    "script_file": {
+                        "type": "string",
+                        "description": "Absolute path of a .ps1, .sh or .bash script on this \
+                            computer to run there instead of `command`. Any length; nothing to \
+                            copy first.",
+                    },
                     "cwd": {
                         "type": "string",
                         "description": "Optional working directory on the remote device.",
@@ -592,8 +606,9 @@ fn tools() -> Value {
                     "shell": {
                         "type": "string",
                         "enum": ["default", "powershell", "cmd", "bash", "sh"],
-                        "description": "Optional remote shell. Use `powershell` on Windows to send \
-                            UTF-16LE `-EncodedCommand` so quotes, pipes, and `$variables` never break.",
+                        "description": "Optional remote shell. For PowerShell on Windows use `powershell` \
+                            with the bare script as `command`: quotes, pipes and `$variables` \
+                            arrive unchanged. Windows defaults to cmd.exe.",
                     },
                     "user": { "type": "string", "description": "Optional SSH login: the account's name on that device. Defaults to the one saved for it in Computer Link's Terminal, or else the SSH client's configured user." },
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535,
@@ -602,7 +617,7 @@ fn tools() -> Value {
                     "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": ssh::MAX_TIMEOUT,
                                          "default": ssh::DEFAULT_TIMEOUT },
                 },
-                "required": ["device", "command"],
+                "required": ["device"],
             },
             "annotations": {
                 "readOnlyHint": false,
@@ -1175,7 +1190,8 @@ async fn ensure_remote_dir_over_ssh(
     let command = ssh::mkdir_command(&os, remote_dir)?;
     let reply = ssh::run(ssh::Args {
         device: device.to_owned(),
-        command,
+        command: Some(command),
+        script_file: None,
         user: None,
         port: None,
         via: via.map(str::to_owned),

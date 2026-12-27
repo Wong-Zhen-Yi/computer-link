@@ -377,10 +377,25 @@ enum Command {
         /// Which network to use: auto (direct LAN when reachable, else Tailscale), lan, or tailscale.
         #[arg(long, value_enum, default_value_t = lan::Route::Auto)]
         via: lan::Route,
+        /// Shell to run the command with on the other computer: powershell, cmd,
+        /// bash or sh. With powershell, quotes and pipes in the command arrive
+        /// unchanged. Defaults to that computer's own.
+        #[arg(long)]
+        shell: Option<String>,
+        /// Folder on the other computer to run the command in.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Run this local script (.ps1, .sh or .bash) there instead of a command.
+        #[arg(long, value_name = "FILE", conflicts_with = "command")]
+        script: Option<std::path::PathBuf>,
         /// Tailscale device name or IP.
         device: String,
         /// The command, in the other computer's shell syntax.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(
+            required_unless_present = "script",
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
         command: Vec<String>,
     },
     /// Parallelize commands, item fan-outs, and DAG pipelines across your computers.
@@ -750,15 +765,23 @@ fn dispatch(command: Command) -> Result<()> {
             user,
             port,
             via,
+            shell,
+            cwd,
+            script,
             device,
             command,
         } => {
             let code = single_thread_runtime()?.block_on(mcp::ssh::run_in_terminal(
                 &device,
                 command.join(" "),
-                user,
-                port,
-                via,
+                mcp::ssh::RunOptions {
+                    user,
+                    port,
+                    via,
+                    cwd,
+                    shell,
+                    script_file: script,
+                },
             ))?;
             std::process::exit(code)
         }

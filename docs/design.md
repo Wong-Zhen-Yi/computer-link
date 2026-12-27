@@ -1378,8 +1378,7 @@ in the hosting process environment, and replies `Reply::Launched` or
 `Refused`. There is no LAN Launch variant. Agents use the MCP `launch_app`
 tool, which prefers this request when the device is hosting and falls back
 to SSH (`open` / `nohup`, or an interactive scheduled task on Windows).
-Windows `run_command` also wraps commands that look like GUI launches in
-that interactive trampoline so SSH session-0 starts still reach the desktop.
+`run_command` never opens a window there.
 
 ### Agent activity
 
@@ -1812,8 +1811,19 @@ unknown fields, so a misspelled `dry_run` is an error.
 `run_command` resolves a device from the same owned, untagged computers that
 `list_devices` surveys, then invokes OpenSSH with its Tailscale IP. SSH handles
 host-key verification and user authentication. The command is passed as one
-argument for the remote shell. On Windows, commands that look like GUI app
-launches are wrapped so they start on the interactive desktop. The connection
+argument for the remote shell. PowerShell needs help on both ways
+(`mcp/powershell.rs`). `shell: "powershell"` sends the script as
+`-EncodedCommand`, or through standard input when it wouldn't fit in the 8191
+characters `cmd.exe` takes. A command that is as a whole
+`powershell -Command "…"` is taken apart and sent the same way, because
+`cmd.exe` doesn't know `\"` and would read the script's pipes as its own.
+Anything `cmd.exe` might have to act on (`&`, `%NAME%`, a pipe after the
+closing quote) is left as it is. PowerShell writes CLIXML to a redirected error
+stream; it is turned back into text and progress records are dropped. PowerShell
+also exits with 1 when its last command merely found nothing, so exit code 1
+with an empty error stream isn't reported as a failed tool call. The exit code
+still shows, with a hint. `script_file` (`cl run --script`) reads the script on
+the agent's computer. The connection
 runs in batch mode without a PTY, and both output pipes are drained
 concurrently, keeping the first 8 KiB and last 24 KiB of each. The login is
 the caller's `user`, or else the one the launcher's Terminal saved for the
