@@ -415,16 +415,12 @@ impl Remote {
             let Some(errors) = errors else { return Ok(()) };
             let mut lines = BufReader::new(errors);
             let mut line = Vec::new();
+            let mut in_clixml = false;
             while lines.read_until(b'\n', &mut line).await? > 0 {
                 let text = String::from_utf8_lossy(&line);
                 let text = text.trim_end_matches(['\r', '\n']);
-                if text.starts_with("<Objs ") {
-                    eprint!(
-                        "{}",
-                        powershell::plain_errors(&format!("#< CLIXML\n{text}"))
-                    );
-                } else if text != "#< CLIXML" {
-                    eprintln!("{text}");
+                if let Some(out) = clean_stderr_line(text, &mut in_clixml) {
+                    eprint!("{out}");
                 }
                 line.clear();
             }
@@ -690,10 +686,43 @@ pub(super) fn wrap_remote_command(
                 command.to_owned()
             };
             let flag = if bin == "bash" { "-lc" } else { "-c" };
-            Ok(format!("{bin} {flag} {}", posix_quote(&inner)).into())
+            let inline = format!("{bin} {flag} {}", posix_quote(&inner));
+            let limit = if is_windows { 8000 } else { 64 * 1024 };
+            if inline.len() <= limit {
+                return Ok(inline.into());
+            }
+            let stdin_cmd = if bin == "bash" { "bash -l -s" } else { "sh -s" };
+            let script = if let Some(dir) = cwd {
+                format!("cd {} || exit $?\n{command}\n", posix_quote(dir))
+            } else {
+                format!("{command}\n")
+            };
+            Ok(Invocation {
+                command: stdin_cmd.to_owned(),
+                stdin: Some(script.into_bytes()),
+            })
         }
         Some(other) => bail!("invalid shell `{other}`: use default, powershell, cmd, bash, or sh"),
     }
+}
+
+/// Cleans one stderr line from a non-interactive `cl run` PowerShell session,
+/// stripping CLIXML envelopes only after `#< CLIXML` has been seen.
+fn clean_stderr_line(text: &str, in_clixml: &mut bool) -> Option<String> {
+    if text == "#< CLIXML" {
+        *in_clixml = true;
+        return None;
+    }
+    if text.contains("#< CLIXML") {
+        *in_clixml = true;
+        let cleaned = powershell::plain_errors(text);
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    if *in_clixml && text.contains("<Objs ") {
+        let cleaned = powershell::plain_errors(&format!("#< CLIXML\n{text}"));
+        return (!cleaned.is_empty()).then_some(cleaned);
+    }
+    Some(format!("{text}\n"))
 }
 
 fn posix_quote(value: &str) -> String {
@@ -1181,6 +1210,43 @@ mod tests {
             .unwrap()
             .command;
         assert_eq!(unix, r#"bash -lc 'cd '\''/tmp/a b'\'' && ls -la'"#);
+
+        let long_sh = "echo hi\n".repeat(1200);
+        let win_sh =
+            wrap_remote_command("windows", &long_sh, Some("/tmp/a b"), Some("bash")).unwrap();
+        assert_eq!(win_sh.command, "bash -l -s");
+        let stdin = String::from_utf8(win_sh.stdin.unwrap()).unwrap();
+        assert!(stdin.starts_with("cd '/tmp/a b' || exit $?\n"), "{stdin}");
+        assert!(stdin.contains(&long_sh));
+
+        let huge_sh = "echo hi\n".repeat(10_000);
+        let lin_sh = wrap_remote_command("linux", &huge_sh, None, Some("sh")).unwrap();
+        assert_eq!(lin_sh.command, "sh -s");
+        assert!(lin_sh.stdin.is_some());
+
+        let mut in_clixml = false;
+        assert_eq!(
+            clean_stderr_line("<Objs plain", &mut in_clixml).as_deref(),
+            Some("<Objs plain\n")
+        );
+        assert_eq!(clean_stderr_line("#< CLIXML", &mut in_clixml), None);
+        assert_eq!(
+            clean_stderr_line(
+                "<Objs Version=\"1.1.0.1\"><S S=\"Error\">boom_x000A_</S></Objs>",
+                &mut in_clixml
+            )
+            .as_deref(),
+            Some("boom\n")
+        );
+        let mut same_line = false;
+        assert_eq!(
+            clean_stderr_line(
+                "#< CLIXML<Objs Version=\"1.1.0.1\"><S S=\"Error\">same_x000A_</S></Objs>",
+                &mut same_line
+            )
+            .as_deref(),
+            Some("same\n")
+        );
 
         assert!(wrap_remote_command("linux", "dir", None, Some("cmd")).is_err());
         assert!(wrap_remote_command("linux", "echo hi", None, Some("fish")).is_err());
