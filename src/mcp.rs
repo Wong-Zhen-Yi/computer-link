@@ -1184,6 +1184,7 @@ async fn list_monitors(args: ListMonitorsArgs) -> Result<Reply> {
 struct SendArgs {
     device: String,
     paths: Vec<PathBuf>,
+    #[serde(alias = "dest", alias = "destination")]
     to: Option<String>,
     #[serde(default)]
     create_dirs: bool,
@@ -1365,6 +1366,7 @@ async fn send_files(args: SendArgs) -> Result<Reply> {
 struct GetArgs {
     device: String,
     paths: Vec<String>,
+    #[serde(alias = "dest", alias = "destination")]
     to: Option<PathBuf>,
     via: Option<String>,
     #[serde(default = "default_port")]
@@ -2517,5 +2519,24 @@ mod tests {
 
         let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
         assert!(handle_sync(&note).is_none());
+    }
+
+    #[test]
+    fn get_and_send_files_accept_dest_alias_for_to() {
+        let get: GetArgs = serde_json::from_value(json!({
+            "device": "room-pc",
+            "paths": ["a.txt"],
+            "dest": "/tmp/out"
+        }))
+        .unwrap();
+        assert_eq!(get.to.as_deref(), Some(Path::new("/tmp/out")));
+
+        let send: SendArgs = serde_json::from_value(json!({
+            "device": "room-pc",
+            "paths": ["/tmp/a.txt"],
+            "destination": "inbox"
+        }))
+        .unwrap();
+        assert_eq!(send.to.as_deref(), Some("inbox"));
     }
 }

@@ -166,13 +166,20 @@ to sample capture intervals without recording screen contents.
 - The host listens on every IPv4 address. It authorizes connections from
   Tailscale addresses using the local Tailscale service. A connection from a
   private or link-local address must redeem a ticket: an authorized viewer
-  first asks over Tailscale (`LanPair`) and receives the host's LAN addresses,
-  its TLS certificate and a short-lived single-use ticket. The viewer binds to
-  each of its own addresses that shares a subnet with the host, verifies the
-  host's certificate, and redeems the ticket (`LanSession`) on the LAN
-  connection with the lowest round-trip time among those that answer within
-  150 ms of the first (`client::quickest`), so a direct cable beats Wi-Fi when
-  both reach the host. The other connections are closed. Other addresses are
+  first asks over Tailscale (`LanPair`) and receives the host's LAN addresses
+  (ordered wired Ethernet first, Wi-Fi next, virtual adapters last),
+  its TLS certificate, a short-lived single-use ticket, and a trailing
+  `LanMedia` extension identifying which host addresses are wired Ethernet vs
+  Wi-Fi (older hosts omit it). The viewer ranks every shared-subnet `(local,
+  remote)` pair by physical medium (`lan::routes_ranked`, wired Ethernet ahead
+  of Wi-Fi and virtual adapters last), binds to each local address, verifies
+  the host's certificate, and redeems the ticket (`LanSession`) on the highest-
+  priority LAN connection (then lowest round-trip time) among those that answer
+  within 250 ms of the first (`client::quickest_ranked`), returning immediately
+  in single-path mode when a top-tier wired Ethernet path answers first so a
+  wired LAN always beats Wi-Fi. The other connections are closed. SSH
+  commands (`cl run` / `run_command`) probe ranked saved LAN candidates
+  concurrently with the same wired-Ethernet preference. Other addresses are
   refused. In `auto` mode the
   viewer falls back to an ordinary Tailscale session when no LAN path works.
   For a direct LAN desktop session or preview, the viewer checks the
@@ -187,13 +194,19 @@ to sample capture intervals without recording screen contents.
   can't crowd out Tailscale viewers. A connection holds its slot until its
   `Hello` arrives: 5 s for a Tailscale source, 3 s for a LAN source.
 - The `LanPair` reply carries a `LanAccess` extension with a long-lived LAN
-  key for the viewer's device (older viewers ignore it). The viewer saves the
-  key with the host's addresses, certificate and an `enabled` toggle (`lan::saved`,
-  defaulting to `true`). `Route::Auto` is the default, preferring local
-  Wi-Fi/Ethernet on a shared subnet over Tailscale. When a saved pairing exists,
-  `open_lan_paths` tries it alone for 250 ms (`LAN_HEAD_START`), or until it
-  fails, without touching Tailscale. If the saved address hasn't answered by
-  then (for example, after a DHCP IP change), it also pairs over Tailscale while
+  key for the viewer's device and a `LanMedia` extension classifying wired vs
+  Wi-Fi addresses (older viewers ignore extensions they don't know). The viewer
+  saves the key with the host's addresses, wired/Wi-Fi media lists, certificate
+  and an `enabled` toggle (`lan::saved`, defaulting to `true`). `Route::Auto`
+  is the default, preferring local wired Ethernet, then Wi-Fi on a shared
+  subnet, over Tailscale. When a saved pairing exists, `open_lan_paths` tries
+  it alone for 250 ms (`LAN_HEAD_START`), or until it fails, without touching
+  Tailscale — unless this computer has a wired Ethernet link up while the saved
+  pairing only knows a non-wired route, in which case it refreshes pairing over
+  Tailscale (throttled per peer and local Ethernet IP set) so a newly connected
+  cable is discovered immediately instead of staying on Wi-Fi. If the saved
+  address hasn't answered by then (for example, after a DHCP IP change), it
+  also pairs over Tailscale while
   the saved attempt goes on, and keeps whichever LAN connection opens first
   (`race_lan`). Dropping the other attempt closes it. If the fresh pairing shows
   that the host no longer has the saved address or certificate, the saved attempt

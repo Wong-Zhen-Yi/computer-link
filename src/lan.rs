@@ -13,6 +13,7 @@ use anyhow::{Result, anyhow, ensure};
 use zeroize::Zeroize;
 
 use crate::proto::LanTicket;
+use crate::traffic::{self, Medium};
 
 const TICKET_LIFETIME: Duration = Duration::from_secs(20);
 const MAX_PENDING: usize = 32;
@@ -97,12 +98,31 @@ pub fn is_lan(ip: Ipv4Addr) -> bool {
     ip.is_private() || (ip.is_link_local() && !matches!(ip.octets()[2], 0 | 255))
 }
 
-/// This computer's LAN addresses with their prefix lengths.
+/// Preference tier for one local LAN address (lower is preferred).
+/// Wired Ethernet comes first (private subnet before link-local), then
+/// unclassified non-virtual private interfaces, then Wi-Fi, then non-virtual
+/// link-local, then virtual adapters (WSL/Hyper-V/Docker/bridges).
+pub(crate) fn local_address_rank(ip: Ipv4Addr, medium: Option<Medium>, is_virtual: bool) -> u8 {
+    if is_virtual {
+        return 5;
+    }
+    let link_local = ip.is_link_local();
+    match (medium, link_local) {
+        (Some(Medium::Ethernet), false) => 0,
+        (Some(Medium::Ethernet), true) => 1,
+        (None, false) => 2,
+        (Some(Medium::WiFi), false) => 3,
+        (_, true) => 4,
+    }
+}
+
+/// This computer's LAN addresses with their prefix lengths, ordered so wired
+/// Ethernet interfaces come before Wi-Fi and virtual adapters come last.
 pub fn addresses() -> Vec<(String, Ipv4Addr, u8)> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
-    let mut found: Vec<_> = interfaces
+    let raw: Vec<_> = interfaces
         .into_iter()
         .filter_map(|i| match i.addr {
             if_addrs::IfAddr::V4(v4) if !v4.ip.is_loopback() && is_lan(v4.ip) => {
@@ -111,8 +131,41 @@ pub fn addresses() -> Vec<(String, Ipv4Addr, u8)> {
             _ => None,
         })
         .collect();
-    found.dedup_by_key(|(_, ip, _)| *ip);
-    found
+    let names: Vec<&str> = raw.iter().map(|(n, _, _)| n.as_str()).collect();
+    let media = traffic::classify_interfaces(&names);
+    sort_and_dedup_addresses(raw, &media)
+}
+
+fn sort_and_dedup_addresses(
+    mut entries: Vec<(String, Ipv4Addr, u8)>,
+    media: &HashMap<String, (Option<Medium>, bool)>,
+) -> Vec<(String, Ipv4Addr, u8)> {
+    entries.sort_by_key(|(name, ip, _)| {
+        let (med, is_virt) = media.get(name).copied().unwrap_or((None, false));
+        local_address_rank(*ip, med, is_virt)
+    });
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    entries.retain(|(_, ip, _)| seen.insert(*ip));
+    entries
+}
+
+/// Lists this computer's local LAN IPv4 addresses split into `(wired, wifi)`
+/// lists so peers can prefer wired Ethernet addresses over Wi-Fi ones even
+/// when both share the same subnet.
+pub fn local_media() -> (Vec<Ipv4Addr>, Vec<Ipv4Addr>) {
+    let addrs = addresses();
+    let names: Vec<&str> = addrs.iter().map(|(n, _, _)| n.as_str()).collect();
+    let media = traffic::classify_interfaces(&names);
+    let mut wired = Vec::new();
+    let mut wifi = Vec::new();
+    for (name, ip, _) in addrs {
+        match media.get(&name).copied().unwrap_or((None, false)) {
+            (Some(Medium::Ethernet), false) => wired.push(ip),
+            (Some(Medium::WiFi), false) => wifi.push(ip),
+            _ => {}
+        }
+    }
+    (wired, wifi)
 }
 
 /// The network address of `ip` in a subnet with `prefix` bits (capped at 32).
@@ -135,6 +188,142 @@ pub fn routes(local: &[(Ipv4Addr, u8)], host: &[Ipv4Addr]) -> Vec<(Ipv4Addr, Ipv
         }
     }
     out
+}
+
+/// One candidate direct-LAN `(local, remote)` path with its preference tier
+/// (lower is better; wired Ethernet always outranks Wi-Fi).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RankedRoute {
+    pub local: Ipv4Addr,
+    pub remote: Ipv4Addr,
+    pub tier: u8,
+    pub local_medium: Option<Medium>,
+}
+
+/// Highest tier that still represents a preferred wired Ethernet path
+/// (at least local wired to non-Wi-Fi remote, or remote wired).
+pub const WIRED_MAX_TIER: u8 = 5;
+
+/// Preference tier for a `(local, remote)` LAN path (lower is better).
+/// Wired Ethernet paths always outrank Wi-Fi paths, and virtual adapters
+/// always rank last.
+pub fn route_tier(
+    local_ip: Ipv4Addr,
+    local_medium: Option<Medium>,
+    local_virtual: bool,
+    remote_ip: Ipv4Addr,
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
+) -> u8 {
+    if local_virtual {
+        return 12;
+    }
+    let link_local = local_ip.is_link_local() || remote_ip.is_link_local();
+    let r_wired = remote_wired.contains(&remote_ip);
+    let r_wifi = remote_wifi.contains(&remote_ip);
+    match (local_medium, r_wired, r_wifi, link_local) {
+        // Both sides confirmed wired Ethernet.
+        (Some(Medium::Ethernet), true, _, false) => 0,
+        (Some(Medium::Ethernet), true, _, true) => 1,
+        // Local wired Ethernet to remote with unknown medium (e.g. older host).
+        (Some(Medium::Ethernet), false, false, false) => 2,
+        (Some(Medium::Ethernet), false, false, true) => 3,
+        // Local unknown physical to confirmed wired remote.
+        (None, true, _, false) => 4,
+        (None, true, _, true) => 5,
+        // Hybrid: one side wired Ethernet, the other Wi-Fi (still beats dual Wi-Fi).
+        (Some(Medium::Ethernet), _, true, _) => 6,
+        (Some(Medium::WiFi), true, _, _) => 7,
+        // Both sides unknown physical (private subnet).
+        (None, false, false, false) => 8,
+        // Wi-Fi paths (private subnet).
+        (Some(Medium::WiFi), false, false, false) => 9,
+        (Some(Medium::WiFi), false, true, false) => 10,
+        (None, false, true, false) => 10,
+        // Non-wired link-local paths.
+        (_, _, _, true) => 11,
+    }
+}
+
+/// Pairs local interfaces with matching same-subnet host addresses and sorts
+/// them so wired Ethernet routes come before Wi-Fi and virtual adapters last.
+pub fn routes_ranked(
+    local: &[(String, Ipv4Addr, u8)],
+    host: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
+) -> Vec<RankedRoute> {
+    let names: Vec<&str> = local.iter().map(|(n, _, _)| n.as_str()).collect();
+    let media = traffic::classify_interfaces(&names);
+    routes_ranked_with(local, &media, host, remote_wired, remote_wifi)
+}
+
+pub(crate) fn routes_ranked_with(
+    local: &[(String, Ipv4Addr, u8)],
+    media: &HashMap<String, (Option<Medium>, bool)>,
+    host: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
+) -> Vec<RankedRoute> {
+    let mut out = Vec::new();
+    for (name, mine, prefix) in local {
+        let (local_medium, local_virtual) = media.get(name).copied().unwrap_or((None, false));
+        for &theirs in host {
+            if theirs != *mine
+                && is_lan(theirs)
+                && network(*mine, *prefix) == network(theirs, *prefix)
+            {
+                let tier = route_tier(
+                    *mine,
+                    local_medium,
+                    local_virtual,
+                    theirs,
+                    remote_wired,
+                    remote_wifi,
+                );
+                out.push(RankedRoute {
+                    local: *mine,
+                    remote: theirs,
+                    tier,
+                    local_medium,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|r| r.tier);
+    out
+}
+
+/// Returns whether this computer currently has a wired Ethernet LAN route to
+/// `host`.
+pub fn has_wired_route(
+    local: &[(String, Ipv4Addr, u8)],
+    host: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
+) -> bool {
+    routes_ranked(local, host, remote_wired, remote_wifi)
+        .first()
+        .is_some_and(|r| r.tier <= WIRED_MAX_TIER)
+}
+
+/// Summarizes the best shared LAN medium detected between `local` and `host`:
+/// `"ethernet"`, `"wifi"`, `"lan"`, or `None` when no subnet is shared.
+pub fn detected_lan_link(
+    local: &[(String, Ipv4Addr, u8)],
+    host: &[Ipv4Addr],
+    remote_wired: &[Ipv4Addr],
+    remote_wifi: &[Ipv4Addr],
+) -> Option<&'static str> {
+    let best = routes_ranked(local, host, remote_wired, remote_wifi)
+        .into_iter()
+        .next()?;
+    Some(match best.tier {
+        0..=5 => "ethernet",
+        6..=7 => "ethernet",
+        9..=10 => "wifi",
+        _ => "lan",
+    })
 }
 
 #[derive(Default)]
@@ -370,5 +559,99 @@ mod tests {
         assert!(check_certificate(&[]).is_err());
         assert!(check_certificate(&[1, 2, 3]).is_ok());
         assert!(check_certificate(&vec![0; MAX_CERTIFICATE + 1]).is_err());
+    }
+
+    #[test]
+    fn addresses_sort_wired_ethernet_before_wifi_and_virtual_last() {
+        let raw = vec![
+            ("vEthernet (WSL)".into(), ip("192.168.112.1"), 20),
+            ("Wi-Fi".into(), ip("192.168.1.7"), 24),
+            ("enp34s0".into(), ip("169.254.219.214"), 16),
+            ("Ethernet 2".into(), ip("10.77.0.2"), 24),
+        ];
+        let media = HashMap::from([
+            ("vEthernet (WSL)".into(), (None, true)),
+            ("Wi-Fi".into(), (Some(Medium::WiFi), false)),
+            ("enp34s0".into(), (Some(Medium::Ethernet), false)),
+            ("Ethernet 2".into(), (Some(Medium::Ethernet), false)),
+        ]);
+        let sorted = sort_and_dedup_addresses(raw, &media);
+        let ips: Vec<Ipv4Addr> = sorted.into_iter().map(|(_, addr, _)| addr).collect();
+        assert_eq!(
+            ips,
+            vec![
+                ip("10.77.0.2"),
+                ip("169.254.219.214"),
+                ip("192.168.1.7"),
+                ip("192.168.112.1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn routes_ranked_prefers_wired_ethernet_over_wifi_on_shared_and_separate_subnets() {
+        let local = vec![
+            ("Wi-Fi".into(), ip("192.168.1.7"), 24),
+            ("Ethernet 2".into(), ip("192.168.1.8"), 24),
+            ("Ethernet 3".into(), ip("10.77.0.2"), 24),
+            ("vEthernet (WSL)".into(), ip("192.168.112.1"), 20),
+        ];
+        let media = HashMap::from([
+            ("Wi-Fi".into(), (Some(Medium::WiFi), false)),
+            ("Ethernet 2".into(), (Some(Medium::Ethernet), false)),
+            ("Ethernet 3".into(), (Some(Medium::Ethernet), false)),
+            ("vEthernet (WSL)".into(), (None, true)),
+        ]);
+        // Host has Wi-Fi listed before Ethernet on 192.168.1.0/24, plus direct cable on 10.77.0.1.
+        let host = vec![
+            ip("192.168.1.20"),
+            ip("192.168.1.21"),
+            ip("10.77.0.1"),
+            ip("192.168.112.2"),
+        ];
+        let remote_wired = vec![ip("192.168.1.21"), ip("10.77.0.1")];
+        let remote_wifi = vec![ip("192.168.1.20")];
+        let ranked = routes_ranked_with(&local, &media, &host, &remote_wired, &remote_wifi);
+
+        // Dual wired Ethernet routes must come first (tier 0), before hybrid or dual Wi-Fi.
+        assert_eq!(ranked[0].tier, 0);
+        assert_eq!(ranked[1].tier, 0);
+        let top_remotes: Vec<Ipv4Addr> = ranked[..2].iter().map(|r| r.remote).collect();
+        assert!(top_remotes.contains(&ip("10.77.0.1")));
+        assert!(top_remotes.contains(&ip("192.168.1.21")));
+        // Virtual adapter route is always ranked last.
+        assert_eq!(ranked.last().unwrap().remote, ip("192.168.112.2"));
+        assert_eq!(ranked.last().unwrap().tier, 12);
+
+        // Even when a laptop is only on Wi-Fi, it prefers the desktop's wired Ethernet IP.
+        let wifi_only_local = vec![("Wi-Fi".into(), ip("192.168.1.7"), 24)];
+        let hybrid = routes_ranked_with(
+            &wifi_only_local,
+            &media,
+            &[ip("192.168.1.20"), ip("192.168.1.21")],
+            &[ip("192.168.1.21")],
+            &[ip("192.168.1.20")],
+        );
+        assert_eq!(hybrid[0].remote, ip("192.168.1.21"));
+        assert!(hybrid[0].tier < hybrid[1].tier);
+
+        // Direct link-local Ethernet cable beats Wi-Fi.
+        let cable_local = vec![
+            ("Wi-Fi".into(), ip("192.168.1.7"), 24),
+            ("eth0".into(), ip("169.254.10.1"), 16),
+        ];
+        let cable_media = HashMap::from([
+            ("Wi-Fi".into(), (Some(Medium::WiFi), false)),
+            ("eth0".into(), (Some(Medium::Ethernet), false)),
+        ]);
+        let cable = routes_ranked_with(
+            &cable_local,
+            &cable_media,
+            &[ip("192.168.1.20"), ip("169.254.10.2")],
+            &[],
+            &[],
+        );
+        assert_eq!(cable[0].remote, ip("169.254.10.2"));
+        assert!(cable[0].tier < cable[1].tier);
     }
 }

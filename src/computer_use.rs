@@ -228,6 +228,21 @@ fn same_app(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// Quotes an app name for a copy-pasteable `cl computer-use allow` command
+/// when it contains spaces or shell metacharacters (such as parentheses).
+fn shell_quote_app(app: &str) -> String {
+    let safe = !app.is_empty()
+        && app
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '\\'));
+    if safe {
+        app.to_owned()
+    } else {
+        let escaped = app.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    }
+}
+
 /// The two Freefall programs a task runs. `find` takes the place chosen with
 /// `cl computer-use allow --freefall`, and looks in the usual one when it is gone.
 #[derive(Debug)]
@@ -605,7 +620,8 @@ impl Desk {
                 .iter()
                 .any(|a| a == ANY || same_app(a, app)),
             "the user has not allowed agents to use {app} on that computer. If they agree, run \
-             `cl computer-use allow {app}` there."
+             `cl computer-use allow {}` there.",
+            shell_quote_app(app)
         );
         self.close()?;
         let freefall =
@@ -1421,5 +1437,14 @@ mod tests {
         let ((status, answer), ()) = tokio::join!(post("right"), agent);
         assert_eq!(status, StatusCode::OK);
         assert!(answer.contains(r#""content":"press #1\n""#), "{answer}");
+    }
+
+    #[test]
+    fn allow_hint_quotes_app_names_with_spaces_or_parentheses() {
+        assert_eq!(shell_quote_app("gedit"), "gedit");
+        assert_eq!(
+            shell_quote_app("T3 Code (Nightly)"),
+            "\"T3 Code (Nightly)\""
+        );
     }
 }

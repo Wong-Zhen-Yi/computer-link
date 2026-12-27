@@ -138,12 +138,17 @@ async fn broadcast_clipboard(port: u16, text: String) {
     }
 
     if !lan_targets.is_empty() {
-        let local: Vec<(Ipv4Addr, u8)> = lan::addresses()
-            .into_iter()
-            .map(|(_, ip, prefix)| (ip, prefix))
-            .collect();
+        let local = lan::addresses();
         for host in lan_targets {
-            let pairs = lan::routes(&local, &host.addresses);
+            let pairs: Vec<(Ipv4Addr, Ipv4Addr)> = lan::routes_ranked(
+                &local,
+                &host.addresses,
+                &host.wired_addresses,
+                &host.wifi_addresses,
+            )
+            .into_iter()
+            .map(|r| (r.local, r.remote))
+            .collect();
             if pairs.is_empty() {
                 continue;
             }

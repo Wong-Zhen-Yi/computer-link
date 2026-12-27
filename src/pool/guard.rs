@@ -299,6 +299,8 @@ pub struct GuardEvent {
 pub struct GuardSnapshot {
     pub node: String,
     pub os: String,
+    #[serde(default)]
+    pub cpu_count: usize,
     pub updated_ms: u64,
     pub state: GuardState,
     pub holding_new_jobs: bool,
@@ -1610,6 +1612,9 @@ impl GuardMonitor {
         GuardSnapshot {
             node: self.node.clone(),
             os: std::env::consts::OS.to_owned(),
+            cpu_count: std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
             updated_ms: now_ms(),
             state,
             holding_new_jobs,
@@ -1792,9 +1797,14 @@ pub fn local_snapshot() -> GuardSnapshot {
     if env_u64("CL_GUARD_FAKE_FREE_MIB").is_none()
         && let Some(path) = guard_state_path()
         && let Ok(bytes) = fs::read(&path)
-        && let Ok(snap) = serde_json::from_slice::<GuardSnapshot>(&bytes)
+        && let Ok(mut snap) = serde_json::from_slice::<GuardSnapshot>(&bytes)
         && now_ms().saturating_sub(snap.updated_ms) <= STATE_FRESH_MS
     {
+        if snap.cpu_count == 0 {
+            snap.cpu_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1);
+        }
         return snap;
     }
     let (ram_total, real_free) = local_memory_mib();

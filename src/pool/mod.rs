@@ -238,6 +238,22 @@ impl PoolConfig {
     }
 }
 
+/// Resolves a configured pool worker alias (for example `ubuntu` -> `wong2014-ms-7d14`)
+/// to its Tailscale/saved device name, when the alias differs from the device name.
+pub(crate) fn resolve_worker_device(query: &str) -> Option<String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let cfg = PoolConfig::load().ok()?;
+    let worker = cfg.find_worker(q)?;
+    if worker.device.eq_ignore_ascii_case(q) {
+        None
+    } else {
+        Some(worker.device)
+    }
+}
+
 fn detect_local_mount() -> Option<String> {
     let p = Path::new("/mnt/room-pc");
     if p.is_dir() && std::fs::read_dir(p).is_ok() {
@@ -455,7 +471,18 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
     let port = crate::settings::Settings::read_cached()
         .map(|s| s.port)
         .unwrap_or(crate::proto::DEFAULT_PORT);
-    let guard_fut = guard::fetch_remote_snapshot(&worker.device, port);
+    let remote_guard = guard::fetch_remote_snapshot(&worker.device, port)
+        .await
+        .ok();
+
+    // Fast path: when the remote host answered with a live GuardSnapshot that
+    // already carries cpu_count, skip spawning SSH + Python `render-worker.py
+    // status` (which can stall for 12+ seconds on a busy Windows machine).
+    if let Some(gs) = remote_guard.as_ref()
+        && gs.cpu_count > 0
+    {
+        return node_from_guard(worker, gs.clone());
+    }
 
     let cl = current_exe_or_cl();
     let probe_cmd = if worker.uses_worker_script && worker.os.eq_ignore_ascii_case("windows") {
@@ -473,9 +500,14 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
         .stdin(Stdio::null())
         // A probe is dropped when the survey says the device is offline.
         .kill_on_drop(true);
-    let worker_fut = tokio::time::timeout(std::time::Duration::from_secs(12), probe.output());
-    let (guard_res, res) = tokio::join!(guard_fut, worker_fut);
-    let remote_guard = guard_res.ok();
+    // When the guard snapshot already arrived (older host without cpu_count),
+    // cap the fallback SSH wait so busy workers never stall pool_status for 12 s.
+    let timeout = if remote_guard.is_some() {
+        std::time::Duration::from_secs(3)
+    } else {
+        std::time::Duration::from_secs(12)
+    };
+    let res = tokio::time::timeout(timeout, probe.output()).await;
 
     let Ok(Ok(output)) = res else {
         if let Some(gs) = remote_guard {
@@ -623,7 +655,7 @@ fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatu
         commit: None,
         route_path: None,
         can_wake: false,
-        cpu_count: 0,
+        cpu_count: gs.cpu_count,
         ram_total_mib: gs.ram_total_mib,
         ram_free_mib: gs.ram_free_mib,
         busy,
@@ -1650,6 +1682,7 @@ mod tests {
             address: None,
             online: path != "offline",
             path: path.into(),
+            lan_link: None,
             app: app.map(str::to_owned),
             commit: commit.map(str::to_owned),
         }
@@ -1785,5 +1818,14 @@ mod tests {
         let node = node_with_final_hint(&w, false, final_hint, probe).await;
         assert!(node.online);
         assert_has_hint(&node);
+    }
+
+    #[test]
+    fn node_from_guard_carries_cpu_count() {
+        let w = worker("room-pc", "room-pc");
+        let snap = guard::local_snapshot();
+        assert!(snap.cpu_count >= 1);
+        let node = node_from_guard(&w, snap.clone());
+        assert_eq!(node.cpu_count, snap.cpu_count);
     }
 }

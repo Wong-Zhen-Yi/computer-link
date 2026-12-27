@@ -351,9 +351,20 @@ fn lan(setup: &mut Setup) {
         );
         return;
     }
+    let names: Vec<&str> = addresses.iter().map(|(n, _, _)| n.as_str()).collect();
+    let media = crate::traffic::classify_interfaces(&names);
     let list: Vec<String> = addresses
         .iter()
-        .map(|(name, ip, prefix)| format!("{ip}/{prefix} on {name}"))
+        .map(|(name, ip, prefix)| match media.get(name).copied() {
+            Some((Some(crate::traffic::Medium::Ethernet), false)) => {
+                format!("{ip}/{prefix} on {name} (Ethernet)")
+            }
+            Some((Some(crate::traffic::Medium::WiFi), false)) => {
+                format!("{ip}/{prefix} on {name} (Wi-Fi)")
+            }
+            Some((_, true)) => format!("{ip}/{prefix} on {name} (virtual)"),
+            _ => format!("{ip}/{prefix} on {name}"),
+        })
         .collect();
     setup.report(Mark::Note, NAME, list.join(", "));
 }

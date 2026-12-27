@@ -59,11 +59,6 @@ fn wireless_hop(local: Option<IpAddr>, links: &[Link], uplink: Option<Medium>) -
     uplink == Some(Medium::WiFi)
 }
 
-/// The physical medium (`Ethernet` or `WiFi`) of local IPv4 address `ip`, if known.
-pub(crate) fn medium_for_ip(ip: Ipv4Addr) -> Option<Medium> {
-    medium_at(IpAddr::V4(ip), &interface_links())
-}
-
 /// Route label for one or more direct LAN local addresses.
 pub(crate) fn lan_route_label(locals: &[Ipv4Addr]) -> &'static str {
     lan_route_label_with(locals, &interface_links())
@@ -71,7 +66,14 @@ pub(crate) fn lan_route_label(locals: &[Ipv4Addr]) -> &'static str {
 
 fn lan_route_label_with(locals: &[Ipv4Addr], links: &[Link]) -> &'static str {
     if locals.len() <= 1 {
-        return "LAN";
+        return match locals
+            .first()
+            .and_then(|&ip| medium_at(IpAddr::V4(ip), links))
+        {
+            Some(Medium::Ethernet) => "Ethernet",
+            Some(Medium::WiFi) => "Wi-Fi",
+            None => "LAN",
+        };
     }
     let has_eth = locals
         .iter()
@@ -81,6 +83,10 @@ fn lan_route_label_with(locals: &[Ipv4Addr], links: &[Link]) -> &'static str {
         .any(|&ip| medium_at(IpAddr::V4(ip), links) == Some(Medium::WiFi));
     if has_eth && has_wifi {
         "LAN + Wi-Fi"
+    } else if has_eth {
+        "Ethernet"
+    } else if has_wifi {
+        "Wi-Fi"
     } else {
         "LAN"
     }
@@ -132,7 +138,7 @@ pub struct Link {
     pub medium: Medium,
 }
 
-fn interface_links() -> Vec<Link> {
+pub(crate) fn interface_links() -> Vec<Link> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
         return Vec::new();
     };
@@ -144,7 +150,10 @@ fn interface_links() -> Vec<Link> {
             let if_addrs::IfAddr::V4(v4) = i.addr else {
                 return None;
             };
-            if v4.ip.is_loopback() || v4.ip.is_link_local() || is_tailnet_ip(v4.ip.into()) {
+            if v4.ip.is_loopback()
+                || is_tailnet_ip(v4.ip.into())
+                || (v4.ip.is_link_local() && !crate::lan::is_lan(v4.ip))
+            {
                 return None;
             }
             #[cfg(target_os = "macos")]
@@ -158,6 +167,66 @@ fn interface_links() -> Vec<Link> {
             })
         })
         .collect()
+}
+
+/// Classifies local interface names as `(medium, is_virtual)` so LAN routing
+/// can rank wired Ethernet above Wi-Fi and deprioritize virtual adapters
+/// (WSL/Hyper-V/Docker/bridges/tunnels) across Linux, Windows, and macOS.
+pub(crate) fn classify_interfaces(names: &[&str]) -> HashMap<String, (Option<Medium>, bool)> {
+    #[cfg(target_os = "macos")]
+    let macos_media = macos_media_map();
+
+    let mut out = HashMap::with_capacity(names.len());
+    for &name in names {
+        if out.contains_key(name) {
+            continue;
+        }
+        #[cfg(target_os = "macos")]
+        let classified = match macos_media.get(name).copied() {
+            Some(m) => (Some(m), false),
+            None => (None, is_virtual_name(name)),
+        };
+        #[cfg(target_os = "linux")]
+        let classified = {
+            let m = medium(name);
+            let is_virt = m.is_none();
+            (m, is_virt)
+        };
+        #[cfg(windows)]
+        let classified = (medium(name), is_virtual_label(name));
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+        let classified = (None, is_virtual_name(name));
+        out.insert(name.to_owned(), classified);
+    }
+    out
+}
+
+#[cfg_attr(any(target_os = "linux", windows), allow(dead_code))]
+fn is_virtual_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let prefixes = [
+        "lo",
+        "utun",
+        "awdl",
+        "llw",
+        "bridge",
+        "vmnet",
+        "vboxnet",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "wg",
+        "tun",
+        "tap",
+        "tailscale",
+        "feth",
+        "gif",
+        "stf",
+        "anpi",
+        "ipsec",
+    ];
+    prefixes.iter().any(|p| lower.starts_with(p)) || is_virtual_label(&lower)
 }
 
 #[cfg(target_os = "linux")]
@@ -267,24 +336,36 @@ fn medium(_name: &str) -> Option<Medium> {
     None
 }
 
-/// Reads an adapter's name or hardware description.
-#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
-fn medium_from_label(label: &str) -> Option<Medium> {
+fn is_virtual_label(label: &str) -> bool {
     let label = label.to_ascii_lowercase();
-    let virtual_adapter = [
+    const VIRTUAL: &[&str] = &[
         "vethernet",
         "virtual",
         "vmware",
+        "vbox",
+        "virtualbox",
         "hyper-v",
+        "wsl",
+        "docker",
         "loopback",
         "bluetooth",
         "tailscale",
+        "zerotier",
+        "wireguard",
         "vpn",
         "bridge",
     ];
-    if virtual_adapter.iter().any(|v| label.contains(v)) {
-        None
-    } else if ["wi-fi", "wifi", "wlan", "wireless", "airport"]
+    VIRTUAL.iter().any(|v| label.contains(v))
+}
+
+/// Reads an adapter's name or hardware description.
+#[cfg_attr(any(target_os = "linux", target_os = "macos"), allow(dead_code))]
+fn medium_from_label(label: &str) -> Option<Medium> {
+    if is_virtual_label(label) {
+        return None;
+    }
+    let label = label.to_ascii_lowercase();
+    if ["wi-fi", "wifi", "wlan", "wireless", "airport"]
         .iter()
         .any(|w| label.contains(w))
     {
@@ -339,12 +420,13 @@ mod tests {
             "LAN"
         );
         assert_eq!(direct_link_label(None, &links), "LAN");
-        assert_eq!(lan_route_label_with(&[wired], &links), "LAN");
+        assert_eq!(lan_route_label_with(&[wired], &links), "Ethernet");
+        assert_eq!(lan_route_label_with(&[wireless], &links), "Wi-Fi");
         assert_eq!(
             lan_route_label_with(&[wired, wireless], &links),
             "LAN + Wi-Fi"
         );
-        assert_eq!(lan_route_label_with(&[wired, wired], &links), "LAN");
+        assert_eq!(lan_route_label_with(&[wired, wired], &links), "Ethernet");
     }
 
     #[test]

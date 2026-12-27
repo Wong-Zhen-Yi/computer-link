@@ -1,7 +1,8 @@
 //! Background update propagation across online Tailscale hosting peers.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
@@ -278,11 +279,44 @@ async fn probe_and_update_peer(
         Err(e) => {
             // Transient lock contention and reachability errors must retry; marking
             // Done here left peers stuck on an old commit until upstream moved again.
-            log::warn!("automatic update on {name} failed: {e:#}");
+            let msg = format!("{e:#}");
+            if msg.starts_with("update postponed:") {
+                if record_peer_postponed(&peer_id, &msg) {
+                    log::info!("automatic update on {name} postponed: {msg}");
+                } else {
+                    log::debug!("automatic update on {name} still postponed: {msg}");
+                }
+            } else {
+                clear_peer_postponed(&peer_id);
+                log::warn!("automatic update on {name} failed: {msg}");
+            }
             Err(())
         }
     };
+    if outcome.is_ok() {
+        clear_peer_postponed(&peer_id);
+    }
     result_after_update(peer_id, upstream, outcome)
+}
+
+fn peer_postponed_reasons() -> &'static Mutex<HashMap<String, String>> {
+    static REASONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    REASONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns `true` when `reason` is new for `peer_id` so repeated lock
+/// postponements don't spam `host.log` every retry cycle.
+fn record_peer_postponed(peer_id: &str, reason: &str) -> bool {
+    let mut map = peer_postponed_reasons().lock().unwrap();
+    if map.get(peer_id).map(String::as_str) == Some(reason) {
+        return false;
+    }
+    map.insert(peer_id.to_owned(), reason.to_owned());
+    true
+}
+
+fn clear_peer_postponed(peer_id: &str) {
+    peer_postponed_reasons().lock().unwrap().remove(peer_id);
 }
 
 /// Maps a remote update outcome to tracker bookkeeping. Kept separate so tests
