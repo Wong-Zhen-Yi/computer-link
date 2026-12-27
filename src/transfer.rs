@@ -979,6 +979,40 @@ fn unescape_mount_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What `std::fs::metadata` says about an entry of a listed folder. It follows
+/// links, so linked folders and files are listed too.
+///
+/// On Windows that opens every entry, which takes seconds in a large folder, so
+/// this uses what the listing already returned where that gives the same
+/// answer. The exceptions are:
+/// - reparse points: links, and also cloud files and app aliases
+/// - folders: their date there doesn't change when something is added inside
+/// - empty files: Windows updates a folder's copy of a size when the file is
+///   closed, so a file still being written for the first time looks empty
+/// - names Windows changes when opening them by path, which can't be opened
+///
+/// The size and date can still be old for a file that is open and growing, or
+/// was changed through another hard link, until something opens it here.
+fn listed_metadata(entry: &std::fs::DirEntry, name: &str) -> std::io::Result<std::fs::Metadata> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        let meta = entry.metadata()?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && meta.is_file()
+            && meta.len() > 0
+            && !name.ends_with(['.', ' '])
+            && !is_windows_device_name(name)
+        {
+            return Ok(meta);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = name;
+    std::fs::metadata(entry.path())
+}
+
 /// Most folder names one `FolderList` carries, so it fits in one message.
 const MAX_LISTED: usize = 48 * 1024;
 
@@ -1005,8 +1039,7 @@ pub(crate) fn list_dir(path: Option<&str>) -> Result<DirectoryListing> {
         if name.starts_with('.') {
             continue;
         }
-        // `metadata` follows links, so linked folders and files are listed too.
-        let Ok(meta) = std::fs::metadata(entry.path()) else {
+        let Ok(meta) = listed_metadata(&entry, &name) else {
             continue;
         };
         let modified = meta
@@ -4412,6 +4445,170 @@ portal /run/user/1000/doc fuse.portal rw 0 0
                 bytes: 5,
             }]
         );
+        Ok(())
+    }
+
+    /// Folders with their dates, and files with their sizes and dates.
+    type Listed = (Vec<(String, i64)>, Vec<(String, u64, i64)>);
+
+    /// Lists `dir` as `list_dir` should, asking for each entry's metadata by path.
+    fn list_by_path(dir: &Path) -> Listed {
+        let (mut folders, mut files) = (Vec::new(), Vec::new());
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let modified = meta.modified().unwrap();
+            let date = modified.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            if meta.is_dir() {
+                folders.push((name, date));
+            } else if meta.is_file() {
+                files.push((name, meta.len(), date));
+            }
+        }
+        folders.sort_by_cached_key(|(name, _)| name.to_lowercase());
+        files.sort_by_cached_key(|(name, ..)| name.to_lowercase());
+        (folders, files)
+    }
+
+    fn listed(dir: &Path) -> Listed {
+        let (folders, files, dates) = list_dir(Some(&dir.display().to_string())).unwrap();
+        let folders = folders.folders.into_iter().zip(dates.folders).collect();
+        let files = files.files.into_iter().zip(dates.files);
+        (
+            folders,
+            files.map(|(f, date)| (f.name, f.bytes, date)).collect(),
+        )
+    }
+
+    #[cfg(windows)]
+    fn link_dir(target: &Path, link: &Path) {
+        // Unlike a symlink, a junction needs no privilege.
+        use std::os::windows::process::CommandExt;
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    #[cfg(unix)]
+    fn link_dir(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// False when Windows doesn't let this user make symlinks.
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        return std::os::windows::fs::symlink_file(target, link).is_ok();
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(target, link).is_ok();
+    }
+
+    #[test]
+    fn list_dir_matches_each_entrys_own_metadata() -> Result<()> {
+        let outside = tempfile::tempdir()?;
+        let old = std::time::SystemTime::now() - Duration::from_secs(90_000);
+        let target = outside.path().join("target.bin");
+        std::fs::write(&target, vec![1; 4321])?;
+        std::fs::File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(old)?;
+        std::fs::create_dir(outside.path().join("album"))?;
+        std::fs::create_dir(outside.path().join("gone"))?;
+
+        let dir = tempfile::tempdir()?;
+        let at = |name: &str| dir.path().join(name);
+        for (name, bytes) in [
+            ("b.txt", 7),
+            ("A.txt", 70_000),
+            ("empty", 0),
+            (".secret", 3),
+        ] {
+            std::fs::write(at(name), vec![0; bytes])?;
+        }
+        std::fs::File::options()
+            .write(true)
+            .open(at("b.txt"))?
+            .set_modified(old)?;
+        std::fs::create_dir(at("Zoo"))?;
+        std::fs::create_dir(at("apes"))?;
+        std::fs::create_dir(at(".cache"))?;
+        std::fs::hard_link(&target, at("hard.bin"))?;
+        link_dir(&outside.path().join("album"), &at("linked folder"));
+        link_dir(&outside.path().join("gone"), &at("broken folder"));
+        std::fs::remove_dir(outside.path().join("gone"))?;
+        let symlinks = link_file(&target, &at("linked.bin"));
+        if symlinks {
+            assert!(link_file(
+                &outside.path().join("nothing"),
+                &at("broken.bin")
+            ));
+        }
+
+        let (folders, files) = listed(dir.path());
+        assert_eq!((folders.clone(), files.clone()), list_by_path(dir.path()));
+        let folders: Vec<_> = folders.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(folders, ["apes", "linked folder", "Zoo"]);
+        let files: Vec<_> = files
+            .iter()
+            .map(|(name, n, _)| (name.as_str(), *n))
+            .collect();
+        let mut expected = vec![("A.txt", 70_000), ("b.txt", 7), ("empty", 0)];
+        expected.push(("hard.bin", 4321));
+        if symlinks {
+            expected.push(("linked.bin", 4321));
+        }
+        assert_eq!(files, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn list_dir_shows_the_size_of_a_new_file_still_being_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut file = std::fs::File::create(dir.path().join("download.bin"))?;
+        file.write_all(&[1; 5000])?;
+        assert_eq!(listed(dir.path()).1[0].1, 5000);
+        Ok(())
+    }
+
+    #[test]
+    fn list_dir_shows_when_a_folder_last_gained_a_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("inbox"))?;
+        // Dates are whole seconds.
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(dir.path().join("inbox").join("new.txt"), b"1")?;
+        let listing = listed(dir.path());
+        assert_eq!(listing, list_by_path(dir.path()));
+        Ok(())
+    }
+
+    /// Windows can hold names it can't open by path. They were never listed.
+    #[cfg(windows)]
+    #[test]
+    fn list_dir_leaves_out_names_windows_cannot_open() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("ok.txt"), b"1")?;
+        let verbatim = dir.path().canonicalize()?;
+        for name in ["dot.", "space "] {
+            std::fs::write(verbatim.join(name), b"1")?;
+        }
+        let listing = listed(dir.path());
+        assert_eq!(listing, list_by_path(dir.path()));
+        assert_eq!(listing.1.len(), 1);
+        for name in ["dot.", "space "] {
+            std::fs::remove_file(verbatim.join(name))?;
+        }
         Ok(())
     }
 
