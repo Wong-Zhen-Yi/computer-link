@@ -290,6 +290,7 @@ async fn save(
         .await
     } else {
         transfer::reply_resume(send, part.written, compressed).await?;
+        part.wait_for_sender_hash();
         part.receive(recv, put.bytes, compressed, None, Some(&mut tracker), None)
             .await
     };

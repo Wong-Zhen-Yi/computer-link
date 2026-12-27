@@ -1491,7 +1491,8 @@ without replacing an existing name, adding ` (1)`, ` (2)`… before the
 extension. It cleans the name first: path separators, characters that aren't
 valid on Windows, trailing dots and Windows device names are replaced. A
 stream that carries extra bytes is refused, and its temporary
-file is deleted. Either side gives up after 30 seconds without progress.
+file is deleted. Either side gives up after 30 seconds without progress, apart
+from the waits for hashing described below.
 
 ### Large files and resuming
 
@@ -1509,6 +1510,15 @@ that gets no extension uses its default.
    `UploadReply::Resume { offset }` before sending bytes `offset..`.
 3. Without the resume handshake, the sender streams the raw file bytes
    immediately after `Upload`.
+
+Neither side may stay silent while it reads a long part from disk. The sender
+starts on bytes `offset..` at once and hashes `0..offset` in the background
+(`transfer::SendHash`). Older senders hash first, so the host allows extra time
+before the first resumed byte. The sender allows the same extra time for the
+host's answer, because the host hashes its part before `Resume`, and after a
+multi-path commit before `Saved`. The extra time is one second per 5 MB of
+file (`transfer::hash_wait`), at most an hour. It doesn't hide a lost
+connection, which QUIC ends after 20 seconds without packets.
 
 On the host (`transfer::Part`):
 
@@ -1593,8 +1603,10 @@ that the saved file matches the original byte-for-byte via SHA-256:
   the local file and replies `1` to skip (returning `Saved` without transferring
   bytes or creating a numbered duplicate) or `0` to proceed with a normal upload
   (opening `Part` and saving as `name (1)`).
-- On the sender, `transfer::stream_file` hashes `0..offset` from the local file
-  when resuming and hashes every uncompressed chunk sent. It fails the transfer
+- On the sender, `transfer::stream_file` hashes every uncompressed chunk sent.
+  When resuming, it hashes `0..offset` from the local file in the background,
+  reads again from disk whatever was sent meanwhile, and goes back to hashing
+  chunks as they are sent once it has caught up. It fails the transfer
   immediately if the host's `FileDigest` differs from the local SHA-256. With
   `cl send --verify` (or MCP `send_files` with `verify: true`), an older host
   that omits `FileDigest` is rejected, and if the local file's size or
