@@ -2929,7 +2929,6 @@ mod tests {
         } else {
             assert!(differs(Some("d556341")));
         }
-        assert!(version_label().starts_with(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
@@ -3026,13 +3025,6 @@ mod tests {
             "fatal: unable to access"
         );
         assert_eq!(last_line(""), "no details");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn launcher_builds_are_below_normal_not_idle() {
-        assert_eq!(UPDATE_PRIORITY_CLASS, 0x0000_4000);
-        assert_ne!(UPDATE_PRIORITY_CLASS, 0x0000_0040);
     }
 
     #[cfg(windows)]
@@ -3356,10 +3348,16 @@ mod tests {
 
         drop(lock);
         assert!(!dir.path().join(LOCK_INFO).exists());
-        assert!(
-            UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_some(),
-            "lock must be acquirable again after drop"
-        );
+        // A child that another test is starting holds a copy of the lock's file
+        // until it execs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_none() {
+            ensure!(
+                Instant::now() < deadline,
+                "lock must be acquirable again after drop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 

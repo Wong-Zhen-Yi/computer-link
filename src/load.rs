@@ -431,23 +431,6 @@ async fn watch(
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-    #[test]
-    fn measures_this_computers_cpu() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let reading = rt.block_on(async {
-            let mut meter = Meter::new().await;
-            let _ = meter.read().await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            meter.read().await
-        });
-        assert!(
-            reading.load.cpu_percent.is_some_and(|p| p <= 100),
-            "{reading:?}"
-        );
-        assert!(reading.hardware.memory_total.is_some());
-    }
-
     /// Priming in `Meter::new` plus the feed's half-second wait means the first
     /// published sample already has CPU %; without priming it would be blank.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -463,6 +446,7 @@ mod tests {
             reading.load.cpu_percent.is_some_and(|p| p <= 100),
             "expected CPU percent on the first published-style reading: {reading:?}"
         );
+        assert!(reading.hardware.memory_total.is_some());
     }
 
     /// Counts its readings, and says which one each was.
@@ -550,15 +534,7 @@ mod tests {
             gpu_celsius: Some(60),
         };
         let body = postcard::to_stdvec(&load).unwrap();
-        let (decoded, hardware): (HostLoad, HostHardware) = {
-            let (msg, rest) = postcard::take_from_bytes(&body).unwrap();
-            let ext = if rest.is_empty() {
-                HostHardware::default()
-            } else {
-                postcard::from_bytes(rest).unwrap_or_default()
-            };
-            (msg, ext)
-        };
+        let (decoded, hardware, ..) = crate::proto::split_load(&body).unwrap();
         assert_eq!(decoded, load);
         assert_eq!(hardware, HostHardware::default());
         let snap = hardware::Snapshot::from_host(

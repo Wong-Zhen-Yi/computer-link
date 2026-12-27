@@ -100,6 +100,17 @@ incremental = true
 debug = false
 strip = "symbols"
 
+# Builds for the CI workflow. Like a release build, but without debug info and without
+# optimizing this crate, which is nearly all of the build time once the
+# dependencies are cached.
+[profile.ci]
+inherits = "release"
+debug = false
+opt-level = 0
+
+[profile.ci.package."*"]
+opt-level = 3
+
 [build-dependencies]
 cc = "1"
 pkg-config = "0.3"
