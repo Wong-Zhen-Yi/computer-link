@@ -3,16 +3,17 @@
 //! A `Load` or `LanLoad` connection asks the host to measure about every two
 //! seconds and send each reading as a `HostLoad` plus a `HostHardware`
 //! extension and a `HostActivity` extension on the control stream. The host
-//! measures only while someone watches, and like previews it doesn't take the
-//! desktop session slot. Every watcher shares one measuring task ([`Feed`]),
-//! so NVML is queried at most once per reading however many launchers are watching.
+//! measures only while someone watches and for a few seconds after ([`LINGER`]),
+//! and like previews it doesn't take the desktop session slot. Every watcher
+//! shares one measuring task ([`Feed`]), so NVML is queried at most once per
+//! reading however many launchers are watching.
 //!
 //! Measurements come from [`crate::hardware`]. Older hosts that only send
 //! `HostLoad` still work: the extensions default to empty.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use tokio::sync::{Semaphore, oneshot, watch};
@@ -30,6 +31,12 @@ use crate::proto::{
 const EVERY: Duration = Duration::from_secs(2);
 /// The first reading waits this long, so CPU usage covers a real interval.
 const FIRST_AFTER: Duration = Duration::from_millis(500);
+/// How long the host keeps measuring after the last watcher leaves. The phone
+/// panel opens a new connection for every reading, about every two seconds.
+const LINGER: Duration = Duration::from_secs(10);
+/// A watcher that joins a running feed isn't sent a reading older than this,
+/// such as one from before the computer slept.
+const FRESH: Duration = Duration::from_secs(5);
 /// How many viewers a host serves at once.
 static SLOTS: Semaphore = Semaphore::const_new(8);
 /// A host that sends nothing for this long has stopped.
@@ -71,7 +78,11 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
         loop {
             // A watcher that joins a running feed gets its latest reading at
             // once instead of waiting for the next.
-            let latest = readings.borrow_and_update().clone();
+            let latest = readings
+                .borrow_and_update()
+                .as_ref()
+                .filter(|taken| taken.age() < FRESH)
+                .map(|taken| taken.value.clone());
             if let Some(Reading {
                 load,
                 hardware,
@@ -107,7 +118,7 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
         }
     }
     .await;
-    drop(feed);
+    feed.linger(LINGER);
     if conn.close_reason().is_some() {
         return Ok(());
     }
@@ -118,11 +129,35 @@ pub async fn serve(conn: quinn::Connection, mut send: quinn::SendStream) -> Resu
 static MEASURING: Mutex<Weak<Feed<Reading>>> = Mutex::new(Weak::new());
 
 /// Readings taken by one background task and shared by every watcher. The
-/// task starts with the first watcher and stops when the last one drops its
-/// `Arc`.
+/// task starts with the first watcher and stops when the last `Arc` drops.
+/// Watchers hold one, and [`Feed::linger`] holds one a little longer.
 struct Feed<T> {
-    readings: watch::Receiver<Option<T>>,
+    readings: watch::Receiver<Option<Taken<T>>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// A reading and when it was taken.
+struct Taken<T> {
+    value: T,
+    at: Instant,
+    /// `Instant` stands still while Linux and macOS sleep.
+    clock: SystemTime,
+}
+
+impl<T> Taken<T> {
+    fn now(value: T) -> Self {
+        Self {
+            value,
+            at: Instant::now(),
+            clock: SystemTime::now(),
+        }
+    }
+
+    fn age(&self) -> Duration {
+        self.at
+            .elapsed()
+            .max(self.clock.elapsed().unwrap_or_default())
+    }
 }
 
 impl<T: Clone + Send + Sync + 'static> Feed<T> {
@@ -141,7 +176,10 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
         F: Reader<T>,
     {
         let mut slot = slot.lock().unwrap();
-        if let Some(feed) = slot.upgrade() {
+        // A feed whose task failed has nothing more to give.
+        if let Some(feed) = slot.upgrade()
+            && !feed.task.is_finished()
+        {
             return feed;
         }
         let (tx, readings) = watch::channel(None);
@@ -152,7 +190,7 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
                 tokio::time::sleep(wait).await;
                 wait = every;
                 let reading = reader.read().await;
-                if tx.send(Some(reading)).is_err() {
+                if tx.send(Some(Taken::now(reading))).is_err() {
                     return;
                 }
             }
@@ -160,6 +198,18 @@ impl<T: Clone + Send + Sync + 'static> Feed<T> {
         let feed = Arc::new(Feed { readings, task });
         *slot = Arc::downgrade(&feed);
         feed
+    }
+
+    /// Gives up a watcher's hold on the feed after `grace`, so the next
+    /// watcher finds it running.
+    fn linger(self: Arc<Self>, grace: Duration) {
+        if self.task.is_finished() {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(grace).await;
+            drop(self);
+        });
     }
 }
 
@@ -506,7 +556,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(*a.borrow(), *b.borrow(), "both see the same reading");
+        let value = |r: &watch::Receiver<Option<Taken<usize>>>| r.borrow().as_ref().unwrap().value;
+        assert_eq!(value(&a), value(&b), "both see the same reading");
 
         // Two watchers, one reader: about one reading per period, not two.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -539,6 +590,136 @@ mod tests {
             .unwrap();
         assert_eq!(starts.load(SeqCst), 2);
         drop(third);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lingering_feed_serves_the_next_watcher_and_then_stops() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        static SLOT: Mutex<Weak<Feed<usize>>> = Mutex::new(Weak::new());
+        const FIRST: Duration = Duration::from_millis(1);
+        const EVERY: Duration = Duration::from_millis(20);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let join = || {
+            let (reads, starts) = (reads.clone(), starts.clone());
+            Feed::shared(&SLOT, FIRST, EVERY, move || {
+                starts.fetch_add(1, SeqCst);
+                async move { Counting(reads) }
+            })
+        };
+
+        let first = join();
+        first.readings.clone().changed().await.unwrap();
+        first.linger(Duration::from_secs(600));
+        // Watchers that come and go, as phone polls do, reuse the feed and
+        // find a reading waiting.
+        for _ in 0..50 {
+            let next = join();
+            assert!(next.readings.borrow().is_some());
+            next.linger(Duration::ZERO);
+        }
+        assert_eq!(starts.load(SeqCst), 1);
+
+        // With only short holds left, the feed stops by itself.
+        static SHORT: Mutex<Weak<Feed<usize>>> = Mutex::new(Weak::new());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counting = Counting(reads.clone());
+        let feed = Feed::shared(&SHORT, FIRST, EVERY, || async { counting });
+        feed.readings.clone().changed().await.unwrap();
+        feed.linger(Duration::from_millis(50));
+        tokio::time::timeout(Duration::from_secs(20), async {
+            // The reader is dropped with the task, and its count with it.
+            while Arc::strong_count(&reads) > 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the feed stops after its grace period");
+        assert!(SHORT.lock().unwrap().upgrade().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_feed_is_replaced_even_while_it_lingers() {
+        struct Failing;
+        impl Reader<usize> for Failing {
+            fn read(&mut self) -> impl Future<Output = usize> + Send {
+                let fail = || -> usize { panic!("the reader failed") };
+                async move { fail() }
+            }
+        }
+        static SLOT: Mutex<Weak<Feed<usize>>> = Mutex::new(Weak::new());
+        let failed = Feed::shared(&SLOT, Duration::ZERO, EVERY, || async { Failing });
+        assert!(failed.readings.clone().changed().await.is_err());
+        while !failed.task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let next = Feed::shared(&SLOT, Duration::ZERO, EVERY, || async {
+            Counting(Arc::default())
+        });
+        assert!(!Arc::ptr_eq(&failed, &next));
+        next.readings.clone().changed().await.unwrap();
+    }
+
+    #[test]
+    fn a_reading_from_before_a_sleep_is_not_fresh() {
+        let mut taken = Taken::now(());
+        assert!(taken.age() < FRESH);
+        // Linux and macOS: only the clock moved on.
+        taken.clock = SystemTime::now() - Duration::from_secs(3600);
+        assert!(taken.age() >= FRESH);
+        // A clock set back says nothing about age.
+        taken.clock = SystemTime::now() + Duration::from_secs(3600);
+        assert!(taken.age() < FRESH);
+    }
+
+    /// Prints how long the phone panel's polls wait for a reading in a new
+    /// process, then shows that the computer is left alone afterwards.
+    #[cfg(windows)]
+    #[ignore = "measures this computer for about half a minute"]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hardware_poll_timing() {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        fn cpu_ms() -> u64 {
+            let mut t = [FILETIME::default(); 4];
+            let [created, exited, kernel, user] = &mut t;
+            // SAFETY: every out-pointer is valid for the call.
+            unsafe { GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user) };
+            let ms = |t: FILETIME| {
+                ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10_000
+            };
+            ms(t[2]) + ms(t[3])
+        }
+        static SLOT: Mutex<Weak<Feed<Reading>>> = Mutex::new(Weak::new());
+        for poll in 0..6 {
+            let began = Instant::now();
+            let feed = Feed::shared(&SLOT, FIRST_AFTER, EVERY, Meter::new);
+            let mut readings = feed.readings.clone();
+            readings.wait_for(Option::is_some).await.unwrap();
+            let waited = began.elapsed();
+            let (age, fans) = {
+                let latest = readings.borrow();
+                let taken = latest.as_ref().unwrap();
+                (taken.age(), taken.value.fans.fans.len())
+            };
+            println!("poll {poll}: {waited:?} for a reading {age:?} old with {fans} fans");
+            feed.linger(LINGER);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        let left = Instant::now();
+        let before = cpu_ms();
+        while SLOT.lock().unwrap().strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!(
+            "stopped {:?} after the last poll's pause, using {} ms of CPU",
+            left.elapsed(),
+            cpu_ms() - before
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = cpu_ms();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        println!("then {} ms of CPU in 8 s", cpu_ms() - before);
     }
 
     #[test]
