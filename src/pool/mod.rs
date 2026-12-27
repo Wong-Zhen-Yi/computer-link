@@ -438,6 +438,30 @@ pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// Cross-platform `(total_mib, available_mib)` commit/pagefile memory reading.
+/// Returns `(Some, Some)` on Windows (where allocations fail at commit limit
+/// even while physical RAM is free) and `(None, None)` on other platforms.
+pub fn local_commit_memory_mib() -> (Option<u64>, Option<u64>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut stat: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        stat.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut stat) } != 0 {
+            (
+                Some(stat.ullTotalPageFile / (1024 * 1024)),
+                Some(stat.ullAvailPageFile / (1024 * 1024)),
+            )
+        } else {
+            (None, None)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (None, None)
+    }
+}
+
 fn local_heavy_lock_path() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("ASSET_GALLERY_LOCK") {
         let trimmed = raw.trim();
@@ -487,7 +511,21 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
     };
     let lock_busy =
         snap.heavy_lock_held || local_heavy_lock_path().is_some_and(|p| is_lock_file_busy(&p));
+    let max_heavy = snap.policy.max_heavy_jobs.max(1);
     let busy = !jobs.is_empty() || !snap.running.is_empty() || lock_busy;
+    let cpu_slots_used = if max_heavy > 1 {
+        snap.running
+            .iter()
+            .filter(|j| j.reserved_vram_mib == 0 && !j.whole_gpu)
+            .count()
+    } else {
+        usize::from(busy)
+    };
+    let cpu_busy = if max_heavy > 1 {
+        cpu_slots_used >= 1
+    } else {
+        busy
+    };
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -506,8 +544,8 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
         ram_total_mib: snap.ram_total_mib,
         ram_free_mib: snap.ram_free_mib,
         busy,
-        cpu_busy: busy,
-        cpu_slots_used: usize::from(busy),
+        cpu_busy,
+        cpu_slots_used,
         cpu_slots_total: 1,
         queued_jobs: snap.waiting.len(),
         active_jobs: active_names,

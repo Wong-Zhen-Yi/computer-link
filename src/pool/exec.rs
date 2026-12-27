@@ -726,9 +726,14 @@ pub(super) fn job_resources_for(
 }
 
 /// Evaluates local admission (excluding this job's own waiting reservation),
-/// waiting cleanly up to `wait_secs` if the load guard is holding or effective
-/// free RAM is insufficient, then acquires `~/.local/share/Alterra/heavy.lock`
-/// when `lock != LockMode::None`.
+/// waiting cleanly up to `wait_secs` if the lane lock is busy or the load guard
+/// is holding / effective free RAM is insufficient.
+///
+/// Phase 1 (waiting for the lane lock) registers with
+/// `reason = "queued for worker lane"` so queued jobs do not inflate active
+/// RAM/VRAM reservations or starve other lanes, and honors `--priority` order.
+/// Phase 2 (holding the lane lock) transitions to admission reservation before
+/// checking `can_admit`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn admit_local_job(
     run_id: &str,
@@ -743,29 +748,54 @@ pub(super) async fn admit_local_job(
 ) -> Result<Option<HeavyLockGuard>> {
     let is_unreal = is_unreal_job(kind, argv);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let _waiting = WaitingGuard::register(&WaitingReservation {
+    let (ram_total_mib, _) = local_memory_mib();
+    let policy = guard::GuardPolicy::for_machine(ram_total_mib);
+    let lock_lane = guard::resolve_local_lock_lane(lock, res, policy.max_heavy_jobs);
+    let queued_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut waiting_res = WaitingReservation {
         run_id: run_id.to_owned(),
         job: job_id.to_owned(),
         owner: res.owner.clone(),
         priority: res.priority,
         kind: kind.to_owned(),
+        lane: lock_lane.unwrap_or("none").to_owned(),
         pid: std::process::id(),
         reserved_ram_mib: res.reserve_ram_mib,
         reserved_vram_mib: res.reserve_vram_mib,
         whole_gpu: res.whole_gpu,
-        reason: "waiting for local load guard admission".to_owned(),
-        queued_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
-    });
+        reason: if lock_lane.is_some() {
+            "queued for worker lane".to_owned()
+        } else {
+            "waiting for local load guard admission".to_owned()
+        },
+        queued_ms,
+    };
+    let waiting = WaitingGuard::register(&waiting_res);
 
-    let heavy_guard = if lock != LockMode::None {
+    let heavy_guard = if let Some(lane_name) = lock_lane {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        Some(HeavyLockGuard::acquire(remaining, cancel_file).await?)
+        Some(
+            HeavyLockGuard::acquire_for_lane(
+                lane_name,
+                run_id,
+                res.priority,
+                queued_ms,
+                remaining,
+                cancel_file,
+            )
+            .await?,
+        )
     } else {
         None
     };
+
+    if lock_lane.is_some() {
+        waiting_res.reason = "waiting for local load guard admission".to_owned();
+        waiting.update(&waiting_res);
+    }
 
     loop {
         if cancel_file.is_some_and(Path::exists) {
