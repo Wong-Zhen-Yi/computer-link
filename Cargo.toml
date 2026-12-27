@@ -8,6 +8,8 @@ license = "MIT OR Apache-2.0"
 [features]
 default = ["legacy-vigem"]
 legacy-vigem = ["dep:vigem-rust"]
+# Lets `evals/` point the binary at a sandbox. Never enable it in an install.
+agent-eval = []
 
 [lib]
 name = "computer_link"

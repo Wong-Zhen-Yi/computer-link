@@ -3,19 +3,19 @@
 use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
 use super::Reply;
+use super::powershell::{self, Invocation};
 use crate::lan::{self, Route};
 use crate::{settings, tailnet};
 
@@ -25,7 +25,9 @@ const SSH_MUX_PERSIST_SECS: u64 = 60;
 #[cfg(unix)]
 const SSH_MUX_START_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(super) const DEFAULT_TIMEOUT: u64 = 20;
+/// Long enough for a check or a small script. At 20 s, agents lost commands
+/// that were about to finish and started them a second time.
+pub(super) const DEFAULT_TIMEOUT: u64 = 120;
 /// Just under the 600 s that Codex waits for a tool (`agents.rs`), so a
 /// command that hits the limit still gets its output back.
 pub(super) const MAX_TIMEOUT: u64 = 570;
@@ -41,7 +43,9 @@ const BATCH: &[&str] = &["-oBatchMode=yes", "-oStrictHostKeyChecking=yes"];
 #[serde(deny_unknown_fields)]
 pub(super) struct Args {
     pub(super) device: String,
-    pub(super) command: String,
+    pub(super) command: Option<String>,
+    /// A script on this computer to run there instead of `command`.
+    pub(super) script_file: Option<String>,
     pub(super) user: Option<String>,
     pub(super) port: Option<u16>,
     pub(super) via: Option<String>,
@@ -57,14 +61,19 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         "timeout_seconds must be between 1 and {MAX_TIMEOUT}"
     );
     let via = parse_via(args.via.as_deref())?;
+    let (command, shell) = command_or_script(
+        args.command,
+        args.script_file.as_deref().map(Path::new),
+        args.shell,
+    )?;
     let mut remote = Remote::prepare_with_options(
         &args.device,
-        args.command,
+        command,
         args.user,
         args.port,
         via,
         args.cwd.as_deref(),
-        args.shell.as_deref(),
+        shell.as_deref(),
     )
     .await?;
     remote.maybe_enable_mux().await;
@@ -75,11 +84,15 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     let mut stdout = Captured::default();
     let mut stderr = Captured::default();
     let limit = Duration::from_secs(timeout);
-    let mut status =
-        match tokio::time::timeout(limit, capture(&mut ssh, &mut stdout, &mut stderr)).await {
-            Ok(status) => Some(status?),
-            Err(_) => None,
-        };
+    let mut status = match tokio::time::timeout(
+        limit,
+        capture(&mut ssh, remote.stdin(), &mut stdout, &mut stderr),
+    )
+    .await
+    {
+        Ok(status) => Some(status?),
+        Err(_) => None,
+    };
     // If a multiplexed SSH channel failed to open (e.g. MaxSessions reached or
     // the master exited), fall back once to a direct non-muxed SSH connection.
     if remote.using_mux()
@@ -92,14 +105,20 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         direct.creation_flags(crate::CREATE_NO_WINDOW);
         stdout = Captured::default();
         stderr = Captured::default();
-        status = match tokio::time::timeout(limit, capture(&mut direct, &mut stdout, &mut stderr))
-            .await
+        status = match tokio::time::timeout(
+            limit,
+            capture(&mut direct, remote.stdin(), &mut stdout, &mut stderr),
+        )
+        .await
         {
             Ok(status) => Some(status?),
             Err(_) => None,
         };
     }
-    let stderr_text = stderr.text();
+    let stderr_text = powershell::plain_errors(&stderr.text());
+    let nothing_found = remote.powershell
+        && status.is_some_and(|s| s.code() == Some(1))
+        && stderr_text.trim().is_empty();
     let mut answer = json!({
         "exit_code": status.and_then(|s| s.code()),
         "stdout": stdout.text(),
@@ -107,11 +126,18 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
         "stderr_truncated": stderr.truncated(),
     });
     let hint = match status {
+        Some(_) if nothing_found => Some(
+            "PowerShell ends with 1 when its last command found nothing or reported failure, even \
+             if that was silenced. It wrote no error, so judge by stdout."
+                .to_owned(),
+        ),
         Some(status) => remote.hint(status, &stderr_text),
         None => {
             answer["timed_out"] = true.into();
             Some(format!(
-                "SSH timed out after {timeout} s. The remote command may still be running."
+                "SSH timed out after {timeout} s. The remote command may still be running: check on it \
+                 before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT}), or \
+                 pool_submit for long work."
             ))
         }
     };
@@ -119,19 +145,45 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     if let Some(hint) = hint {
         answer["hint"] = hint.into();
     }
-    Reply::json(&answer, !status.is_some_and(|s| s.success()))
+    Reply::json(
+        &answer,
+        !nothing_found && !status.is_some_and(|s| s.success()),
+    )
+}
+
+/// The options of `cl run`.
+pub struct RunOptions {
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub via: Route,
+    pub cwd: Option<String>,
+    pub shell: Option<String>,
+    pub script_file: Option<PathBuf>,
 }
 
 /// `cl run`: runs the command with this terminal's input and output, and
 /// returns its exit code.
-pub async fn run_in_terminal(
-    device: &str,
-    command: String,
-    user: Option<String>,
-    port: Option<u16>,
-    via: Route,
-) -> Result<i32> {
-    let mut remote = Remote::prepare(device, command, user, port, via).await?;
+pub async fn run_in_terminal(device: &str, command: String, options: RunOptions) -> Result<i32> {
+    let RunOptions {
+        user,
+        port,
+        via,
+        cwd,
+        shell,
+        script_file,
+    } = options;
+    let command = Some(command).filter(|c| !c.trim().is_empty());
+    let (command, shell) = command_or_script(command, script_file.as_deref(), shell)?;
+    let mut remote = Remote::prepare_with_options(
+        device,
+        command,
+        user,
+        port,
+        via,
+        cwd.as_deref(),
+        shell.as_deref(),
+    )
+    .await?;
     // Someone at a terminal can answer a password or host key prompt. An agent
     // or a script can't.
     let interactive = std::io::stderr().is_terminal();
@@ -147,10 +199,7 @@ pub async fn run_in_terminal(
     if !interactive {
         ssh_cmd.creation_flags(crate::CREATE_NO_WINDOW);
     }
-    let mut status = ssh_cmd
-        .status()
-        .await
-        .context("could not start the OpenSSH client (ssh)")?;
+    let mut status = remote.show(ssh_cmd, interactive).await?;
     if remote.using_mux() && status.code() == Some(255) {
         remote.disable_mux();
         let mut direct_cmd = remote.ssh(options);
@@ -159,10 +208,7 @@ pub async fn run_in_terminal(
         if !interactive {
             direct_cmd.creation_flags(crate::CREATE_NO_WINDOW);
         }
-        status = direct_cmd
-            .status()
-            .await
-            .context("could not start the OpenSSH client (ssh)")?;
+        status = remote.show(direct_cmd, interactive).await?;
     }
     if status.code() == Some(255) {
         // Usually ssh's own failure, which it has already explained.
@@ -173,6 +219,40 @@ pub async fn run_in_terminal(
         );
     }
     Ok(status.code().unwrap_or(255))
+}
+
+/// The command to run and its shell. A script file brings its own shell when it
+/// has a known extension.
+fn command_or_script(
+    command: Option<String>,
+    script_file: Option<&Path>,
+    shell: Option<String>,
+) -> Result<(String, Option<String>)> {
+    let Some(path) = script_file else {
+        return Ok((command.context("supply a command to run")?, shell));
+    };
+    ensure!(
+        command.is_none(),
+        "supply either a command or a script file, not both"
+    );
+    let script = std::fs::read_to_string(path)
+        .with_context(|| format!("could not read {} on this computer", path.display()))?;
+    let shell = shell.or_else(|| {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        let shell = match extension.as_str() {
+            "ps1" => "powershell",
+            "sh" => "sh",
+            "bash" => "bash",
+            _ => return None,
+        };
+        Some(shell.to_owned())
+    });
+    ensure!(
+        shell.is_some(),
+        "supply `shell` for {}: its extension is not .ps1, .sh or .bash",
+        path.display()
+    );
+    Ok((script.trim_start_matches('\u{feff}').to_owned(), shell))
 }
 
 fn parse_via(raw: Option<&str>) -> Result<Route> {
@@ -193,21 +273,15 @@ struct Remote {
     user: Option<String>,
     port: Option<u16>,
     command: String,
+    /// Sent to the command's standard input: a script too long for its line.
+    stdin: Option<Vec<u8>>,
+    /// Whether Computer Link starts PowerShell on the other side itself.
+    powershell: bool,
     #[cfg(unix)]
     mux_socket: Option<PathBuf>,
 }
 
 impl Remote {
-    async fn prepare(
-        device: &str,
-        command: String,
-        user: Option<String>,
-        port: Option<u16>,
-        via: Route,
-    ) -> Result<Self> {
-        Self::prepare_with_options(device, command, user, port, via, None, None).await
-    }
-
     async fn prepare_with_options(
         device: &str,
         command: String,
@@ -259,7 +333,8 @@ impl Remote {
         // headlessly inside the SSH session and never escalate into a visible
         // interactive desktop window. Callers that explicitly want a GUI app
         // on the remote desktop use `launch_app`.
-        let command = wrap_remote_command(&os, &command, cwd, shell)?;
+        let Invocation { command, stdin } = wrap_remote_command(&os, &command, cwd, shell)?;
+        let powershell = command.contains(" -NoProfile -NonInteractive -EncodedCommand ");
         Ok(Self {
             name,
             ip,
@@ -267,9 +342,56 @@ impl Remote {
             user,
             port,
             command,
+            stdin,
+            powershell,
             #[cfg(unix)]
             mux_socket: None,
         })
+    }
+
+    fn stdin(&self) -> Option<&[u8]> {
+        self.stdin.as_deref()
+    }
+
+    /// Runs `ssh` with this terminal's output, and its input unless a script
+    /// needs that. PowerShell's error stream is turned back into text.
+    async fn show(&self, mut ssh: Command, interactive: bool) -> Result<ExitStatus> {
+        // A password or host key prompt has to reach the person at once.
+        let clean = self.powershell && !interactive;
+        if self.stdin.is_some() {
+            ssh.stdin(Stdio::piped());
+        }
+        if clean {
+            ssh.stderr(Stdio::piped());
+        }
+        let mut child = ssh
+            .spawn()
+            .context("could not start the OpenSSH client (ssh)")?;
+        let input = child.stdin.take();
+        let errors = child.stderr.take();
+        let show_errors = async {
+            let Some(errors) = errors else { return Ok(()) };
+            let mut lines = BufReader::new(errors);
+            let mut line = Vec::new();
+            while lines.read_until(b'\n', &mut line).await? > 0 {
+                let text = String::from_utf8_lossy(&line);
+                let text = text.trim_end_matches(['\r', '\n']);
+                if text.starts_with("<Objs ") {
+                    eprint!(
+                        "{}",
+                        powershell::plain_errors(&format!("#< CLIXML\n{text}"))
+                    );
+                } else if text != "#< CLIXML" {
+                    eprintln!("{text}");
+                }
+                line.clear();
+            }
+            Ok(())
+        };
+        let (status, (), ()) =
+            tokio::try_join!(child.wait(), feed(input, self.stdin()), show_errors)
+                .context("could not run the SSH command")?;
+        Ok(status)
     }
 
     #[cfg(not(unix))]
@@ -420,6 +542,12 @@ impl Remote {
 
     /// How to fix a failure of ssh itself.
     fn hint(&self, status: ExitStatus, stderr: &str) -> Option<String> {
+        if stderr.contains("Python was not found; run without arguments") {
+            return Some(format!(
+                "`python` on {} is only the Microsoft Store shortcut. Use `py -3` instead.",
+                self.name
+            ));
+        }
         if status.code() != Some(255) {
             return None;
         }
@@ -436,8 +564,9 @@ impl Remote {
                 None => "the SSH login".to_owned(),
             };
             return Some(format!(
-                "{name} refused {login}. Pass the account's name on {name} as `user`, or ask \
-                 the user to save it in Computer Link's Terminal for {name}. The login must \
+                "{name} refused {login}. Don't guess account names or look for keys. If the user \
+                 has told you the account's name on {name}, pass it as `user`. Otherwise stop and \
+                 ask them to save it in Computer Link's Terminal for {name}. The login must \
                  also work without a password prompt, with an SSH key."
             ));
         }
@@ -447,13 +576,14 @@ impl Remote {
 
 /// Wraps a remote command with optional `cwd` and explicit `shell`.
 /// On Windows, `shell = "powershell"` uses `-EncodedCommand` (UTF-16LE Base64)
-/// so quotes, pipes, and `$variables` never break under `cmd.exe`.
+/// so quotes, pipes, and `$variables` never break under `cmd.exe`. A command
+/// that is itself `powershell -Command "…"` is sent the same way.
 pub(super) fn wrap_remote_command(
     os: &str,
     command: &str,
     cwd: Option<&str>,
     shell: Option<&str>,
-) -> Result<String> {
+) -> Result<Invocation> {
     let cwd = cwd.map(str::trim).filter(|s| !s.is_empty());
     if let Some(dir) = cwd {
         ensure!(
@@ -462,21 +592,31 @@ pub(super) fn wrap_remote_command(
         );
     }
     let is_windows = os.eq_ignore_ascii_case("windows");
-    let shell_kind = shell.map(|s| s.trim().to_ascii_lowercase());
+    let mut shell_kind = shell.map(|s| s.trim().to_ascii_lowercase());
+    let mut command = command;
+    let nested = is_windows
+        .then(|| powershell::nested_script(command))
+        .flatten();
+    if let Some(script) = &nested
+        && matches!(
+            shell_kind.as_deref(),
+            None | Some("default" | "cmd" | "powershell")
+        )
+    {
+        command = script;
+        shell_kind = Some("powershell".to_owned());
+    }
 
     match shell_kind.as_deref() {
         None | Some("default") => {
             if let Some(dir) = cwd {
                 if is_windows {
-                    Ok(format!(
-                        "cd /d \"{}\" && {command}",
-                        dir.replace('"', "\"\"")
-                    ))
+                    Ok(format!("cd /d \"{}\" && {command}", dir.replace('"', "\"\"")).into())
                 } else {
-                    Ok(format!("cd {} && {command}", posix_quote(dir)))
+                    Ok(format!("cd {} && {command}", posix_quote(dir)).into())
                 }
             } else {
-                Ok(command.to_owned())
+                Ok(command.to_owned().into())
             }
         }
         Some("powershell") => {
@@ -486,11 +626,8 @@ pub(super) fn wrap_remote_command(
                 script.push_str(&format!("Set-Location -LiteralPath {ps_dir}; "));
             }
             script.push_str(command);
-            let encoded = encode_powershell_utf16le_base64(&script);
             let exe = if is_windows { "powershell.exe" } else { "pwsh" };
-            Ok(format!(
-                "{exe} -NoProfile -NonInteractive -EncodedCommand {encoded}"
-            ))
+            Ok(powershell::invocation(exe, &script))
         }
         Some("cmd") => {
             ensure!(
@@ -498,12 +635,9 @@ pub(super) fn wrap_remote_command(
                 "shell `cmd` is only supported on Windows targets"
             );
             if let Some(dir) = cwd {
-                Ok(format!(
-                    "cd /d \"{}\" && {command}",
-                    dir.replace('"', "\"\"")
-                ))
+                Ok(format!("cd /d \"{}\" && {command}", dir.replace('"', "\"\"")).into())
             } else {
-                Ok(command.to_owned())
+                Ok(command.to_owned().into())
             }
         }
         Some("bash") | Some("sh") => {
@@ -514,7 +648,7 @@ pub(super) fn wrap_remote_command(
                 command.to_owned()
             };
             let flag = if bin == "bash" { "-lc" } else { "-c" };
-            Ok(format!("{bin} {flag} {}", posix_quote(&inner)))
+            Ok(format!("{bin} {flag} {}", posix_quote(&inner)).into())
         }
         Some(other) => bail!("invalid shell `{other}`: use default, powershell, cmd, bash, or sh"),
     }
@@ -527,7 +661,7 @@ fn posix_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn encode_powershell_utf16le_base64(script: &str) -> String {
+pub(super) fn encode_powershell_utf16le_base64(script: &str) -> String {
     let mut bytes = Vec::with_capacity(script.len() * 2);
     for unit in script.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());
@@ -535,7 +669,7 @@ fn encode_powershell_utf16le_base64(script: &str) -> String {
     base64_encode(&bytes)
 }
 
-fn base64_encode(input: &[u8]) -> String {
+pub(super) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -686,25 +820,42 @@ impl Captured {
 /// `stdout` and `stderr`.
 async fn capture(
     command: &mut Command,
+    input: Option<&[u8]>,
     stdout: &mut Captured,
     stderr: &mut Captured,
 ) -> Result<ExitStatus> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("could not start the OpenSSH client (ssh)")?;
+    let stdin = child.stdin.take();
     let out = child.stdout.take().expect("stdout is piped");
     let err = child.stderr.take().expect("stderr is piped");
-    let (status, (), ()) = tokio::try_join!(
+    let (status, (), (), ()) = tokio::try_join!(
         child.wait(),
+        feed(stdin, input),
         read_output(out, stdout),
         read_output(err, stderr)
     )
     .context("could not collect SSH command output")?;
     Ok(status)
+}
+
+/// Writes `input` and closes the pipe. A command that ends without reading it
+/// all has its own error to show.
+async fn feed(pipe: Option<impl AsyncWrite + Unpin>, input: Option<&[u8]>) -> std::io::Result<()> {
+    if let (Some(mut pipe), Some(input)) = (pipe, input) {
+        let _ = pipe.write_all(input).await;
+        let _ = pipe.shutdown().await;
+    }
+    Ok(())
 }
 
 async fn read_output(mut pipe: impl AsyncRead + Unpin, kept: &mut Captured) -> std::io::Result<()> {
@@ -813,6 +964,22 @@ mod tests {
     }
 
     #[test]
+    fn a_command_or_a_script_file_says_what_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("check.ps1");
+        std::fs::write(&script, "\u{feff}Get-Date").unwrap();
+        assert_eq!(
+            command_or_script(None, Some(&script), None).unwrap(),
+            ("Get-Date".to_owned(), Some("powershell".to_owned()))
+        );
+        assert!(command_or_script(None, None, None).is_err());
+        assert!(command_or_script(Some("dir".into()), Some(&script), None).is_err());
+        let unknown = dir.path().join("check.txt");
+        std::fs::write(&unknown, "dir").unwrap();
+        assert!(command_or_script(None, Some(&unknown), None).is_err());
+    }
+
+    #[test]
     fn long_output_keeps_its_start_and_end() {
         let mut kept = Captured::default();
         kept.push(&[b'a'; OUTPUT_HEAD]);
@@ -835,7 +1002,7 @@ mod tests {
         command.args(["-c", "echo begun; echo odd >&2; exec sleep 30"]);
         let timed = tokio::time::timeout(
             Duration::from_secs(2),
-            capture(&mut command, &mut out, &mut err),
+            capture(&mut command, None, &mut out, &mut err),
         );
         assert!(timed.await.is_err());
         assert_eq!((out.text(), err.text()), ("begun\n".into(), "odd\n".into()));
@@ -868,6 +1035,8 @@ mod tests {
             user: Some("sam".into()),
             port: None,
             command: "ls".into(),
+            stdin: None,
+            powershell: false,
             mux_socket: None,
         };
         let ended = |code: i32| ExitStatus::from_raw(code << 8);
@@ -893,6 +1062,8 @@ mod tests {
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
+            stdin: None,
+            powershell: false,
             #[cfg(unix)]
             mux_socket: None,
         };
@@ -916,6 +1087,8 @@ mod tests {
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
+            stdin: None,
+            powershell: false,
             mux_socket: Some(PathBuf::from("/tmp/cl-test-mux")),
         };
         assert!(remote.using_mux());
@@ -946,7 +1119,8 @@ mod tests {
             Some(r"C:\My Projects\App"),
             Some("powershell"),
         )
-        .unwrap();
+        .unwrap()
+        .command;
         assert!(ps.starts_with("powershell.exe -NoProfile -NonInteractive -EncodedCommand "));
         let b64 = ps.rsplit_once(' ').unwrap().1;
         let expected_script = "Set-Location -LiteralPath 'C:\\My Projects\\App'; Get-ChildItem | Select-Object -First 2";
@@ -958,7 +1132,9 @@ mod tests {
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
 
-        let unix = wrap_remote_command("linux", "ls -la", Some("/tmp/a b"), Some("bash")).unwrap();
+        let unix = wrap_remote_command("linux", "ls -la", Some("/tmp/a b"), Some("bash"))
+            .unwrap()
+            .command;
         assert_eq!(unix, r#"bash -lc 'cd '\''/tmp/a b'\'' && ls -la'"#);
 
         assert!(wrap_remote_command("linux", "dir", None, Some("cmd")).is_err());
@@ -980,7 +1156,9 @@ mod tests {
             r#""C:\Apps\blender.exe" -b scene.blend -f 1"#,
             r#"C:\Tools\worker.exe --run"#,
         ] {
-            let wrapped = wrap_remote_command("windows", raw, None, None).unwrap();
+            let wrapped = wrap_remote_command("windows", raw, None, None)
+                .unwrap()
+                .command;
             assert_eq!(wrapped, raw);
             assert!(!wrapped.to_ascii_lowercase().contains("schtasks"));
         }

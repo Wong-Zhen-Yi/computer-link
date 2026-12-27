@@ -1,0 +1,32 @@
+# Repository Guidelines
+
+## Platform Support
+
+Every feature must work on Windows, Linux, and macOS unless the user explicitly narrows the scope. Use platform-specific implementations where needed to provide the same user-facing behavior. Verify each platform and report any verification gaps before calling the feature complete.
+
+## Project Structure
+
+Computer Link (formerly Open Remote Desktop, ORD) is a Rust 2024 project that builds one `computer-link` binary, installed as `cl`, plus a legacy `ord` binary that only exists so copies from before the rename keep updating. Linux X11 is the primary target. `src/lib.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
+
+## Build and Development
+
+Install Rust and the GStreamer development packages listed in the README’s Build section.
+
+- `cargo build --release` builds the executable at `target/release/computer-link`.
+- `./target/release/computer-link config --check` reports dependency, encoder, and network diagnostics.
+- `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
+- `cargo clippy --release --all-targets` lints the binary and tests.
+
+For a linked T3 Code worktree, run `bash scripts/share-worktree-cargo.sh` as a worktree creation script or before the first Cargo build. It adds a local Cargo config pointing to `target/t3-worktrees` in the main checkout. Use `cargo metadata --format-version 1 --no-deps` to find the configured output directory. Builds in this worktree family share artifacts, so copy a binary out before building another branch if you need to keep it. A clean of the shared target affects every linked worktree that uses it.
+
+## Coding Conventions
+
+Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functions, and `PascalCase` for Rust types. Match the surrounding JavaScript style in the Chrome extension. Append protocol variants in `src/proto.rs` and preserve existing discriminant positions because postcard encodes variants by index.
+
+## Testing
+
+Use Rust’s built-in test harness. Give test functions descriptive `snake_case` names that state the expected behavior. Run `cargo test` for unit tests and Linux CLI integration tests in `tests/linux_cli.rs`. The CLI tests isolate home and XDG paths in temporary directories. See the README’s Tests section for the ignored desktop smoke tests that require a second host.
+
+## Commits and Pull Requests
+
+Use concise imperative subjects, as in “Add clipboard sync to desktop sessions.” In pull requests, summarize the behavior change, list the checks run, link related issues when available, and include screenshots for visible UI changes. Update `README.md` and `docs/design.md` when behavior changes.

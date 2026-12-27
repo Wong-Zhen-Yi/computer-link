@@ -506,10 +506,16 @@ another computer over SSH:
 ```sh
 cl run room-pc hostname
 cl run --user sam room-pc "dir /b"
+cl run --shell powershell room-pc 'Get-Process | Sort-Object CPU | Select-Object -Last 5'
+cl run --script ./check.ps1 room-pc
 ```
 
 Options go before the computer's name; everything after it is the command, in
-that computer's shell syntax. `cl run` ends with the command's exit code.
+that computer's shell syntax. With `--shell powershell` the quotes, pipes and
+`$variables` in it arrive unchanged; put it in single quotes so your own shell
+leaves them alone. `--script` runs a `.ps1`, `.sh` or `.bash` file from this
+computer there, and `--cwd` sets the folder. `cl run` ends with the command's
+exit code.
 Without `--user` it signs in with the user name saved in the launcher's
 Terminal, or else your SSH configuration. It needs the same SSH setup as the
 Terminal.
@@ -1075,7 +1081,7 @@ T3 Code can use it to work with your devices.
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `create_dirs`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
-| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` uses UTF-16LE `-EncodedCommand` on Windows). On Windows without an explicit `shell`, GUI-looking launches are started on the interactive desktop |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. For quick commands: builds, tests and renders belong in `pool_submit` |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
@@ -1156,7 +1162,7 @@ starts Notepad on room-pc.
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
 `hostname` as `sam`. Without `user`, the tool uses the user name saved
 for that computer in the launcher's Terminal, or else your SSH configuration for
-the Tailscale IP. `timeout_seconds` defaults to 20 and accepts 1–570. The tool
+the Tailscale IP. `timeout_seconds` defaults to 120 and accepts 1–570. The tool
 returns up to 32 KiB each of stdout and stderr: the first 8 KiB and the last
 24 KiB, with flags indicating when anything between was left out. On timeout
 the tool returns the output so far and closes its SSH connection. The remote
@@ -1421,6 +1427,9 @@ cargo test
 Release builds are incremental too: after the first `--release` build, a small
 edit recompiles only what it changed. If a build fails while linking (`linking with`),
 run `cargo clean --release -p computer-link` and build again.
+
+To check how coding agents get on with the MCP tools and `cl run`, see
+[`evals/README.md`](../evals/README.md) (Windows only).
 
 To measure what building costs, the way updates build it, run
 `scripts/bench-build.sh [FROM] [TO]` (Git Bash on Windows). It builds FROM with

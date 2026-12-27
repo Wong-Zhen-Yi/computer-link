@@ -215,6 +215,11 @@ pub struct Peer {
 }
 
 pub fn tailscale_bin() -> PathBuf {
+    // Agent evals (`evals/`) answer from a made-up tailnet.
+    #[cfg(feature = "agent-eval")]
+    if let Some(exe) = std::env::var_os("CL_EVAL_TAILSCALE") {
+        return exe.into();
+    }
     #[cfg(target_os = "linux")]
     for path in [
         "/usr/bin/tailscale",

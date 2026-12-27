@@ -56,6 +56,11 @@ impl Default for Settings {
 }
 
 pub fn data_dir() -> Result<PathBuf> {
+    // Agent evals (`evals/`) must never read or write the real install's data.
+    #[cfg(feature = "agent-eval")]
+    if let Some(dir) = std::env::var_os("CL_EVAL_DATA_DIR") {
+        return Ok(dir.into());
+    }
     eframe::storage_dir(APP_ID).context("could not find Computer Link's user data directory")
 }
 

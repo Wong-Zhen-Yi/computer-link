@@ -65,7 +65,8 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     let command = ssh_launch_command(&device.os, &args.program, &args.args)?;
     let ssh_reply = ssh::run(ssh::Args {
         device: args.device,
-        command,
+        command: Some(command),
+        script_file: None,
         user: args.user,
         port: None,
         via: None,
