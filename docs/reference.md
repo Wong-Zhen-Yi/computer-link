@@ -154,8 +154,8 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
    The `release-update` Cargo profile builds into `target/update/build/release-update`
    with incremental compilation and no debug info. The first build there
    compiles dependencies from scratch and takes several minutes. Later builds
-   reuse compiled artifacts. A manual `cargo build --release` still includes
-   line numbers. Cargo output shows in the terminal. When an update is retried for the
+   reuse compiled artifacts. A manual `cargo build --release` is also
+   incremental, but still includes line numbers. Cargo output shows in the terminal. When an update is retried for the
    same commit, Cargo can reuse the build if its files are still current.
    If linking fails or the built program cannot confirm its commit, the
    updater clears Computer Link's own build files and tries once more. A build
@@ -182,7 +182,8 @@ opened without a terminal (sign-in, the tray, the Chrome extension), where
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
   seconds of the clone's copy of `origin/main` moving, as a `git push` or
   `git pull` in that clone does.
-- A newer commit builds by itself as soon as it is known, at low priority so
+- A newer commit builds by itself once no other has followed it for 30 minutes,
+  or once it is 4 hours ahead of the running build, at low priority so
   it doesn't take the CPU from a game. Cargo's progress shows under
   **Activity**. Then it installs, runs `cl config`, and restarts.
 - A laptop on battery waits until it is plugged in, and asks your other
@@ -243,7 +244,7 @@ With automatic updates enabled, Computer Link can also update other devices
 on your tailnet when a new commit reaches the remote default branch. The background host watches
 the source checkout's remote branch and periodically fetches upstream. It uses
 that same fetch for its own automatic update. When a
-new commit appears (or a device comes online running an older commit), it sends
+new commit has been the newest for 30 minutes (or a device comes online running an older commit), it sends
 a remote update request over Tailscale to each capable host running a different
 commit, and updates itself without waiting for a session to end. When background hosting is off, the open
 launcher propagates new commits to your other online devices the same way.
@@ -1416,6 +1417,10 @@ the current executable and a launcher. Run the staged `cl benchmark` (Windows
 ```sh
 cargo test
 ```
+
+Release builds are incremental too: after the first `--release` build, a small
+edit recompiles only what it changed. If a build fails while linking (`linking with`),
+run `cargo clean --release -p computer-link` and build again.
 
 To measure what building costs, the way updates build it, run
 `scripts/bench-build.sh [FROM] [TO]` (Git Bash on Windows). It builds FROM with

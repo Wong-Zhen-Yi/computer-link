@@ -1157,13 +1157,10 @@ mod tests {
         );
         assert_eq!(read(r#"{"t":"release"}"#), Some(Input::ReleaseAll));
         assert_eq!(read(r#"{"t":"nonsense"}"#), None);
-    }
-
-    #[test]
-    fn a_page_keyframe_request_is_handled_by_the_bridge() {
-        let request = serde_json::from_str::<PageInput>(r#"{"t":"keyframe"}"#).unwrap();
-        assert!(matches!(request, PageInput::Keyframe));
-        assert_eq!(request.into_input(), None);
+        // A keyframe request is for the bridge, not input for the host.
+        let keyframe = serde_json::from_str::<PageInput>(r#"{"t":"keyframe"}"#).unwrap();
+        assert!(matches!(keyframe, PageInput::Keyframe));
+        assert_eq!(keyframe.into_input(), None);
     }
 
     #[test]
