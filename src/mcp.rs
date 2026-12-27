@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::lan::Route;
-use crate::{client, launcher, monitors, pool, proto, sync, transfer};
+use crate::{client, computer_use, launcher, monitors, pool, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
@@ -77,8 +77,7 @@ For PowerShell on Windows pass `shell: \"powershell\"` and the bare script to `r
 `py -3`; `python` there is usually only the Microsoft Store shortcut. \
 When a device refuses the SSH login, don't guess account names or look for keys: tell the user. \
 `send_files` supports `create_dirs: true`. \
-`start_session` opens a desktop window the user watches and controls; the agent cannot see or \
-control the remote screen itself.";
+`start_session` opens a desktop window the user watches and controls.";
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 /// How to cancel each tool call still running, by its request ID as JSON.
@@ -172,6 +171,7 @@ fn run() -> Result<()> {
         }
     }
     if let Some(rt) = runtime {
+        rt.block_on(computer_use::end());
         rt.shutdown_timeout(Duration::from_millis(200));
     }
     // The client closed stdin, which is how MCP clients shut a server down.
@@ -287,7 +287,7 @@ fn parse_message(message: &Value) -> ParsedMessage<'_> {
         "server/discover" => Ok(json!({
             "supportedVersions": supported_versions(),
             "capabilities": capabilities(),
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(),
         })),
         "initialize" if !stateless => Ok(initialize(params)),
         "ping" => Ok(json!({})),
@@ -368,8 +368,12 @@ fn initialize(params: &Value) -> Value {
         "protocolVersion": version,
         "capabilities": capabilities(),
         "serverInfo": server_info(),
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions(),
     })
+}
+
+fn instructions() -> String {
+    [INSTRUCTIONS, computer_use::INSTRUCTIONS].concat()
 }
 
 fn supported_versions() -> Vec<&'static str> {
@@ -390,13 +394,24 @@ fn server_info() -> Value {
     })
 }
 
-fn port_schema() -> Value {
+pub(crate) fn port_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 1,
         "maximum": 65535,
         "description": format!("The host's Computer Link port. Defaults to {}.", proto::DEFAULT_PORT),
     })
+}
+
+/// The name of one of the user's devices, and where it would be hosting.
+pub(crate) async fn host_address(
+    device: &str,
+    port: u16,
+) -> Result<(String, std::net::SocketAddr)> {
+    let status = crate::tailnet::status().await?;
+    let (ip, node) = ssh::find(&status, device)?;
+    let name = node.host_name.clone();
+    Ok((name, (ip, check_port(port)?).into()))
 }
 
 fn device_schema() -> Value {
@@ -776,6 +791,7 @@ fn tools() -> Value {
         },
     ]);
     tools.as_array_mut().unwrap().extend(pool_tools());
+    tools.as_array_mut().unwrap().extend(computer_use::tools());
     for tool in tools.as_array_mut().into_iter().flatten() {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
@@ -1044,6 +1060,9 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         None | Some(Value::Null) => json!({}),
         Some(args) => args.clone(),
     };
+    if let Some(answer) = computer_use::call(name, args.clone()).await {
+        return Ok(json!({ "content": answer.content, "isError": answer.failed }));
+    }
     let outcome = match name {
         "list_devices" => with(args, list_devices).await,
         "send_files" => with(args, send_files).await,
@@ -2321,6 +2340,9 @@ mod tests {
                 "pool_cancel",
                 "pool_map",
                 "pool_pipeline",
+                "computer_use_start",
+                "computer_use_step",
+                "computer_use_stop",
             ]
         );
         for tool in tools.as_array().unwrap() {

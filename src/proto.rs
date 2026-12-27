@@ -243,6 +243,11 @@ pub enum Request {
     UpdateHealth,
     /// Read-only, authenticated pool load-guard snapshot JSON for this host.
     PoolGuard,
+    /// Lets a coding agent use one app at a time on the host, through Freefall.
+    /// After `Reply::ComputerUse`, the stream carries the calls and answers of
+    /// `computer_use::serve`. The host runs only apps its user allowed there.
+    /// Accepted only over Tailscale.
+    ComputerUse,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -298,6 +303,8 @@ pub enum Reply {
     UpdateHealth(crate::update::Health),
     /// Answers `Request::PoolGuard` with a JSON-encoded `pool::guard::GuardSnapshot`.
     PoolGuard(String),
+    /// Accepts a `ComputerUse` request.
+    ComputerUse,
 }
 
 /// Client-to-host messages sent on a `Terminal` / `LanTerminal` stream after

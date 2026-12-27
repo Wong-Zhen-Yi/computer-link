@@ -866,7 +866,7 @@ async fn handle(
             }
         }
     };
-    let (conn, mut send, recv, (hello, extensions)) =
+    let (conn, mut send, mut recv, (hello, extensions)) =
         tokio::time::timeout(source.hello_wait(), async {
             let conn = if direct_lan {
                 incoming
@@ -1114,6 +1114,11 @@ async fn handle(
             })
             .await??;
             return reply(&mut send, Reply::PoolGuard(json)).await;
+        }
+        (Some(peer), Request::ComputerUse) => {
+            log::info!("{} connected an agent for computer use", peer.device);
+            proto::write_msg(&mut send, &Reply::ComputerUse).await?;
+            return crate::computer_use::serve(&conn, &mut send, &mut recv).await;
         }
         (Some(peer), Request::Update) => {
             if *shared.in_session.borrow() || update::streaming() {

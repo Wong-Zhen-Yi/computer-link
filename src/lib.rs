@@ -10,6 +10,7 @@ mod budget;
 mod chrome;
 mod client;
 mod clipboard;
+mod computer_use;
 mod config;
 mod cursor;
 mod display_topology;
@@ -352,6 +353,11 @@ enum Command {
     Mcp {
         #[command(subcommand)]
         command: Option<mcp::Subcommand>,
+    },
+    /// Choose which apps on this computer coding agents may see and operate.
+    ComputerUse {
+        #[command(subcommand)]
+        action: Option<computer_use::Action>,
     },
     /// List your Tailscale devices and which ones are hosting.
     Devices {
@@ -760,6 +766,7 @@ fn dispatch(command: Command) -> Result<()> {
         #[cfg(windows)]
         Command::WindowsSuspend => power::suspend_windows(),
         Command::Mcp { command } => mcp::main(command),
+        Command::ComputerUse { action } => computer_use::main(action),
         Command::Devices { port, json } => single_thread_runtime()?.block_on(devices(port, json)),
         Command::Run {
             user,
