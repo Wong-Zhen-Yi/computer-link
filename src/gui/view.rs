@@ -1796,13 +1796,15 @@ impl Gui {
         let mode = self.screen_mode_for(&target);
         let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
         // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, Transfers, and Agents, which need
-        // the full well whether or not the computer is hosting.
+        // Choose Monitor on this computer, Transfers, Agents, and Renders,
+        // which need the full well whether or not the computer is hosting.
         let height = if can_share
             || choose_local
             || matches!(
                 mode,
-                screen::ScreenMode::Transfers | screen::ScreenMode::Agents
+                screen::ScreenMode::Transfers
+                    | screen::ScreenMode::Agents
+                    | screen::ScreenMode::Renders
             ) {
             (ui.available_height() - backups).max(240.0)
         } else {
@@ -4815,12 +4817,13 @@ mod tests {
                 last_output
             };
 
-            // 1. Main workspace across all 4 Screen tabs.
+            // 1. Main workspace across all 5 Screen tabs.
             for (tab_name, tab_mode) in [
                 ("preview", screen::ScreenMode::Preview),
                 ("transfers", screen::ScreenMode::Transfers),
                 ("choose_monitor", screen::ScreenMode::ChooseMonitor),
                 ("agents", screen::ScreenMode::Agents),
+                ("renders", screen::ScreenMode::Renders),
             ] {
                 app.set_screen_mode_for("wong2014-ms-7d14", tab_mode);
                 let output = run_screen(&mut app, tab_name, 4);
@@ -4849,6 +4852,7 @@ mod tests {
                                         | "Transfers"
                                         | "Choose Monitor"
                                         | "Agents"
+                                        | "Renders"
                                 )
                             {
                                 let visible_right =

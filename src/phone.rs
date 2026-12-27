@@ -9,7 +9,7 @@ mod agents;
 mod desktop;
 mod displays;
 mod files;
-mod status;
+pub(crate) mod status;
 mod terminal;
 
 use std::convert::Infallible;
