@@ -49,6 +49,7 @@ html, body {
 #tabs button { flex: none; min-height: 40px; padding: 0 .7rem; background: none; color: var(--muted); font-size: .9rem; white-space: nowrap; }
 #tabs [aria-current] { background: var(--selected); color: var(--text); }
 #choose { display: none; }
+#view-only { flex: none; max-width: 5rem; padding: 0 .4rem; color: var(--accent); background: var(--selected); }
 .ipad-only { display: none; }
 button[aria-pressed="true"].sm-btn { background: var(--selected); color: var(--text); }
 
@@ -71,7 +72,8 @@ dialog .screens { --max-height: 220px; margin-top: 1rem; }
 #opt-pad-status { font-size: .88rem; }
 #more-sheet .field-row + .choices { margin-top: .85rem; }
 #clip-copy-local { margin-top: .4rem; }
-#clip-copy-local + .field-note { margin-top: .9rem; }
+#clip-status:empty { display: none; }
+#clip-sheet label { display: block; margin: .9rem 0 .4rem; }
 #desk-upload-prog { width: 100%; margin-top: .6rem; }
 #gestures { margin-top: .75rem; }
 #gestures div { display: flex; justify-content: space-between; gap: 1rem; padding: .5rem 0; }
@@ -95,7 +97,8 @@ dialog * + h2 { margin-top: 1.25rem; }
 @media (min-aspect-ratio: 1/1) and (max-height: 500px) {
   #app:not(.typing) { flex-direction: row; padding: 0 var(--right) 0 0; background: var(--bar); }
   #app:not(.typing) #bar { order: -1; flex-direction: column; padding: 8px 4px max(8px, var(--bottom)) max(4px, var(--left)); }
-  #app:not(.typing) #keyboard { margin-top: auto; }
+  #app:not(.typing) :is(#keyboard, #view-only) { margin-top: auto; }
+  #app:not(.typing) #view-only { max-width: 44px; padding: 0; font-size: .76rem; }
   #app:not(.typing) #tabs { display: none; }
   #app:not(.typing) #choose { display: grid; }
 }

@@ -59,7 +59,18 @@ button, input {
   touch-action: manipulation;
 }
 button { padding: 0 1rem; background: var(--raised); }
-input[type="file"] { max-width: 100%; }
+input[type="file"] { max-width: 100%; padding: .35rem; font-size: 1rem; }
+input::file-selector-button {
+  min-height: 36px;
+  margin-right: .6rem;
+  border: 0;
+  border-radius: 8px;
+  padding: 0 .65rem;
+  background: var(--selected);
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+}
 button:active { background: var(--hover); }
 button:disabled { opacity: .45; }
 button.primary { background: var(--accent); color: var(--ink); font-weight: 600; }
@@ -144,14 +155,22 @@ dialog .choices { display: grid; gap: .5rem; margin-top: 1.1rem; }
 
 .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; margin-bottom: .75rem; }
 .sheet-head h2 { margin: 0; font-size: 1.2rem; }
-.sheet-head .close-btn { flex: none; min-height: 36px; min-width: 36px; padding: 0 .65rem; border-radius: 10px; font-size: .9rem; color: var(--muted); }
+@media (min-height: 540px) {
+  dialog { scroll-padding-top: 5rem; }
+  .sheet-head { position: sticky; top: -1.25rem; z-index: 1; background: var(--panel); margin-top: -1.25rem; padding: .85rem 0 .5rem; margin-bottom: .25rem; }
+}
+.sheet-head .close-btn { flex: none; min-width: 44px; padding: 0 .65rem; border-radius: 10px; font-size: .9rem; color: var(--muted); }
 
 .seg { display: flex; overflow-wrap: normal; gap: 4px; padding: 3px; border-radius: 12px; background: var(--bg); }
 .seg button { flex: 1 1 auto; min-height: 36px; padding: 0 .6rem; border-radius: 9px; background: none; color: var(--muted); font-size: .9rem; font-weight: 500; }
 .seg button[aria-pressed="true"], .seg button[aria-selected="true"] { background: var(--selected); color: var(--text); font-weight: 600; }
 
 .subtabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: .85rem; overflow-x: auto; scrollbar-width: none; }
-.subtabs button { flex: none; position: relative; min-height: 40px; padding: 0 .8rem; background: none; border-radius: 0; color: var(--muted); font-size: .92rem; font-weight: 600; }
+.subtabs button { flex: auto; position: relative; padding: 0 .4rem; white-space: nowrap; background: none; border-radius: 0; color: var(--muted); font-size: .92rem; font-weight: 600; }
+@media (max-width: 380px) {
+  .subtabs { gap: 0; }
+  .subtabs button { padding-inline: .25rem; font-size: .82rem; }
+}
 .subtabs button[aria-selected="true"] { color: var(--accent); }
 .subtabs button[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 0; border-block-end: 2.5px solid var(--accent); }
 
@@ -186,6 +205,10 @@ textarea.box, select.box {
 }
 select.box { min-height: 44px; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+@media (pointer: coarse) {
+  .row-actions button, .sm-btn, .seg button { min-height: 44px; }
+}
+#tabs button:focus-visible, .subtabs button:focus-visible { outline-offset: -2px; }
 .muted { color: var(--muted); }
 .err-text { color: var(--red); font-size: .9rem; }
 .empty-note { padding: 1rem .5rem; text-align: center; color: var(--muted); font-size: .92rem; }

@@ -18,7 +18,9 @@ use crate::gui::{Gui, push_log, theme};
 use crate::proto::{FolderDates, FolderList, RemoteFile};
 
 pub(in crate::gui) use sync_panel::FolderSyncState;
-pub(in crate::gui) use view::{paint_progress_bar, set_text_cursor_end, speed_limit_button};
+pub(in crate::gui) use view::{
+    Breadcrumb, breadcrumbs, paint_progress_bar, set_text_cursor_end, speed_limit_button,
+};
 
 type DirResult = Result<crate::transfer::DirectoryListing>;
 
@@ -962,7 +964,8 @@ pub(in crate::gui) fn split_breadcrumbs(path: &str) -> Vec<(String, String)> {
     if path.is_empty() {
         return Vec::new();
     }
-    let is_windows = path.contains('\\') || path.as_bytes().get(1) == Some(&b':');
+    let is_windows =
+        !path.starts_with('/') && (path.contains('\\') || path.as_bytes().get(1) == Some(&b':'));
     let sep = if is_windows { '\\' } else { '/' };
     let mut result = Vec::new();
     let mut acc = String::new();
@@ -972,13 +975,24 @@ pub(in crate::gui) fn split_breadcrumbs(path: &str) -> Vec<(String, String)> {
         result.push(("/".to_owned(), "/".to_owned()));
     }
 
-    for part in path.split(['/', '\\']).filter(|p| !p.is_empty()) {
+    let mut parts = path
+        .split(|c| c == '/' || is_windows && c == '\\')
+        .filter(|p| !p.is_empty());
+    // A UNC share is the first navigable folder. Its leading separators are significant.
+    if path.starts_with(r"\\") {
+        let (Some(server), Some(share)) = (parts.next(), parts.next()) else {
+            return vec![(path.to_owned(), path.to_owned())];
+        };
+        acc = format!(r"\\{server}\{share}");
+        result.push((acc.clone(), acc.clone()));
+    }
+    for part in parts {
         if is_windows && acc.is_empty() && part.ends_with(':') {
             acc = format!("{part}\\");
             result.push((part.to_owned(), acc.clone()));
             continue;
         }
-        if !acc.is_empty() && !acc.ends_with(['/', '\\']) {
+        if !acc.is_empty() && !acc.ends_with(sep) {
             acc.push(sep);
         }
         acc.push_str(part);
@@ -1133,6 +1147,16 @@ mod tests {
                 ("renders".into(), r"D:\Received\renders".into()),
             ]
         );
+    }
+
+    #[test]
+    fn breadcrumbs_preserve_share_roots_and_unix_backslashes() {
+        let share = split_breadcrumbs(r"\\server\share\photos\2026");
+        assert_eq!(share[0].1, r"\\server\share");
+        assert_eq!(share[1].1, r"\\server\share\photos");
+        let unix = split_breadcrumbs(r"/home/a\b/photos");
+        assert_eq!(unix[2].0, r"a\b");
+        assert_eq!(unix[3].1, r"/home/a\b/photos");
     }
 
     #[test]

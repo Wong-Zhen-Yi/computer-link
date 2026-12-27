@@ -149,12 +149,36 @@
   let filesComp = null;
   let browsePath = "";
   let browseParent = null;
+  let browseRequest;
   let uploadXhr = null;
   let syncPull = false;
 
+  function openFiles(target) {
+    const { address, name } = target;
+    const port = P().portOf(target);
+    if (filesComp?.address !== address || filesComp.port !== port) {
+      // Never carry a destination, file selection or destructive sync option to a new host.
+      byId("upload-folder").value = "";
+      byId("upload-input").value = "";
+      byId("sync-form").reset();
+      setSyncDirection(false);
+      browsePath = "";
+    }
+    filesComp = { address, port, name };
+    byId("files-title").textContent = `Files · ${name}`;
+    if (!uploadXhr) byId("upload-status").textContent = "";
+    if (!byId("sync-run").disabled) byId("sync-status").textContent = "";
+    switchFilesTab("send");
+    filesSheet.showModal();
+    filesSheet.scrollTop = 0;
+    filesSheet.querySelector(".subtabs").scrollLeft = 0;
+  }
+
   function switchFilesTab(tab) {
     for (const btn of filesSheet.querySelectorAll("[data-files-tab]")) {
-      btn.setAttribute("aria-selected", btn.dataset.filesTab === tab);
+      const active = btn.dataset.filesTab === tab;
+      btn.setAttribute("aria-selected", active);
+      btn.tabIndex = active ? 0 : -1;
     }
     for (const name of ["send", "browse", "received", "sync"]) {
       byId(`files-${name}-pane`).hidden = name !== tab;
@@ -175,23 +199,22 @@
       byId("upload-status").textContent = "Choose at least one file first.";
       return;
     }
+    // A batch can outlive its sheet, even while another computer's files are open.
+    const { address, port, name } = filesComp;
     const folder = byId("upload-folder").value.trim();
     const prog = byId("upload-progress");
     const cancelBtn = byId("upload-cancel");
     const status = byId("upload-status");
     prog.hidden = false;
     cancelBtn.hidden = false;
+    input.disabled = true;
     byId("upload-go").disabled = true;
     let sent = 0;
     try {
       for (const file of list) {
-        status.textContent = `Sending ${file.name} (${sent + 1}/${list.length})…`;
+        status.textContent = `Sending ${file.name} to ${name} (${sent + 1}/${list.length})…`;
         prog.value = 0;
-        const q = new URLSearchParams({
-          address: filesComp.address,
-          port: P().portOf(filesComp),
-          name: file.name,
-        });
+        const q = new URLSearchParams({ address, port, name: file.name });
         if (folder) q.set("folder", folder);
         await new Promise((resolve, reject) => {
           const xhr = uploadXhr = new XMLHttpRequest();
@@ -210,16 +233,17 @@
         });
         sent++;
       }
-      status.textContent = `Sent ${sent} file${sent === 1 ? "" : "s"} to ${filesComp.name}.`;
+      status.textContent = `Sent ${sent} file${sent === 1 ? "" : "s"} to ${name}.`;
       P().logEvent(status.textContent);
       input.value = "";
     } catch (err) {
-      status.textContent = err.message || "Upload failed.";
+      status.textContent = `${name} · ${sent}/${list.length} sent. ${err.message || "Upload failed."}`;
       P().logEvent(status.textContent, true);
     } finally {
       uploadXhr = null;
       prog.hidden = true;
       cancelBtn.hidden = true;
+      input.disabled = false;
       byId("upload-go").disabled = false;
     }
   });
@@ -231,18 +255,33 @@
     return folder.endsWith(sep) ? folder + name : folder + sep + name;
   }
 
+  filesSheet.addEventListener("close", () => {
+    if (!filesSheet.open) browseRequest?.abort();
+  });
+
   async function loadRemoteDir(path) {
     if (!filesComp) return;
+    browseRequest?.abort();
+    browseRequest = new AbortController();
+    const { signal } = browseRequest;
+    const { address, port } = filesComp;
+    browseParent = null;
+    byId("browse-up").disabled = true;
+    byId("browse-use-dest").disabled = true;
+    byId("browse-path").textContent = path || "";
+    byId("browse-places").replaceChildren();
     const listEl = byId("browse-list");
     listEl.replaceChildren(el("p", { class: "empty-note" }, "Loading…"));
     try {
-      const q = new URLSearchParams({ address: filesComp.address, port: P().portOf(filesComp) });
+      const q = new URLSearchParams({ address, port });
       if (path) q.set("path", path);
-      const data = await panelRequest("files/list?" + q, r => r.json());
+      const data = await panelRequest("files/list?" + q, r => r.json(), { signal });
+      if (signal.aborted) return;
       browsePath = data.path;
       browseParent = data.parent || null;
       byId("browse-path").textContent = data.path;
       byId("browse-up").disabled = !browseParent;
+      byId("browse-use-dest").disabled = !browsePath;
 
       byId("browse-places").replaceChildren(...(data.places || []).map(place =>
         el("button", {
@@ -267,11 +306,7 @@
       }
       for (const f of data.files || []) {
         const filePath = joinRemotePath(data.path, f.name);
-        const dlQuery = new URLSearchParams({
-          address: filesComp.address,
-          port: P().portOf(filesComp),
-          path: filePath,
-        });
+        const dlQuery = new URLSearchParams({ address, port, path: filePath });
         rows.push(el("div", { class: "row" },
           el("div", { class: "row-main" },
             el("div", { class: "row-title" }, f.name),
@@ -288,6 +323,7 @@
       }
       listEl.replaceChildren(...(rows.length ? rows : [el("p", { class: "empty-note" }, "This folder is empty.")]));
     } catch (err) {
+      if (signal.aborted) return;
       listEl.replaceChildren(el("p", { class: "err-text" }, err.message || "Could not list folder."));
     }
   }
@@ -297,6 +333,7 @@
     if (browsePath) {
       byId("upload-folder").value = browsePath;
       switchFilesTab("send");
+      filesSheet.querySelector('[data-files-tab="send"]').focus();
     }
   });
 
@@ -325,30 +362,31 @@
     }
   }
 
+  function setSyncDirection(pull) {
+    syncPull = pull;
+    for (const btn of byId("sync-dir").querySelectorAll("button")) {
+      btn.setAttribute("aria-pressed", String((btn.dataset.pull === "1") === pull));
+    }
+  }
   for (const btn of byId("sync-dir").querySelectorAll("button")) {
-    btn.addEventListener("click", () => {
-      syncPull = btn.dataset.pull === "1";
-      for (const b of byId("sync-dir").querySelectorAll("button")) {
-        b.setAttribute("aria-pressed", String(b === btn));
-      }
-    });
+    btn.addEventListener("click", () => setSyncDirection(btn.dataset.pull === "1"));
   }
 
   byId("sync-form").addEventListener("submit", async e => {
     e.preventDefault();
     if (!filesComp) return;
+    const { address, port, name } = filesComp;
     const status = byId("sync-status");
     const runBtn = byId("sync-run");
     const local_folder = byId("sync-local").value.trim();
     const remote_folder = byId("sync-remote").value.trim() || null;
     if (!local_folder) { status.textContent = "Enter a local folder path."; return; }
     runBtn.disabled = true;
-    status.textContent = "Syncing…";
+    status.textContent = `Syncing with ${name}…`;
     try {
       const res = await panelRequest("sync", r => r.json(), {
         body: {
-          address: filesComp.address,
-          port: P().portOf(filesComp),
+          address, port,
           local_folder,
           remote_folder,
           pull: syncPull,
@@ -356,10 +394,10 @@
           verify: byId("sync-verify").checked,
         },
       });
-      status.textContent = res.summary + (res.failed?.length ? ` (${res.failed.length} failed)` : "");
-      P().logEvent(`Sync with ${filesComp.name}: ${status.textContent}`);
+      status.textContent = `Sync with ${name}: ${res.summary}` + (res.failed?.length ? ` (${res.failed.length} failed)` : "");
+      P().logEvent(status.textContent);
     } catch (err) {
-      status.textContent = err.message || "Sync failed.";
+      status.textContent = `Sync with ${name}: ${err.message || "Sync failed."}`;
       P().logEvent(status.textContent, true);
     } finally {
       runBtn.disabled = false;
@@ -1132,13 +1170,7 @@
       } else if (!target) {
         P().say("Select a computer first.");
       } else if (tool === "files") {
-        filesComp = target;
-        browsePath = "";
-        byId("files-title").textContent = `Files · ${target.name}`;
-        byId("upload-status").textContent = "";
-        byId("sync-status").textContent = "";
-        switchFilesTab("send");
-        filesSheet.showModal();
+        openFiles(target);
       } else if (tool === "terminal") {
         termComp = target;
         byId("terminal-title").textContent = `Terminal · ${target.name}`;

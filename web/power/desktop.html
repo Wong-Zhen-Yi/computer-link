@@ -46,6 +46,7 @@
       <button id="bar-files" class="round ipad-only" type="button" aria-label="Send files"><svg class="icon"><use href="#i-folder"/></svg></button>
       <button id="bar-mute" class="round ipad-only" type="button" aria-label="Mute sound" aria-pressed="false"><svg class="icon"><use href="#i-sound"/></svg></button>
       <button id="more" class="round" type="button" aria-label="Session options"><svg class="icon"><use href="#i-more"/></svg></button>
+      <button id="view-only" type="button" class="sm-btn" aria-label="View only, open session options" hidden>View only</button>
       <button id="keyboard" class="round" type="button" aria-label="Keyboard" aria-pressed="false"><svg class="icon"><use href="#i-keyboard"/></svg></button>
     </nav>
 
@@ -104,12 +105,12 @@
       </div>
     </div>
     <div class="field-row">
-      <span class="field-label">View only</span>
-      <button id="opt-viewonly" class="sm-btn" type="button" aria-pressed="false">Off</button>
+      <span class="field-label" id="view-label">View only</span>
+      <button id="opt-viewonly" aria-labelledby="view-label" class="sm-btn" type="button" aria-pressed="false">Off</button>
     </div>
     <div class="field-row">
-      <span class="field-label">Sound</span>
-      <button id="opt-sound" class="sm-btn" type="button" aria-pressed="true">On</button>
+      <span class="field-label" id="sound-label">Sound</span>
+      <button id="opt-sound" aria-labelledby="sound-label" class="sm-btn" type="button" aria-pressed="true">On</button>
     </div>
     <div class="field-row">
       <span class="field-label">Picture</span>
@@ -130,9 +131,10 @@
       <button id="info" type="button">Show connection stats</button>
     </div>
 
-    <h2>Shortcuts</h2>
+    <p id="view-note" hidden>Turn off View only to use the keyboard, clipboard and shortcuts.</p>
+    <h2 id="shortcuts-title">Shortcuts</h2>
     <div id="shortcuts"></div>
-    <h2>Touch</h2>
+    <h2 id="gestures-title">Touch</h2>
     <dl id="gestures"></dl>
     <div class="choices">
       <button id="disconnect-now" class="danger" type="button">Disconnect</button>
@@ -144,11 +146,12 @@
       <h2 id="clip-sheet-title">Clipboard</h2>
       <button data-close class="close-btn" type="button">Close</button>
     </div>
-    <p class="field-note">Copied on the computer</p>
+    <label for="clip-remote" class="field-note">Copied on the computer</label>
     <textarea id="clip-remote" class="box" rows="3" readonly placeholder="Nothing received from the computer yet"></textarea>
     <button id="clip-copy-local" class="sm-btn" type="button">Copy to this device</button>
 
-    <p class="field-note">Send to computer</p>
+    <p id="clip-status" role="status"></p>
+    <label for="clip-local" class="field-note">Send to computer</label>
     <textarea id="clip-local" class="box" rows="3" placeholder="Paste or type text here"></textarea>
     <div class="choices">
       <button id="clip-put" class="primary" type="button">Put on its clipboard</button>
@@ -161,9 +164,9 @@
       <h2 id="desk-files-title">Send Files</h2>
       <button data-close class="close-btn" type="button">Close</button>
     </div>
-    <input id="desk-upload-input" type="file" multiple>
-    <progress id="desk-upload-prog" max="100" value="0" hidden></progress>
-    <p id="desk-upload-status"></p>
+    <input id="desk-upload-input" aria-label="Choose files to send" type="file" multiple>
+    <progress id="desk-upload-prog" aria-label="Current file upload" max="100" value="0" hidden></progress>
+    <p id="desk-upload-status" role="status"></p>
     <div class="choices">
       <button id="desk-upload-go" class="primary" type="button">Send selected</button>
       <button id="desk-upload-cancel" class="danger" type="button" hidden>Cancel</button>
