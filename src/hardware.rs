@@ -942,7 +942,7 @@ fn ioreg_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// The GPUs in `ioreg -rc IOAccelerator`. Apple silicon GPUs share the
 /// computer's memory, so there is no total.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn parse_mac_gpu(text: &str) -> Vec<Gpu> {
     text.split("+-o ")
         .skip(1)
@@ -966,7 +966,7 @@ fn parse_mac_gpu(text: &str) -> Vec<Gpu> {
 }
 
 /// Whole-computer watts from `ioreg -rn AppleSmartBattery`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn parse_mac_power(text: &str) -> Option<f64> {
     // Negative numbers are printed as unsigned 64-bit.
     let number = |key| Some(ioreg_value(text, key)?.parse::<u64>().ok()? as i64);
@@ -1267,7 +1267,7 @@ fn parse_df(text: &str) -> Vec<(String, String, u64, u64)> {
 
 /// `netstat -ibn` lines, using the header's column positions so an empty
 /// address field doesn't shift the byte counts.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn parse_netstat_ib(text: &str) -> Vec<(String, u64, u64)> {
     let mut lines = text.lines();
     let Some(header) = lines.next() else {
@@ -1300,7 +1300,7 @@ fn parse_netstat_ib(text: &str) -> Vec<(String, u64, u64)> {
     out
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 fn column_u64(line: &str, start: usize) -> Option<u64> {
     let bytes = line.as_bytes();
     if start >= bytes.len() {
@@ -1461,15 +1461,24 @@ fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
-/// Memory a new program can still use on this computer in MiB, when readable.
+/// Total and available memory on this computer in MiB, when readable.
 /// Windows refuses allocations once commit runs out, often with physical RAM
-/// to spare, so there it is the smaller of the two.
-pub(crate) fn available_memory_mib() -> Option<u64> {
+/// to spare, so there available memory is the smaller of the two.
+pub(crate) fn memory_mib() -> (Option<u64>, Option<u64>) {
     let (total, used, _, _) = memory();
-    let free = total?.saturating_sub(used?);
-    #[cfg(windows)]
-    let free = windows::available_commit().map_or(free, |commit| free.min(commit));
-    Some(free / (1024 * 1024))
+    let total_mib = total.map(|b| b / (1024 * 1024));
+    let avail_mib = total.zip(used).map(|(total, used)| {
+        let free = total.saturating_sub(used);
+        #[cfg(windows)]
+        let free = windows::available_commit().map_or(free, |commit| free.min(commit));
+        free / (1024 * 1024)
+    });
+    (total_mib, avail_mib)
+}
+
+/// Memory a new program can still use on this computer in MiB, when readable.
+pub(crate) fn available_memory_mib() -> Option<u64> {
+    memory_mib().1
 }
 
 fn drives() -> Vec<Drive> {
@@ -2131,9 +2140,10 @@ mod windows {
 mod macos {
     use std::ffi::CString;
     use std::process::Command;
+    use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{Drive, MIN_DRIVE, finish_drives, mac_physical, parse_df, parse_netstat_ib};
+    use super::{Drive, MIN_DRIVE, finish_drives, mac_physical, parse_df};
 
     pub(super) fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
         let Some(total) = sysctl_u64(c"hw.memsize").filter(|total| *total > 0) else {
@@ -2193,14 +2203,12 @@ mod macos {
     }
 
     fn page_size() -> Option<u64> {
-        unsafe extern "C" {
-            fn mach_host_self() -> u32;
-            fn host_page_size(host: u32, size: *mut usize) -> i32;
-        }
-        let mut size = 0usize;
-        // SAFETY: `size` is writable.
-        let rc = unsafe { host_page_size(mach_host_self(), &mut size) };
-        (rc == 0 && size > 0).then_some(size as u64)
+        static PAGE_SIZE: OnceLock<Option<u64>> = OnceLock::new();
+        *PAGE_SIZE.get_or_init(|| {
+            // SAFETY: `sysconf(_SC_PAGESIZE)` takes no pointers and returns a positive page size.
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            (size > 0).then_some(size as u64)
+        })
     }
 
     /// Pages in use, the way Activity Monitor counts them: app memory, wired
@@ -2208,21 +2216,21 @@ mod macos {
     fn used_pages() -> Option<u64> {
         const HOST_VM_INFO64: i32 = 4;
         unsafe extern "C" {
+            static mach_task_self_: u32;
             fn mach_host_self() -> u32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
             fn host_statistics64(host: u32, flavor: i32, info: *mut u32, count: *mut u32) -> i32;
         }
         // vm_statistics64. The kernel refuses a buffer too short for its first
         // revision, so leave room to spare.
         let mut counts = [0u32; 64];
         let mut count = counts.len() as u32;
-        // SAFETY: `counts` has `count` elements. It fills what it has.
+        // SAFETY: `counts` has `count` elements; `host` is deallocated immediately after.
         let rc = unsafe {
-            host_statistics64(
-                mach_host_self(),
-                HOST_VM_INFO64,
-                counts.as_mut_ptr(),
-                &mut count,
-            )
+            let host = mach_host_self();
+            let rc = host_statistics64(host, HOST_VM_INFO64, counts.as_mut_ptr(), &mut count);
+            mach_port_deallocate(mach_task_self_, host);
+            rc
         };
         if rc != 0 || count < 36 {
             return None;
@@ -2293,17 +2301,79 @@ mod macos {
     }
 
     pub(super) fn net_counters() -> Option<Vec<(String, u64, u64)>> {
-        let output = Command::new("netstat").args(["-ibn"]).output().ok()?;
-        if !output.status.success() {
+        let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+        let mut len = 0usize;
+        // SAFETY: querying the required buffer size with a null output pointer.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+            || len == 0
+        {
             return None;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        Some(
-            parse_netstat_ib(&text)
-                .into_iter()
-                .filter(|(name, _, _)| mac_physical(name))
-                .collect(),
-        )
+        // Leave headroom in case an interface appears between the two sysctl calls.
+        let mut buf = vec![0u8; len + 1024];
+        len = buf.len();
+        // SAFETY: `buf` is writable for `len` bytes.
+        if unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let buf = &buf[..len.min(buf.len())];
+        let hdr_len = std::mem::size_of::<libc::if_msghdr2>();
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        while offset + 4 <= buf.len() {
+            let msglen = u16::from_ne_bytes([buf[offset], buf[offset + 1]]) as usize;
+            if msglen < 4 || offset + msglen > buf.len() {
+                break;
+            }
+            let msg_type = buf[offset + 3];
+            if i32::from(msg_type) == libc::RTM_IFINFO2 && msglen >= hdr_len {
+                // SAFETY: `offset + hdr_len <= offset + msglen <= buf.len()`.
+                let ifm = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<libc::if_msghdr2>())
+                };
+                let sdl_off = offset + hdr_len;
+                // `sockaddr_dl` header is 8 bytes: len, family, index(2), type, nlen, alen, slen.
+                if sdl_off + 8 <= offset + msglen {
+                    let sdl_family = buf[sdl_off + 1];
+                    let sdl_nlen = usize::from(buf[sdl_off + 5]);
+                    if i32::from(sdl_family) == libc::AF_LINK
+                        && sdl_nlen > 0
+                        && sdl_off + 8 + sdl_nlen <= offset + msglen
+                    {
+                        let name =
+                            String::from_utf8_lossy(&buf[sdl_off + 8..sdl_off + 8 + sdl_nlen]);
+                        if mac_physical(&name) {
+                            out.push((
+                                name.into_owned(),
+                                ifm.ifm_data.ifi_ibytes,
+                                ifm.ifm_data.ifi_obytes,
+                            ));
+                        }
+                    }
+                }
+            }
+            offset += msglen;
+        }
+        Some(out)
     }
 }
 
@@ -2680,5 +2750,31 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
         let _ = sampler.sample();
         assert_eq!(sampler.rapl.len(), 1);
         assert_eq!(sampler.rapl[0].energy, 1_000);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_probes_report_memory_net_and_gpu_without_subprocesses() {
+        let (total, avail) = memory_mib();
+        let total = total.expect("macOS total memory");
+        let avail = avail.expect("macOS available memory");
+        assert!(total > 0 && avail <= total, "{avail} / {total} MiB");
+
+        let counters = macos::net_counters().expect("sysctl NET_RT_IFLIST2 net counters");
+        assert!(
+            counters.iter().all(|(name, _, _)| mac_physical(name)),
+            "unexpected virtual interface in {counters:?}"
+        );
+        assert!(
+            !counters.is_empty(),
+            "expected at least one physical interface"
+        );
+
+        let mut sensors = crate::hardware::macos_sensors::Sensors::open();
+        let reading = sensors.read();
+        assert!(
+            !reading.gpus.is_empty(),
+            "expected at least one IOAccelerator GPU on macOS"
+        );
     }
 }

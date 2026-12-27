@@ -351,18 +351,7 @@ pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
     }
     #[cfg(target_os = "macos")]
     {
-        let total = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .trim()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .map(|b| b / (1024 * 1024));
-        (total, total.map(|t| t / 2))
+        crate::hardware::memory_mib()
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {

@@ -180,7 +180,10 @@ impl Fix {
     }
 
     fn run(&self) -> bool {
-        match Command::new(&self.program).args(&self.args).status() {
+        let mut command = Command::new(&self.program);
+        #[cfg(target_os = "macos")]
+        command.env("TAILSCALE_BE_CLI", "1");
+        match command.args(&self.args).status() {
             Ok(status) if status.success() => true,
             Ok(status) => {
                 println!("       That command failed ({status}).");

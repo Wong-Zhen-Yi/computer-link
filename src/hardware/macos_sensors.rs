@@ -7,12 +7,13 @@ use std::ffi::{CString, c_char, c_void};
 use std::process::Command;
 use std::ptr::null;
 
-use super::{Fan, celsius, clock_table, parse_mac_gpu, parse_mac_power, residency_ghz};
+use super::{Fan, Gpu, MAX_WATTS, celsius, clock_table, percent, residency_ghz};
 
 type CFRef = *const c_void;
 
 const UTF8: u32 = 0x0800_0100;
 const CF_INT: isize = 9;
+const CF_SINT64: isize = 4;
 
 #[repr(C)]
 struct Opaque([u8; 0]);
@@ -23,7 +24,13 @@ unsafe extern "C" {
     static kCFTypeDictionaryValueCallBacks: Opaque;
     fn CFStringCreateWithCString(alloc: CFRef, text: *const c_char, encoding: u32) -> CFRef;
     fn CFStringGetCString(text: CFRef, buffer: *mut c_char, size: isize, encoding: u32) -> bool;
+    fn CFStringGetTypeID() -> usize;
     fn CFNumberCreate(alloc: CFRef, kind: isize, value: *const c_void) -> CFRef;
+    fn CFNumberGetValue(number: CFRef, kind: isize, value: *mut c_void) -> bool;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFDataGetTypeID() -> usize;
+    fn CFDataGetLength(data: CFRef) -> isize;
+    fn CFDataGetBytePtr(data: CFRef) -> *const u8;
     fn CFDictionaryCreate(
         alloc: CFRef,
         keys: *const CFRef,
@@ -33,8 +40,10 @@ unsafe extern "C" {
         value_callbacks: *const Opaque,
     ) -> CFRef;
     fn CFDictionaryGetValue(dict: CFRef, key: CFRef) -> CFRef;
+    fn CFDictionaryGetTypeID() -> usize;
     fn CFArrayGetCount(array: CFRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFRef, index: isize) -> CFRef;
+    fn CFGetTypeID(object: CFRef) -> usize;
     fn CFRelease(object: CFRef);
 }
 
@@ -48,6 +57,14 @@ unsafe extern "C" {
     fn IOHIDEventGetFloatValue(event: CFRef, field: i32) -> f64;
     fn IOServiceMatching(name: *const c_char) -> CFRef;
     fn IOServiceGetMatchingService(port: u32, matching: CFRef) -> u32;
+    fn IOServiceGetMatchingServices(port: u32, matching: CFRef, existing: *mut u32) -> i32;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: CFRef,
+        allocator: CFRef,
+        options: u32,
+    ) -> CFRef;
     fn IOServiceOpen(service: u32, task: u32, kind: u32, connection: *mut u32) -> i32;
     fn IOServiceClose(connection: u32) -> i32;
     fn IOObjectRelease(object: u32) -> i32;
@@ -128,6 +145,171 @@ unsafe fn rust_string(text: CFRef) -> Option<String> {
 }
 
 /// # Safety
+/// `val` must be null or a valid Core Foundation object.
+unsafe fn cf_i64(val: CFRef) -> Option<i64> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a non-null CFTypeRef; we check its type ID before reading.
+    unsafe {
+        if CFGetTypeID(val) != CFNumberGetTypeID() {
+            return None;
+        }
+        let mut out = 0i64;
+        CFNumberGetValue(val, CF_SINT64, (&raw mut out).cast()).then_some(out)
+    }
+}
+
+/// # Safety
+/// `dict` must be null or a valid Core Foundation object.
+unsafe fn dict_i64(dict: CFRef, key: &Owned) -> Option<i64> {
+    if dict.is_null() {
+        return None;
+    }
+    // SAFETY: `dict` is checked to be a CFDictionary and `key.0` is a live CFString.
+    unsafe {
+        if CFGetTypeID(dict) != CFDictionaryGetTypeID() {
+            return None;
+        }
+        cf_i64(CFDictionaryGetValue(dict, key.0))
+    }
+}
+
+/// # Safety
+/// `val` must be null or a valid Core Foundation object.
+unsafe fn cf_string_or_data(val: CFRef) -> Option<String> {
+    if val.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is non-null; type ID determines whether it is CFString or CFData.
+    unsafe {
+        let tid = CFGetTypeID(val);
+        if tid == CFStringGetTypeID() {
+            return rust_string(val);
+        }
+        if tid == CFDataGetTypeID() {
+            let len = CFDataGetLength(val);
+            let ptr = CFDataGetBytePtr(val);
+            if len > 0 && !ptr.is_null() {
+                let slice = std::slice::from_raw_parts(ptr, len as usize);
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                let text = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn iokit_gpus() -> Vec<Gpu> {
+    let (Some(k_stats), Some(k_model), Some(k_util), Some(k_mem)) = (
+        Owned::string("PerformanceStatistics"),
+        Owned::string("model"),
+        Owned::string("Device Utilization %"),
+        Owned::string("In use system memory"),
+    ) else {
+        return Vec::new();
+    };
+    let mut gpus = Vec::new();
+    // SAFETY: standard IOKit iterator; every service and CF property is released.
+    unsafe {
+        let matching = IOServiceMatching(c"IOAccelerator".as_ptr());
+        if matching.is_null() {
+            return gpus;
+        }
+        let mut iter = 0u32;
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 || iter == 0 {
+            return gpus;
+        }
+        loop {
+            let service = IOIteratorNext(iter);
+            if service == 0 {
+                break;
+            }
+            let stats = Owned::new(IORegistryEntryCreateCFProperty(
+                service,
+                k_stats.0,
+                null(),
+                0,
+            ));
+            if let Some(stats) = stats {
+                let model = Owned::new(IORegistryEntryCreateCFProperty(
+                    service,
+                    k_model.0,
+                    null(),
+                    0,
+                ))
+                .and_then(|v| cf_string_or_data(v.0))
+                .unwrap_or_else(|| "GPU".to_owned());
+                let util = dict_i64(stats.0, &k_util)
+                    .and_then(|n| u64::try_from(n).ok())
+                    .map(|n| percent(n as f64));
+                let mem = dict_i64(stats.0, &k_mem).and_then(|n| u64::try_from(n).ok());
+                gpus.push(Gpu {
+                    name: model,
+                    percent: util,
+                    celsius: None,
+                    memory_used: mem,
+                    memory_total: None,
+                    watts: None,
+                });
+            }
+            IOObjectRelease(service);
+        }
+        IOObjectRelease(iter);
+    }
+    gpus
+}
+
+fn iokit_battery_power() -> Option<f64> {
+    let (k_telemetry, k_load, k_amp, k_volt) = (
+        Owned::string("PowerTelemetryData")?,
+        Owned::string("SystemLoad")?,
+        Owned::string("Amperage")?,
+        Owned::string("Voltage")?,
+    );
+    // SAFETY: `IOServiceGetMatchingService` consumes `matching`; service and CF properties are released.
+    unsafe {
+        let matching = IOServiceMatching(c"AppleSmartBattery".as_ptr());
+        if matching.is_null() {
+            return None;
+        }
+        let service = IOServiceGetMatchingService(0, matching);
+        if service == 0 {
+            return None;
+        }
+        let telemetry = Owned::new(IORegistryEntryCreateCFProperty(
+            service,
+            k_telemetry.0,
+            null(),
+            0,
+        ));
+        let load = telemetry
+            .as_ref()
+            .and_then(|dict| dict_i64(dict.0, &k_load))
+            .map(|mw| mw as f64 / 1000.0)
+            .filter(|w| *w > 0.0 && *w < MAX_WATTS);
+        let watts = load.or_else(|| {
+            let amp = Owned::new(IORegistryEntryCreateCFProperty(service, k_amp.0, null(), 0))
+                .and_then(|v| cf_i64(v.0))?;
+            let volt = Owned::new(IORegistryEntryCreateCFProperty(
+                service,
+                k_volt.0,
+                null(),
+                0,
+            ))
+            .and_then(|v| cf_i64(v.0))?;
+            let discharge = -(amp as f64) * (volt as f64) / 1e6;
+            (discharge > 0.0 && discharge < MAX_WATTS).then_some(discharge)
+        });
+        IOObjectRelease(service);
+        watts
+    }
+}
+
+/// # Safety
 /// `array` must be a CFArray that outlives the iterator.
 unsafe fn items(array: CFRef) -> impl Iterator<Item = CFRef> {
     // SAFETY: `array` is a CFArray, and every index is below its count.
@@ -163,9 +345,7 @@ impl Sensors {
                 drive = drive.max(celsius(degrees));
             }
         }
-        let mut gpus = ioreg(&["-rc", "IOAccelerator", "-d", "1", "-w0"])
-            .map(|text| parse_mac_gpu(&text))
-            .unwrap_or_default();
+        let mut gpus = iokit_gpus();
         let mut fans = Vec::new();
         if let Some(smc) = &self.smc {
             // Intel Macs have no die sensors in the HID system.
@@ -179,8 +359,7 @@ impl Sensors {
             cpu_ghz: self.clock.as_mut().and_then(Clock::ghz),
             cpu_celsius: cpu,
             internal_disk_celsius: drive,
-            whole_watts: ioreg(&["-rn", "AppleSmartBattery", "-d", "1", "-w0"])
-                .and_then(|text| parse_mac_power(&text)),
+            whole_watts: iokit_battery_power(),
             gpus,
             fans,
             ..super::Sensors::default()

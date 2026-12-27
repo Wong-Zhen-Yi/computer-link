@@ -391,9 +391,20 @@ pub(crate) async fn lock_cli() -> CliGuard {
 }
 
 #[cfg(target_os = "macos")]
+fn cli_lock_path() -> PathBuf {
+    if let Ok(dir) = crate::settings::data_dir() {
+        let run = dir.join("run");
+        if std::fs::create_dir_all(&run).is_ok() {
+            return run.join("tailscale-cli.lock");
+        }
+    }
+    std::env::temp_dir().join("computer-link-tailscale-cli.lock")
+}
+
+#[cfg(target_os = "macos")]
 fn lock_cli_file() -> Option<std::fs::File> {
     use std::os::fd::AsRawFd;
-    let path = std::env::temp_dir().join("computer-link-tailscale-cli.lock");
+    let path = cli_lock_path();
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -432,6 +443,11 @@ async fn run_command(
     let mut command = tokio::process::Command::new(program);
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
+    // Standalone Tailscale.app on macOS tries to launch its GUI app and exits 0
+    // with non-JSON text when invoked without TERM/SHLVL (such as from a
+    // LaunchAgent or Finder launch) unless TAILSCALE_BE_CLI=1 is set.
+    #[cfg(target_os = "macos")]
+    command.env("TAILSCALE_BE_CLI", "1");
     let child = command.args(args).kill_on_drop(true).output();
     let out = tokio::time::timeout(timeout, child)
         .await

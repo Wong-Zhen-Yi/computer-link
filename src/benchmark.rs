@@ -33,8 +33,19 @@ fn measure(encoder: &str, decoder: &str) -> Result<()> {
     } else {
         "NV12"
     };
+    let enc_caps = media::encoder_output_caps(encoder);
+    let download = if decoder == "vulkanh264dec" {
+        " ! vulkandownload"
+    } else {
+        ""
+    };
+    // Request system-memory `video/x-raw` before `appsink` so macOS `vtdec_hw`
+    // does not negotiate `memory:GLMemory` without an NSApplication runloop.
     let pipe = media::Pipe::parse(&format!(
-        "videotestsrc is-live=true pattern=ball num-buffers={FRAMES} ! video/x-raw,width=1920,height=1080,framerate=60/1,format={format} ! {encoder} name=enc ! h264parse ! {decoder} ! appsink name=sink sync=false max-buffers=4"
+        "videotestsrc is-live=true pattern=ball num-buffers={FRAMES} \
+         ! video/x-raw,width=1920,height=1080,framerate=60/1,format={format} \
+         ! {encoder} name=enc{enc_caps} ! h264parse ! {decoder}{download} ! video/x-raw \
+         ! appsink name=sink sync=false max-buffers=4"
     ))?;
     let enc = pipe.get("enc")?;
     media::configure_encoder(

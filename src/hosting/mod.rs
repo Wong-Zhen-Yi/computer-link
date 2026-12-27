@@ -86,6 +86,8 @@ pub(crate) fn launch_agent_plist(
     <dict>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>TAILSCALE_BE_CLI</key>
+        <string>1</string>
     </dict>
     <key>StandardOutPath</key>
     <string>{log}</string>
@@ -240,5 +242,24 @@ pub async fn end_remote_session(device: &str, port: u16) -> anyhow::Result<bool>
         _ => anyhow::bail!(
             "No reply from {device}. Update Computer Link there to disconnect its session from here."
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::launch_agent_plist;
+    use std::path::Path;
+
+    #[test]
+    fn launch_agent_plist_enables_interactive_mode_and_tailscale_cli() {
+        let plist = launch_agent_plist(
+            "com.computer-link.host",
+            Path::new("/Users/test/Library/Application Support/computer-link/bin/computer-link"),
+            &["background-host", "--login"],
+            Path::new("/Users/test/Library/Application Support/computer-link/host.log"),
+        )
+        .unwrap();
+        assert!(plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"));
+        assert!(plist.contains("<key>TAILSCALE_BE_CLI</key>\n        <string>1</string>"));
     }
 }

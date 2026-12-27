@@ -576,6 +576,22 @@ fn audio_sink() -> &'static str {
     }
 }
 
+/// Extra output caps needed right after `encoder` before `h264parse`.
+///
+/// Apple VideoToolbox defaults to H.264 Main profile without writing
+/// `max_num_reorder_frames=0` in the SPS VUI even when `allow-frame-reordering`
+/// is false, causing `vtdec_hw` and other strict H.264 decoders to buffer 4–5
+/// frames (~67–85 ms at 60 fps). Constraining VideoToolbox to Baseline profile
+/// forbids B-frames at the profile level so decoders output every frame
+/// immediately (~1 ms).
+pub fn encoder_output_caps(encoder: &str) -> &'static str {
+    if matches!(encoder, "vtenc_h264_hw" | "vtenc_h264") {
+        " ! video/x-h264,profile=baseline"
+    } else {
+        ""
+    }
+}
+
 /// Screen capture through `encoder` into an appsink named `sink`.
 /// The capture element is named `cap` and the encoder `enc`.
 pub fn host_video(encoder: &str, fps: u32) -> String {
@@ -620,10 +636,11 @@ pub fn host_video(encoder: &str, fps: u32) -> String {
         // otherwise). `videoconvert n-threads` is a no-op in passthrough and
         // speeds up OpenH264's I420 conversion. The source reports a bogus
         // pixel aspect ratio unless one is asked for.
+        let enc_caps = encoder_output_caps(encoder);
         format!(
             "avfvideosrc name=cap capture-screen=true capture-screen-cursor=true \
              ! video/x-raw,format=NV12,framerate={fps}/1,pixel-aspect-ratio=1/1 \
-             ! {leaky} ! {} ! video/x-raw,format={raw_format} ! {encoder} name=enc ! {out}",
+             ! {leaky} ! {} ! video/x-raw,format={raw_format} ! {encoder} name=enc{enc_caps} ! {out}",
             threaded_convert("")
         )
     } else {
@@ -1572,6 +1589,11 @@ mod element_tests {
             "videoconvert n-threads={}",
             super::software_threads()
         )));
+        assert!(host.contains("! vtenc_h264_hw name=enc ! video/x-h264,profile=baseline !"));
+        let vt_soft = super::host_video("vtenc_h264", 60);
+        assert!(vt_soft.contains("! vtenc_h264 name=enc ! video/x-h264,profile=baseline !"));
+        let x264 = super::host_video("x264enc", 60);
+        assert!(!x264.contains("profile=baseline"));
         let preview = super::host_preview(1280);
         assert!(preview.contains("framerate=1/1,pixel-aspect-ratio=1/1"));
     }

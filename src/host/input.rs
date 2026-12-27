@@ -714,6 +714,10 @@ pub(super) fn macos_clamp_point(
 #[cfg(target_os = "macos")]
 type MacClickState = (i64, Option<(Instant, f64, f64)>);
 
+/// Logical Quartz display bounds `(origin_x, origin_y, width, height)`.
+#[cfg(target_os = "macos")]
+type MacDisplayRect = (f64, f64, f64, f64);
+
 #[cfg(target_os = "macos")]
 pub(super) struct Injector {
     source: core_graphics::event_source::CGEventSource,
@@ -723,7 +727,7 @@ pub(super) struct Injector {
     clicks: [MacClickState; 5],
     /// Cached active display bounds and main display bounds so 500-1000 Hz
     /// mouse movement does not query CoreGraphics WindowServer on every event.
-    display_cache: Option<(Instant, (f64, f64, f64, f64), Vec<(f64, f64, f64, f64)>)>,
+    display_cache: Option<(Instant, MacDisplayRect, Vec<MacDisplayRect>)>,
 }
 
 #[cfg(target_os = "macos")]
@@ -771,7 +775,7 @@ impl Injector {
         })
     }
 
-    fn cached_displays(&mut self) -> ((f64, f64, f64, f64), &[(f64, f64, f64, f64)]) {
+    fn cached_displays(&mut self) -> (MacDisplayRect, &[MacDisplayRect]) {
         use core_graphics::display::CGDisplay;
         let stale = self
             .display_cache

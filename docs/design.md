@@ -45,7 +45,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the native RandR layout writer in `src/randr/change.rs` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) |
-| `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive`, `com.computer-link.power`) and a stable install under Application Support |
+| `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive` and `TAILSCALE_BE_CLI=1`, `com.computer-link.power`), a stable install under Application Support, short-path control sockets under `/tmp/computer-link-<uid>`, and persistent advisory locks under Application Support `run/` so macOS's 3-day `/tmp` cleaner cannot unlink live locks |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon (Open / Stop, Choose Monitor presets + Ctrl+Shift+M, resume-from-sleep wake restore) |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
@@ -144,8 +144,12 @@ fallback shares the startup deadline so the host can reply within the client's
 I420, the format required by that encoder. On macOS the capture source is
 asked for NV12 and square pixels: left alone it picks UYVY, which costs a CPU
 conversion of every Retina frame, and reports a pixel aspect ratio that breaks
-scaling. The 1 fps preview asks the source for 1 fps instead of dropping frames
-after capture.
+scaling. VideoToolbox encoders (`vtenc_h264_hw`, `vtenc_h264`) also negotiate
+`profile=baseline` because Apple VideoToolbox leaves `max_num_reorder_frames`
+unset in Main/High SPS VUI even with `allow-frame-reordering=false`, which
+otherwise makes `vtdec_hw` and strict H.264 decoders buffer 4–5 frames
+(67–85 ms at 60 fps). The 1 fps preview asks the source for 1 fps instead of
+dropping frames after capture.
 
 Windows hosts request 1 ms timer resolution while serving a desktop session.
 With coarser wakeups the D3D11 source can miss a 60 fps deadline, then send
@@ -737,7 +741,9 @@ uses performance counters for the hottest ACPI thermal zone, the CPU clock, the
 CPU package's `Energy Meter` and GPU engine use, plus `D3DKMTQueryAdapterInfo`
 for GPU names and temperatures and a storage property query for drives. macOS
 (`hardware/macos_sensors.rs`) uses the HID event system and SMC for temperatures
-and fans, IOReport for the clock, and `ioreg` for the GPU and battery. On Linux, GPU
+and fans, IOReport for the clock, and direct IOKit `IOAccelerator` / `AppleSmartBattery`
+property queries for the GPU and battery (with `sysctl` `NET_RT_IFLIST2` for 64-bit
+network counters in `hardware.rs`). On Linux, GPU
 readings combine NVML and `amdgpu`'s `gpu_busy_percent` and hwmon sensor.
 Windows and Linux share the fan module's NVML handle. Windows motherboard fans
 come from PowerShell, which can take seconds to start, so `fans::latest` runs it

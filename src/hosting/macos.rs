@@ -11,10 +11,11 @@
 //!   Screen Recording and Accessibility grants stay attached to one path across
 //!   rebuilds and updates.
 //! - **Control:** per-user Unix sockets (`host.sock`, `supervisor.sock`,
-//!   `phone-power.sock`) and advisory locks under `/tmp/computer-link-<uid>`
-//!   (mode `0700`, owned by the current UID), keeping socket paths well within
-//!   macOS's 104-byte `sun_path` limit and sharing the same directory across
-//!   LaunchAgents, Finder launches, and interactive terminals.
+//!   `phone-power.sock`) under `/tmp/computer-link-<uid>` (mode `0700`, owned
+//!   by the current UID, keeping socket paths well within macOS's 104-byte
+//!   `sun_path` limit) and persistent advisory locks / stop markers under
+//!   `~/Library/Application Support/computer-link/run` (mode `0700`, never
+//!   swept by macOS's 3-day `/tmp` cleaner).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -69,7 +70,26 @@ fn ensure_private_directory(dir: &Path) -> Result<()> {
     private_directory(dir, &fs::symlink_metadata(dir)?)
 }
 
-fn runtime_dir() -> Result<PathBuf> {
+/// Persistent directory for advisory locks (`*.lock`) and the `stop` marker.
+/// Kept under `data_dir()/run` instead of `/tmp` because macOS sweeps
+/// untouched regular files in `/tmp` after 3 days, which would unlink active
+/// lock files and allow duplicate hosts or power agents to start.
+fn lock_dir() -> Result<PathBuf> {
+    let dir = data_dir()?.join("run");
+    if let Err(e) = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+    {
+        return Err(e).context("could not create Computer Link's local lock directory");
+    }
+    ensure_private_directory(&dir)?;
+    Ok(dir)
+}
+
+/// Short-path directory for Unix domain sockets (`*.sock`), staying well under
+/// macOS's 104-byte `sun_path` limit across LaunchAgents, Finder, and terminals.
+fn socket_dir() -> Result<PathBuf> {
     let dir = PathBuf::from(format!("/tmp/{RUNTIME_NAME}-{}", uid()));
     if let Err(e) = fs::DirBuilder::new()
         .recursive(true)
@@ -215,7 +235,7 @@ pub fn register_power_agent(exe: &Path) -> Result<()> {
 }
 
 pub fn power_agent_running() -> Result<bool> {
-    Ok(lock(&runtime_dir()?, "phone-power.lock")?.is_none())
+    Ok(lock(&lock_dir()?, "phone-power.lock")?.is_none())
 }
 
 /// Stops a running background power service synchronously and waits until
@@ -224,15 +244,15 @@ pub fn stop_power_agent_blocking() -> Result<()> {
     use std::io::Write;
     use std::os::unix::net::UnixStream as StdUnixStream;
 
-    let dir = runtime_dir()?;
-    let sock = dir.join("phone-power.sock");
+    let locks = lock_dir()?;
+    let sock = socket_dir()?.join("phone-power.sock");
     if let Ok(mut stream) = StdUnixStream::connect(&sock) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = stream.write_all(&[OP_STOP]);
     }
     let deadline = std::time::Instant::now() + Duration::from_millis(2500);
     while std::time::Instant::now() < deadline {
-        if lock(&dir, "phone-power.lock")?.is_some() {
+        if lock(&locks, "phone-power.lock")?.is_some() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -248,7 +268,7 @@ async fn uninstall_power_agent() -> Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let _ = request(&runtime_dir()?.join("phone-power.sock"), OP_STOP).await?;
+    let _ = request(&socket_dir()?.join("phone-power.sock"), OP_STOP).await?;
     Ok(())
 }
 
@@ -306,8 +326,13 @@ pub fn install_needed() -> Result<Vec<&'static str>> {
     if !fs::read_link(command_path()?).is_ok_and(|target| target == exe) {
         needed.push("add the cl terminal command");
     }
-    if settings.autostart && !host_plist_path()?.try_exists()? {
-        needed.push("register hosting at sign-in");
+    if settings.autostart {
+        let plist = host_plist_path()?;
+        let log = data_dir()?.join("host.log");
+        let expected = launch_agent_plist(HOST_LABEL, &exe, &["background-host", "--login"], &log)?;
+        if fs::read_to_string(&plist).ok().as_deref() != Some(expected.as_str()) {
+            needed.push("register hosting at sign-in");
+        }
     }
     Ok(needed)
 }
@@ -436,7 +461,7 @@ pub use super::unix::Control;
 
 impl Control {
     pub fn bind(name: &str) -> Result<Option<Self>> {
-        Self::bind_in(&runtime_dir()?, name)
+        Self::bind_in_dirs(&lock_dir()?, &socket_dir()?, name)
     }
 }
 
@@ -446,24 +471,25 @@ async fn request(socket: &Path, op: u8) -> Result<Option<State>> {
 
 /// Active file transfers currently running on this computer's host.
 pub async fn transfers() -> Result<Vec<crate::transfer::ActiveTransfer>> {
-    super::unix::request_transfers(&runtime_dir()?.join("host.sock")).await
+    super::unix::request_transfers(&socket_dir()?.join("host.sock")).await
 }
 
 pub async fn status() -> Result<State> {
-    super::unix::status_in(&runtime_dir()?).await
+    super::unix::status_in_dirs(&lock_dir()?, &socket_dir()?).await
 }
 
 pub async fn stop() -> Result<()> {
-    let dir = runtime_dir()?;
-    fs::write(dir.join("stop"), b"")?;
-    let supervisor = request(&dir.join("supervisor.sock"), OP_STOP).await?;
+    let locks = lock_dir()?;
+    let sockets = socket_dir()?;
+    fs::write(locks.join("stop"), b"")?;
+    let supervisor = request(&sockets.join("supervisor.sock"), OP_STOP).await?;
     if supervisor.is_none() {
-        let _ = request(&dir.join("host.sock"), OP_STOP).await?;
+        let _ = request(&sockets.join("host.sock"), OP_STOP).await?;
     }
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            let host = lock(&dir, "host.lock")?;
-            let supervisor = lock(&dir, "supervisor.lock")?;
+            let host = lock(&locks, "host.lock")?;
+            let supervisor = lock(&locks, "supervisor.lock")?;
             if host.is_some() && supervisor.is_some() {
                 return Ok::<_, anyhow::Error>(());
             }
@@ -486,8 +512,8 @@ pub async fn start() -> Result<()> {
 }
 
 async fn launch(exe: &Path, automatic: bool) -> Result<()> {
-    let dir = runtime_dir()?;
-    if status().await?.active() || (automatic && dir.join("stop").exists()) {
+    let locks = lock_dir()?;
+    if status().await?.active() || (automatic && locks.join("stop").exists()) {
         return Ok(());
     }
     let mut command = Command::new(exe);
@@ -523,7 +549,7 @@ async fn launch(exe: &Path, automatic: bool) -> Result<()> {
         }
     })
     .await
-    .with_context(|| format!("host did not start in {}", dir.display()))??;
+    .with_context(|| format!("host did not start in {}", locks.display()))??;
     Ok(())
 }
 
@@ -559,11 +585,11 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
     if login && !Settings::read()?.autostart {
         return Ok(None);
     }
-    let dir = runtime_dir()?;
+    let locks = lock_dir()?;
     let Some(control) = Control::bind("supervisor")? else {
         return Ok(None);
     };
-    let stopped = dir.join("stop");
+    let stopped = locks.join("stop");
     if login && stopped.exists() {
         return Ok(None);
     }
@@ -628,7 +654,7 @@ async fn supervise_until_replaced(login: bool) -> Result<Option<Program>> {
                 return Ok(None);
             }
         };
-        if stopped.exists() || (exit.success() && lock(&dir, "host.lock")?.is_none()) {
+        if stopped.exists() || (exit.success() && lock(&locks, "host.lock")?.is_none()) {
             return Ok(None);
         }
         if exit.code() == Some(crate::host::EXIT_UPDATED) {

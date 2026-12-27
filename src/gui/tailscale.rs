@@ -618,6 +618,8 @@ async fn run_login_direct() -> Result<Option<String>> {
     let mut command = tokio::process::Command::new(tailnet::tailscale_bin());
     #[cfg(windows)]
     command.creation_flags(crate::CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    command.env("TAILSCALE_BE_CLI", "1");
     command.arg("login");
     collect_login_url(command).await
 }

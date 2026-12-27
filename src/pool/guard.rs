@@ -554,37 +554,44 @@ pub struct GpuSample {
 }
 
 fn sample_nvidia_gpu() -> GpuSample {
-    let mut cmd = std::process::Command::new("nvidia-smi");
-    #[cfg(windows)]
+    #[cfg(target_os = "macos")]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        GpuSample::default()
     }
-    let Ok(out) = cmd
-        .args([
-            "--query-gpu=name,memory.free,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
-        return GpuSample::default();
-    };
-    if !out.status.success() {
-        return GpuSample::default();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let Some(first) = text.lines().next() else {
-        return GpuSample::default();
-    };
-    let parts: Vec<&str> = first.split(',').map(str::trim).collect();
-    if parts.len() < 3 {
-        return GpuSample::default();
-    }
-    GpuSample {
-        name: Some(parts[0].to_owned()),
-        vram_free_mib: parts[1].parse::<f64>().ok().map(|v| v.max(0.0) as u64),
-        vram_total_mib: parts[2].parse::<f64>().ok().map(|v| v.max(0.0) as u64),
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = std::process::Command::new("nvidia-smi");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::CREATE_NO_WINDOW);
+        }
+        let Ok(out) = cmd
+            .args([
+                "--query-gpu=name,memory.free,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return GpuSample::default();
+        };
+        if !out.status.success() {
+            return GpuSample::default();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(first) = text.lines().next() else {
+            return GpuSample::default();
+        };
+        let parts: Vec<&str> = first.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            return GpuSample::default();
+        }
+        GpuSample {
+            name: Some(parts[0].to_owned()),
+            vram_free_mib: parts[1].parse::<f64>().ok().map(|v| v.max(0.0) as u64),
+            vram_total_mib: parts[2].parse::<f64>().ok().map(|v| v.max(0.0) as u64),
+        }
     }
 }
 

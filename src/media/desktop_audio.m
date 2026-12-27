@@ -91,6 +91,7 @@ void *cl_audio_start(GstAppSrc *source) {
             __block SCDisplay *display = nil;
             [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
                 completionHandler:^(SCShareableContent *content, NSError *error) {
+                    (void)error;
                     display = content.displays.firstObject;
                     dispatch_semaphore_signal(ready);
                 }];
@@ -132,6 +133,7 @@ void cl_audio_stop(void *capture) {
         if (@available(macOS 13.0, *)) {
             CLAudioCapture *owner = (__bridge_transfer CLAudioCapture *)capture;
             [owner.stream stopCaptureWithCompletionHandler:^(NSError *error) {
+                (void)error;
                 [owner.stream removeStreamOutput:owner.output type:SCStreamOutputTypeAudio error:NULL];
             }];
         }

@@ -67,11 +67,20 @@ pub struct Control {
 }
 
 impl Control {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(super) fn bind_in(dir: &Path, name: &str) -> Result<Option<Self>> {
-        let Some(lock) = lock(dir, &format!("{name}.lock"))? else {
+        Self::bind_in_dirs(dir, dir, name)
+    }
+
+    pub(super) fn bind_in_dirs(
+        lock_dir: &Path,
+        socket_dir: &Path,
+        name: &str,
+    ) -> Result<Option<Self>> {
+        let Some(lock) = lock(lock_dir, &format!("{name}.lock"))? else {
             return Ok(None);
         };
-        let path = dir.join(format!("{name}.sock"));
+        let path = socket_dir.join(format!("{name}.sock"));
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -175,14 +184,19 @@ pub(super) async fn request_transfers(
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) async fn status_in(dir: &Path) -> Result<State> {
-    if let Some(status) = request(&dir.join("host.sock"), OP_STATUS).await? {
+    status_in_dirs(dir, dir).await
+}
+
+pub(super) async fn status_in_dirs(lock_dir: &Path, socket_dir: &Path) -> Result<State> {
+    if let Some(status) = request(&socket_dir.join("host.sock"), OP_STATUS).await? {
         return Ok(status);
     }
-    if let Some(status) = request(&dir.join("supervisor.sock"), OP_STATUS).await? {
+    if let Some(status) = request(&socket_dir.join("supervisor.sock"), OP_STATUS).await? {
         return Ok(status);
     }
-    if lock(dir, "supervisor.lock")?.is_none() || lock(dir, "host.lock")?.is_none() {
+    if lock(lock_dir, "supervisor.lock")?.is_none() || lock(lock_dir, "host.lock")?.is_none() {
         return Ok(State::Starting);
     }
     Ok(State::Stopped)
@@ -220,5 +234,43 @@ mod tests {
             child_limit >= expected_min,
             "child NOFILE {child_limit} < expected {expected_min}"
         );
+    }
+
+    #[tokio::test]
+    async fn separate_lock_and_socket_dirs_enforce_single_instance_and_report_status() -> Result<()>
+    {
+        let locks = tempfile::tempdir()?;
+        let sockets = tempfile::tempdir()?;
+        assert_eq!(
+            status_in_dirs(locks.path(), sockets.path()).await?,
+            State::Stopped
+        );
+
+        let control = Control::bind_in_dirs(locks.path(), sockets.path(), "host")?
+            .expect("first bind should acquire lock");
+        assert!(locks.path().join("host.lock").is_file());
+        assert!(!sockets.path().join("host.lock").exists());
+        assert!(sockets.path().join("host.sock").exists());
+        assert!(
+            Control::bind_in_dirs(locks.path(), sockets.path(), "host")?.is_none(),
+            "second bind must be refused while lock_dir holds host.lock"
+        );
+
+        let (_tx, rx) = watch::channel(State::Ready("100.64.0.1:47820".into()));
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            control.serve(rx, stop_tx).await;
+        });
+        assert_eq!(
+            status_in_dirs(locks.path(), sockets.path()).await?,
+            State::Ready("100.64.0.1:47820".into())
+        );
+        let _ = request(&sockets.path().join("host.sock"), OP_STOP).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        assert_eq!(
+            status_in_dirs(locks.path(), sockets.path()).await?,
+            State::Stopped
+        );
+        Ok(())
     }
 }

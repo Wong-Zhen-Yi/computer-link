@@ -59,7 +59,9 @@ pub fn fastest_hz() -> Option<u32> {
         .map(|area| area.mode.hz);
     #[cfg(windows)]
     let rates = crate::display_topology::active_rates().into_iter();
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let rates = macos_refresh_rates().into_iter();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let rates = std::iter::empty::<f64>();
     rates.map(|hz| hz.round() as u32).filter(|hz| *hz > 0).max()
 }
@@ -315,6 +317,19 @@ pub fn virtual_desktop() -> Area {
         height: height.max(1) as u32,
         index: 0,
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_refresh_rates() -> Vec<f64> {
+    use core_graphics::display::CGDisplay;
+
+    CGDisplay::active_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| CGDisplay::new(id).display_mode())
+        .map(|mode| mode.refresh_rate())
+        .filter(|hz| hz.is_finite() && *hz > 0.0)
+        .collect()
 }
 
 #[cfg(target_os = "macos")]
