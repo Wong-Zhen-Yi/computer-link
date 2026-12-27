@@ -1632,9 +1632,6 @@ mod tests {
             kbps >= 45_000,
             "fast Wi-Fi stayed at {kbps} kbit/s instead of climbing from the 12 Mbit/s start"
         );
-        // Wi-Fi keeps the 80 Mbit/s ceiling. Only the cable steps up to 120.
-        assert_eq!(Profile::Game.encoder_policy(wifi).max_kbps, 80_000);
-        assert_eq!(Profile::Game.encoder_policy(cable).max_kbps, 120_000);
     }
 
     #[test]

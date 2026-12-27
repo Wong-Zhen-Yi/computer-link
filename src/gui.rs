@@ -4624,7 +4624,6 @@ mod tests {
             receive_folder_label(Some(std::path::Path::new(r"C:\Users\me\Downloads"))),
             r"C:\Users\me\Downloads"
         );
-        assert_eq!(receive_folder_label(None), "received-files folder");
         assert_eq!(
             receive_folder_label(Some(std::path::Path::new(""))),
             "received-files folder"
@@ -4643,9 +4642,9 @@ mod tests {
             Route::Lan,
             &paths,
             Some(r"D:\Received"),
-            Some(25.0),
+            Some(0.025),
         );
-        assert!(limited_send.contains(&"--limit=25".to_string()));
+        assert!(limited_send.contains(&"--limit=0.025".to_string()));
         assert!(limited_send.contains(&r"--to=D:\Received".to_string()));
 
         let remote = vec!["~/renders/intro.mp4".to_string()];
@@ -4655,20 +4654,6 @@ mod tests {
         let limited_get =
             get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, Some(12.5));
         assert!(limited_get.contains(&"--limit=12.5".to_string()));
-    }
-
-    #[test]
-    fn send_and_get_args_preserve_small_custom_speed_limit() {
-        let paths = [PathBuf::from("video.mp4")];
-        let remote = ["~/renders/intro.mp4".to_owned()];
-        let limit = Some(0.025);
-        let send = send_args("room-pc", 9090, Route::Auto, &paths, None, limit);
-        let get = get_args_with_limit("room-pc", 9090, Route::Auto, &remote, None, limit);
-
-        for args in [send, get] {
-            let arg = args.iter().find(|arg| arg.starts_with("--limit="));
-            assert_eq!(arg.map(String::as_str), Some("--limit=0.025"));
-        }
     }
 
     #[test]

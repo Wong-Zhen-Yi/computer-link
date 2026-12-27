@@ -235,7 +235,9 @@ async fn listen(
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
         let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
         let guard_task = tokio::spawn(crate::pool::guard::run_guard_loop(shared.shutdown.clone()));
-        let mut update_tick = tokio::time::interval(Duration::from_secs(30));
+        let mut update_tick = tokio::time::interval(replacement_look_every(
+            std::env::var(REPLACEMENT_LOOK_ENV).ok().as_deref(),
+        ));
         update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let exit = loop {
             tokio::select! {
@@ -319,6 +321,36 @@ async fn listen(
     };
     publish(&state, hosting::State::Stopped);
     Ok(exit)
+}
+
+/// How often an idle managed host checks whether its program was replaced.
+const REPLACEMENT_LOOK_EVERY: Duration = Duration::from_secs(30);
+/// Shortens [`REPLACEMENT_LOOK_EVERY`], in milliseconds, so the test that
+/// replaces a host's program doesn't wait for the real interval.
+const REPLACEMENT_LOOK_ENV: &str = "COMPUTER_LINK_REPLACEMENT_LOOK_MS";
+
+/// The override can only shorten the interval, and never to a busy loop.
+fn replacement_look_every(override_ms: Option<&str>) -> Duration {
+    override_ms
+        .and_then(|ms| ms.parse().ok())
+        .map_or(REPLACEMENT_LOOK_EVERY, |ms| {
+            Duration::from_millis(ms).clamp(Duration::from_millis(50), REPLACEMENT_LOOK_EVERY)
+        })
+}
+
+#[cfg(test)]
+mod replacement_look {
+    use super::*;
+
+    #[test]
+    fn interval_defaults_to_thirty_seconds_and_can_only_be_shortened() {
+        let every = replacement_look_every;
+        assert_eq!(every(None), Duration::from_secs(30));
+        assert_eq!(every(Some("soon")), Duration::from_secs(30));
+        assert_eq!(every(Some("100")), Duration::from_millis(100));
+        assert_eq!(every(Some("0")), Duration::from_millis(50));
+        assert_eq!(every(Some("600000")), Duration::from_secs(30));
+    }
 }
 
 fn managed_update_ready(managed: bool, program: Option<&update::Program>) -> bool {
