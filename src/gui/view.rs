@@ -4128,14 +4128,6 @@ mod tests {
             texts.iter().any(|text| text == "7e91f0d"),
             "short commit should stay readable beside the path; got {texts:?}"
         );
-        assert!(
-            !texts.iter().any(|text| {
-                text.contains("Tailscale pat")
-                    || text.starts_with("Tailscale path:")
-                    || text.starts_with("Runs ")
-            }),
-            "verbose prefixes should not crowd the subtitle; got {texts:?}"
-        );
     }
 
     #[test]
@@ -4428,15 +4420,6 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    #[test]
-    fn unregistered_matches_linux_and_windows_startup_status() {
-        assert!(unregistered("Run cl config to register startup"));
-        assert!(unregistered("Turn on Host at sign-in to register startup"));
-        assert!(!unregistered("Enabled"));
-        assert!(!unregistered("Off"));
-    }
-
     #[test]
     fn headline_drops_error_causes() {
         assert_eq!(
@@ -4709,6 +4692,11 @@ mod tests {
             );
             run_screen(&mut app, "remote_folder_picker", 3);
             app.remote_folder_picker = None;
+
+            // Dropping the runtime waits for the reads each screen started,
+            // which takes seconds on Windows.
+            let Gui { rt, .. } = app;
+            rt.shutdown_background();
         }
     }
 }

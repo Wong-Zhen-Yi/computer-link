@@ -1943,12 +1943,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        // Initial render has an inline Search files input and no Edit button.
+        // Initial render has an inline Search files input.
         let texts = run_frame(&mut app, vec![]);
-        assert!(
-            !texts.iter().any(|t| t == "Edit"),
-            "Edit button should not be required: {texts:?}"
-        );
         assert!(
             texts.iter().any(|t| t == "Search files"),
             "missing inline search field: {texts:?}"

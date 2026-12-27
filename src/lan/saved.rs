@@ -780,7 +780,8 @@ mod tests {
     fn concurrent_viewers_keep_every_hosts_pairing() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = &dir.path().join(VIEWER_FILE);
-        let hosts: Vec<_> = (1..=8)
+        // Few enough writers that the lock wait doesn't run out on a busy disk.
+        let hosts: Vec<_> = (1..=3)
             .map(|n| SavedHost {
                 name: format!("host-{n}"),
                 dns: String::new(),

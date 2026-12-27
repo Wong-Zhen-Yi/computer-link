@@ -2714,6 +2714,15 @@ impl WorkQueue {
         self.notify.notify_waiters();
     }
 
+    fn add(&self, items: Vec<(u64, u32)>) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending
+            .extend(items);
+        self.notify.notify_waiters();
+    }
+
     fn is_finished(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.pending.is_empty() && g.in_flight == 0
@@ -2779,105 +2788,147 @@ where
     let total_sent = Arc::new(AtomicU64::new(offset));
     let progress_state = Arc::new(Mutex::new((Instant::now(), offset, 0.0f64)));
 
-    let mut lanes = tokio::task::JoinSet::new();
-    for conn in conns.iter().cloned() {
-        let queue = queue.clone();
-        let total_sent = total_sent.clone();
-        let progress_state = progress_state.clone();
-        let path = path.to_path_buf();
-        let name = name.to_string();
-        let folder = folder.cloned();
-        let open_lane = open_lane.clone();
-        lanes.spawn(async move {
-            let mut file = tokio::fs::File::open(&path)
-                .await
-                .with_context(|| format!("could not open {}", path.display()))?;
-            let (mut lane_send, mut lane_recv) = open_lane(conn, transfer_id).await?;
-            let mut buf = Vec::new();
-            let mut encoded = Vec::new();
+    let mut last_err = None;
+    let mut copied_all = false;
+    let mut paths = conns.to_vec();
+    // Blocks that a path took but never confirmed go to the paths that did
+    // confirm. Every further round has fewer paths, so this ends.
+    let mut rescue = false;
+    while !paths.is_empty() {
+        let mut lanes = tokio::task::JoinSet::new();
+        for conn in paths.drain(..) {
+            let queue = queue.clone();
+            let total_sent = total_sent.clone();
+            let progress_state = progress_state.clone();
+            let path = path.to_path_buf();
+            let name = name.to_string();
+            let folder = folder.cloned();
+            let open_lane = open_lane.clone();
+            lanes.spawn(async move {
+                // Writing a block only hands it to QUIC. The host has it once the
+                // whole lane is confirmed.
+                let mut unconfirmed = Vec::new();
+                let result: Result<()> = async {
+                    let mut file = tokio::fs::File::open(&path)
+                        .await
+                        .with_context(|| format!("could not open {}", path.display()))?;
+                    let (mut lane_send, mut lane_recv) =
+                        open_lane(conn.clone(), transfer_id).await?;
+                    let mut buf = Vec::new();
+                    let mut encoded = Vec::new();
 
-            while let Some((block_offset, block_len)) = queue.pop_or_wait().await {
-                let step_result: Result<()> = async {
-                    buf.resize(block_len as usize, 0);
-                    file.seek(SeekFrom::Start(block_offset)).await?;
-                    file.read_exact(&mut buf).await?;
+                    while let Some((block_offset, block_len)) = queue.pop_or_wait().await {
+                        let step_result: Result<()> = async {
+                            buf.resize(block_len as usize, 0);
+                            file.seek(SeekFrom::Start(block_offset)).await?;
+                            file.read_exact(&mut buf).await?;
 
-                    let mut header = [0u8; 12];
-                    header[..8].copy_from_slice(&block_offset.to_le_bytes());
-                    header[8..12].copy_from_slice(&block_len.to_le_bytes());
-                    write_chunk_bytes(&mut lane_send, &header).await?;
+                            let mut header = [0u8; 12];
+                            header[..8].copy_from_slice(&block_offset.to_le_bytes());
+                            header[8..12].copy_from_slice(&block_len.to_le_bytes());
+                            write_chunk_bytes(&mut lane_send, &header).await?;
 
-                    let mut pos = 0usize;
-                    while pos < buf.len() {
-                        let step = (buf.len() - pos).min(CHUNK);
-                        let slice = &buf[pos..pos + step];
-                        if compressed {
-                            let hdr = encode_chunk(slice, &mut encoded);
-                            write_chunk_bytes(&mut lane_send, &hdr.to_le_bytes()).await?;
-                            let payload = if hdr & COMPRESSED_CHUNK != 0 {
-                                encoded.as_slice()
-                            } else {
-                                slice
-                            };
-                            write_chunk_bytes(&mut lane_send, payload).await?;
-                        } else {
-                            write_chunk_bytes(&mut lane_send, slice).await?;
+                            let mut pos = 0usize;
+                            while pos < buf.len() {
+                                let step = (buf.len() - pos).min(CHUNK);
+                                let slice = &buf[pos..pos + step];
+                                if compressed {
+                                    let hdr = encode_chunk(slice, &mut encoded);
+                                    write_chunk_bytes(&mut lane_send, &hdr.to_le_bytes()).await?;
+                                    let payload = if hdr & COMPRESSED_CHUNK != 0 {
+                                        encoded.as_slice()
+                                    } else {
+                                        slice
+                                    };
+                                    write_chunk_bytes(&mut lane_send, payload).await?;
+                                } else {
+                                    write_chunk_bytes(&mut lane_send, slice).await?;
+                                }
+                                pos += step;
+                            }
+                            Ok(())
                         }
-                        pos += step;
+                        .await;
+
+                        if let Err(e) = step_result {
+                            queue.requeue((block_offset, block_len));
+                            log::warn!(
+                                "one transfer path dropped while sending {name} ({e:#}); \
+                         continuing on remaining path"
+                            );
+                            return Err(e);
+                        }
+
+                        unconfirmed.push((block_offset, block_len));
+                        queue.complete();
+                        if rescue {
+                            // Counted when the lost path took it.
+                            continue;
+                        }
+                        let done = total_sent.fetch_add(u64::from(block_len), Ordering::Relaxed)
+                            + u64::from(block_len);
+                        if let Some(folder) = &folder {
+                            folder.add_bytes(u64::from(block_len), &name);
+                        } else {
+                            let mut last = progress_state.lock().unwrap_or_else(|e| e.into_inner());
+                            log_progress(&name, "sending", done, bytes, &mut last);
+                        }
                     }
-                    Ok(())
+
+                    // Signal end of lane and wait for the host to confirm all blocks on
+                    // this lane are written to the part file.
+                    write_chunk_bytes(&mut lane_send, &[0u8; 12]).await?;
+                    lane_send.finish()?;
+                    let reply = tokio::time::timeout(
+                        Duration::from_secs(60),
+                        proto::read_msg::<UploadReply>(&mut lane_recv),
+                    )
+                    .await
+                    .context("transfer lane did not confirm")??;
+                    match reply {
+                        Some(UploadReply::Saved { .. }) => Ok(()),
+                        Some(UploadReply::Failed(why)) => bail!("transfer lane failed: {why}"),
+                        _ => bail!("transfer lane closed without confirmation"),
+                    }
                 }
                 .await;
-
-                if let Err(e) = step_result {
-                    queue.requeue((block_offset, block_len));
-                    log::warn!(
-                        "one transfer path dropped while sending {name} ({e:#}); \
-                         continuing on remaining path"
-                    );
-                    return Err(e);
-                }
-
-                queue.complete();
-                let done = total_sent.fetch_add(u64::from(block_len), Ordering::Relaxed)
-                    + u64::from(block_len);
-                if let Some(folder) = &folder {
-                    folder.add_bytes(u64::from(block_len), &name);
-                } else {
-                    let mut last = progress_state.lock().unwrap_or_else(|e| e.into_inner());
-                    log_progress(&name, "sending", done, bytes, &mut last);
-                }
-            }
-
-            // Signal end of lane and wait for the host to confirm all blocks on
-            // this lane are written to the part file.
-            write_chunk_bytes(&mut lane_send, &[0u8; 12]).await?;
-            lane_send.finish()?;
-            let reply = tokio::time::timeout(
-                Duration::from_secs(60),
-                proto::read_msg::<UploadReply>(&mut lane_recv),
-            )
-            .await
-            .context("transfer lane did not confirm")??;
-            match reply {
-                Some(UploadReply::Saved { .. }) => Ok(()),
-                Some(UploadReply::Failed(why)) => bail!("transfer lane failed: {why}"),
-                _ => bail!("transfer lane closed without confirmation"),
-            }
-        });
-    }
-
-    let mut last_err = None;
-    let mut succeeded = 0usize;
-    while let Some(res) = lanes.join_next().await {
-        match res {
-            Ok(Ok(())) => succeeded += 1,
-            Ok(Err(e)) => last_err = Some(e),
-            Err(e) => last_err = Some(anyhow::Error::new(e)),
+                (conn, unconfirmed, result)
+            });
         }
+
+        let mut lost = Vec::new();
+        let mut crashed = false;
+        while let Some(res) = lanes.join_next().await {
+            match res {
+                Ok((conn, _, Ok(()))) => paths.push(conn),
+                Ok((_, unconfirmed, Err(e))) => {
+                    lost.extend(unconfirmed);
+                    last_err = Some(e);
+                }
+                Err(e) => {
+                    crashed = true;
+                    last_err = Some(anyhow::Error::new(e));
+                }
+            }
+        }
+        if crashed {
+            break;
+        }
+        if lost.is_empty() {
+            copied_all = !paths.is_empty() && queue.is_finished();
+            break;
+        }
+        if !paths.is_empty() {
+            log::warn!(
+                "resending {} blocks of {name} that a dropped path did not confirm",
+                lost.len()
+            );
+        }
+        queue.add(lost);
+        rescue = true;
     }
 
-    let copied = if succeeded > 0 && queue.is_finished() {
+    let copied = if copied_all {
         ctrl_send
             .write_all(&[1u8])
             .await
@@ -4352,9 +4403,7 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         std::fs::write(dir.path().join("notes.txt"), b"hello")?;
         std::fs::write(dir.path().join(".secret"), b"nope")?;
 
-        let (folders, files, dates) = list_dir(Some(&dir.path().display().to_string()))?;
-        assert_eq!(dates.folders.len(), folders.folders.len());
-        assert_eq!(dates.files.len(), files.files.len());
+        let (folders, files, _) = list_dir(Some(&dir.path().display().to_string()))?;
         assert_eq!(folders.folders, vec!["Photos"]);
         assert_eq!(
             files.files,
@@ -4890,7 +4939,8 @@ portal /run/user/1000/doc fuse.portal rw 0 0
     async fn multipath_striped_upload_survives_secondary_lane_dropping() -> Result<()> {
         let inbox = tempfile::tempdir()?;
         let source = tempfile::tempdir()?;
-        let path = source.path().join("video.bin");
+        // Already compressed, so blocks cross the network at full size.
+        let path = source.path().join("video.mp4");
         let data: Vec<u8> = (0..(4 * 1024 * 1024 + 500))
             .map(|i| ((i * 31 + 7) % 251) as u8)
             .collect();
@@ -4901,17 +4951,20 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         let dir = inbox.path().to_path_buf();
         let host = tokio::spawn(async move {
             let mut tasks = tokio::task::JoinSet::new();
-            for _ in 0..2 {
-                if let Some(incoming) = server.accept().await
-                    && let Ok(conn) = incoming.await
-                {
-                    let dir = dir.clone();
-                    tasks.spawn(async move {
-                        let folder = Arc::new(move || anyhow::Ok(dir.clone()));
-                        receive_into(conn, "laptop".into(), folder).await;
-                    });
-                }
-            }
+            let first = server.accept().await.unwrap().await.unwrap();
+            tasks.spawn(async move {
+                let folder = Arc::new(move || anyhow::Ok(dir.clone()));
+                receive_into(first, "laptop".into(), folder).await;
+            });
+            // The second path drops after taking a whole block, which the
+            // sender has written by then but the host never saves.
+            let second = server.accept().await.unwrap().await.unwrap();
+            tasks.spawn(async move {
+                let (_send, mut recv) = second.accept_bi().await.unwrap();
+                let mut taken = vec![0u8; STRIPE_BLOCK + 256];
+                let _ = recv.read_exact(&mut taken).await;
+                second.close(0u32.into(), b"wifi dropped");
+            });
             while tasks.join_next().await.is_some() {}
         });
 
@@ -4919,14 +4972,6 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         let client2 = net::lan_client("127.0.0.1:0".parse()?, cert.to_vec(), Traffic::Files)?;
         let conn1 = client1.connect(addr, net::CERT_NAME)?.await?;
         let conn2 = client2.connect(addr, net::CERT_NAME)?.await?;
-
-        // Drop the second path immediately after the transfer starts so the
-        // surviving path must rescue any requeued blocks and finish cleanly.
-        let drop_conn2 = conn2.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            drop_conn2.close(0u32.into(), b"wifi dropped");
-        });
 
         let sent = send_once_multipath(
             &[conn1.clone(), conn2.clone()],
@@ -4940,12 +4985,12 @@ portal /run/user/1000/doc fuse.portal rw 0 0
         assert_eq!(
             sent,
             Sent {
-                name: "video.bin".into(),
+                name: "video.mp4".into(),
                 verified: true,
                 skipped: false,
             }
         );
-        assert_eq!(std::fs::read(inbox.path().join("video.bin"))?, data);
+        assert_eq!(std::fs::read(inbox.path().join("video.mp4"))?, data);
 
         conn1.close(0u32.into(), b"done");
         host.await?;

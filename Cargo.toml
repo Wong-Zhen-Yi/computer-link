@@ -91,6 +91,9 @@ debug = "line-tables-only"
 
 [profile.release]
 debug = 1
+# Incremental so a small edit doesn't recompile the whole crate. The updater's
+# profile below already builds installed copies this way.
+incremental = true
 
 # Updater builds. Incremental so a one-commit update does not recompile the
 # whole crate. No debug info, unlike a manual `cargo build --release`.
@@ -99,6 +102,17 @@ inherits = "release"
 incremental = true
 debug = false
 strip = "symbols"
+
+# Builds for the CI workflow. Like a release build, but without debug info and without
+# optimizing this crate, which is nearly all of the build time once the
+# dependencies are cached.
+[profile.ci]
+inherits = "release"
+debug = false
+opt-level = 0
+
+[profile.ci.package."*"]
+opt-level = 3
 
 [build-dependencies]
 cc = "1"

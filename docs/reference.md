@@ -154,8 +154,8 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
    The `release-update` Cargo profile builds into `target/update/build/release-update`
    with incremental compilation and no debug info. The first build there
    compiles dependencies from scratch and takes several minutes. Later builds
-   reuse compiled artifacts. A manual `cargo build --release` still includes
-   line numbers. Cargo output shows in the terminal. When an update is retried for the
+   reuse compiled artifacts. A manual `cargo build --release` is also
+   incremental, but still includes line numbers. Cargo output shows in the terminal. When an update is retried for the
    same commit, Cargo can reuse the build if its files are still current.
    If linking fails or the built program cannot confirm its commit, the
    updater clears Computer Link's own build files and tries once more. A build
@@ -1417,6 +1417,10 @@ the current executable and a launcher. Run the staged `cl benchmark` (Windows
 ```sh
 cargo test
 ```
+
+Release builds are incremental too: after the first `--release` build, a small
+edit recompiles only what it changed. If a build fails while linking (`linking with`),
+run `cargo clean --release -p computer-link` and build again.
 
 To measure what building costs, the way updates build it, run
 `scripts/bench-build.sh [FROM] [TO]` (Git Bash on Windows). It builds FROM with
