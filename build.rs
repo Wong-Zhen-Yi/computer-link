@@ -7,6 +7,11 @@
 //!   worktree.
 //! - `COMPUTER_LINK_VERSION`: the version shown by `cl --version`.
 //!
+//! Debug builds (`cargo test`, `cargo clippy` and `cargo build` without
+//! `--release`) record none of these. Cargo recompiles the whole crate
+//! whenever this script runs again, so following `HEAD` there would cost a
+//! full rebuild after every commit. Installed programs are release builds.
+//!
 //! A build without `COMPUTER_LINK_COMMIT` can't update itself, so this tries
 //! hard to find it: `git` first, then the files in `.git` when `git` can't run. When
 //! both fail, the script runs again on the next build instead of leaving
@@ -162,6 +167,12 @@ fn main() {
         println!("cargo:rustc-link-arg=delayimp.lib");
         // Targets that don't import gio would warn that the flag is unused.
         println!("cargo:rustc-link-arg=/IGNORE:4199");
+    }
+    // Cargo sets PROFILE to `debug` for the dev and test profiles, and to
+    // `release` for release and release-update.
+    if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} (debug build)");
+        return;
     }
     // The updater writes this after checking out a commit in the private
     // worktree so a shared `CARGO_TARGET_DIR` can't keep a stale commit env.
