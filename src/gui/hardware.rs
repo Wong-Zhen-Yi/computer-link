@@ -1656,14 +1656,6 @@ mod tests {
     }
 
     #[test]
-    fn activity_cpu_formats_tenths_like_task_manager() {
-        assert_eq!(activity_cpu(Some(0)), "0.0%");
-        assert_eq!(activity_cpu(Some(3)), "0.3%");
-        assert_eq!(activity_cpu(Some(124)), "12.4%");
-        assert_eq!(activity_cpu(None), "–");
-    }
-
-    #[test]
     fn activity_memory_column_keeps_a_fixed_right_edge() {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);

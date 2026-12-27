@@ -764,28 +764,20 @@ mod tests {
     }
 
     #[test]
-    fn terminal_messages_round_trip() {
-        let input = TerminalClientMsg::Input(b"ls -la\r".to_vec());
-        let encoded = postcard::to_stdvec(&input).unwrap();
-        let decoded: TerminalClientMsg = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, input);
-
+    fn terminal_messages_keep_their_wire_tags() {
+        let client = |msg: &TerminalClientMsg| postcard::to_stdvec(msg).unwrap();
+        assert_eq!(
+            client(&TerminalClientMsg::Input(b"l".to_vec())),
+            [0, 1, b'l']
+        );
         let resize = TerminalClientMsg::Resize {
             cols: 120,
             rows: 40,
         };
-        let encoded = postcard::to_stdvec(&resize).unwrap();
-        let decoded: TerminalClientMsg = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, resize);
+        assert_eq!(client(&resize), [1, 120, 40]);
 
-        let output = TerminalHostMsg::Output(b"hello\r\n".to_vec());
-        let encoded = postcard::to_stdvec(&output).unwrap();
-        let decoded: TerminalHostMsg = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, output);
-
-        let exited = TerminalHostMsg::Exited(Some(0));
-        let encoded = postcard::to_stdvec(&exited).unwrap();
-        let decoded: TerminalHostMsg = postcard::from_bytes(&encoded).unwrap();
-        assert_eq!(decoded, exited);
+        let host = |msg: &TerminalHostMsg| postcard::to_stdvec(msg).unwrap();
+        assert_eq!(host(&TerminalHostMsg::Output(b"h".to_vec())), [0, 1, b'h']);
+        assert_eq!(host(&TerminalHostMsg::Exited(Some(0))), [1, 1, 0]);
     }
 }

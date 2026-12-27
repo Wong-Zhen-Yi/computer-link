@@ -406,21 +406,6 @@ pub(crate) fn content_disposition(name: &str) -> String {
     format!("attachment; filename=\"{clean}\"")
 }
 
-/// Joins a remote folder path and filename using the folder's separator style.
-#[cfg(test)]
-fn join_remote(folder: &str, name: &str) -> String {
-    let sep = if folder.contains('\\') && !folder.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    if folder.ends_with(sep) {
-        format!("{folder}{name}")
-    } else {
-        format!("{folder}{sep}{name}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,15 +415,6 @@ mod tests {
         assert_eq!(
             content_disposition("notes \"1\"\r\n.txt"),
             "attachment; filename=\"notes _1___.txt\""
-        );
-    }
-
-    #[test]
-    fn join_remote_preserves_windows_and_unix_separators() {
-        assert_eq!(join_remote("/home/alice", "a.txt"), "/home/alice/a.txt");
-        assert_eq!(
-            join_remote("C:\\Users\\Alice", "a.txt"),
-            "C:\\Users\\Alice\\a.txt"
         );
     }
 

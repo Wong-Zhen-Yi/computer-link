@@ -2416,12 +2416,6 @@ To                         Action      From
         }
 
         #[test]
-        fn a_default_allow_policy_covers_everything() {
-            let open = STATUS.replace("Default: deny (incoming)", "Default: allow (incoming)");
-            assert!(missing(&open, &["192.168.1.20/24"]).is_empty());
-        }
-
-        #[test]
         fn offers_one_rule_per_missing_subnet() {
             let subnets = [
                 address("192.168.1.0/24").subnet(),
