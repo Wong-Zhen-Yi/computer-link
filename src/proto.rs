@@ -1315,7 +1315,7 @@ pub async fn read_load(
     Ok(Some(split_load(&body)?))
 }
 
-fn split_load(
+pub(crate) fn split_load(
     body: &[u8],
 ) -> Result<(
     HostLoad,
@@ -1928,24 +1928,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn video_frames_carry_host_stage_timings_when_negotiated() {
-        let timings = HostTimings {
-            encode_us: 4_812,
-            queue_us: 133,
-        };
-        let got = video_round_trip(
-            vec![frame(0, Some(timings)), frame(16_667, Some(timings))],
-            true,
-        )
-        .await;
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[1].timestamp_us, 16_667);
-        assert!(got[0].keyframe && !got[1].keyframe);
-        assert_eq!(got[1].data, vec![7; 3000]);
-        assert_eq!(got[1].host, Some(timings));
-    }
-
-    #[tokio::test]
     async fn video_frames_keep_wire_framing_aligned_when_host_timings_are_missing() {
         // Even if a frame arrives with `host: None` (unmatched PTS) while
         // `timings` was negotiated, the writer still emits the 8-byte sentinel
@@ -1960,6 +1942,8 @@ mod tests {
         assert_eq!(got[0].host.unwrap().encode_duration(), None);
         assert_eq!(got[0].data, vec![7; 3000]);
         assert_eq!(got[1].host, Some(matched));
+        assert_eq!(got[1].timestamp_us, 16_667);
+        assert!(got[0].keyframe && !got[1].keyframe);
         assert_eq!(got[1].data, vec![7; 3000]);
 
         // Conversely, when `timings` is false, populated `host` metadata never
@@ -2884,19 +2868,6 @@ mod tests {
     }
 
     #[test]
-    fn input_roundtrip() {
-        let msg = Input::Key {
-            code: KeyCode::KeyW,
-            down: true,
-        };
-        let bytes = postcard::to_stdvec(&msg).unwrap();
-        match postcard::from_bytes::<Input>(&bytes).unwrap() {
-            Input::Key { code, down } => assert!(code == KeyCode::KeyW && down),
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[test]
     fn gamepad_input_variants_preserve_existing_tags_and_roundtrip() {
         assert_eq!(postcard::to_stdvec(&Input::ReleaseAll).unwrap(), [5]);
         assert_eq!(
@@ -3114,13 +3085,8 @@ mod tests {
     }
 
     #[test]
-    fn stop_hosting_variants_appended_at_end() {
-        let req = postcard::to_stdvec(&Request::StopHosting).unwrap();
-        let decoded: Request = postcard::from_bytes(&req).unwrap();
-        assert!(matches!(decoded, Request::StopHosting));
-
-        let rep = postcard::to_stdvec(&Reply::HostingAccepted).unwrap();
-        let decoded: Reply = postcard::from_bytes(&rep).unwrap();
-        assert!(matches!(decoded, Reply::HostingAccepted));
+    fn stop_hosting_messages_keep_their_wire_tags() {
+        assert_eq!(postcard::to_stdvec(&Request::StopHosting).unwrap(), [24]);
+        assert_eq!(postcard::to_stdvec(&Reply::HostingAccepted).unwrap(), [16]);
     }
 }

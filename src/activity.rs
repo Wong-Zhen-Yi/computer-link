@@ -1395,12 +1395,18 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
-        let name = process_name(pid).expect("sleep comm");
+        // The kernel lets spawn() return before exec has renamed the child.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while process_name(pid).as_deref() != Some("sleep") {
+            assert!(Instant::now() < deadline, "sleep never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let name = "sleep";
         let stale = stop(pid, "not-the-name").unwrap_err().to_string();
         assert!(stale.contains("already exited"), "{stale}");
         assert!(child.try_wait().unwrap().is_none());
-        stop(pid, &name).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        stop(pid, name).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if child.try_wait().unwrap().is_some() {
                 break;

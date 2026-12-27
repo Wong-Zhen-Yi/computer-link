@@ -1203,7 +1203,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
-   `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   `release` is incremental, so a small edit doesn't recompile the whole crate. `release-update` inherits it and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
    Before starting any automatic or background update build (background host
    self-update, remote `Request::Update`, automatic launcher build, or plain
    `cl`), the updater checks host headroom and competing work:
@@ -1454,8 +1454,9 @@ travel in one of two ways:
   `UploadMultipath::Primary { transfer_id }` control stream and one
   `UploadMultipath::Lane { transfer_id }` worker stream per connection; lanes
   pull 1 MB blocks from a shared work queue so faster links naturally carry
-  more data, and any block from a dropped lane is requeued for the surviving
-  lane. Once all lanes confirm their writes, the primary commits, the host
+  more data. A written block has only reached QUIC, so when a lane drops, every
+  block it never confirmed goes to the surviving connection again, on a new lane
+  if its first one is already finished. Once all blocks are confirmed, the primary commits, the host
   hashes the assembled part file on disk for SHA-256 verification, and
   persists it. Smaller files in folder pushes round-robin across the open
   connections. Setting a speed limit keeps transfers on a single connection.
@@ -1956,6 +1957,13 @@ installs as `~/.local/bin/render-worker.py` there.
   and `pool jobs` list result files with absolute paths. Local detached runs
   keep their state in `~/.cache/computer-link/pool-runs/`; a `queued` or
   `waiting` run whose supervisor process is gone is reported `lost`.
+- **Finding queued runs.** The worker looks for queued runs several times per
+  job and every 250 ms while it waits for a lane, and finished records stay in
+  `_runs/` until `prune` removes them. `_runs/settled-runs.index` remembers the
+  name, modified time and size of records that were read and are not queued, so
+  only new or changed records are opened. The records decide: one that changes,
+  such as a run queued again under the same id, is read again. The index can be
+  deleted at any time, and older worker scripts ignore it.
 - **Time limits.** `timeout_secs` in the spec is enforced by the worker itself
   (Job Object on Windows, process group on Unix), so the job ends even when
   the client is gone. `wait_lock` is the queue wait: 300 s for `run`, 86400 s
