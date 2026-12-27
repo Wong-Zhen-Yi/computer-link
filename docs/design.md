@@ -81,6 +81,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering) |
 | `src/gui/agents.rs` | The Screen card's **Agents** view: coding agents running `cl mcp` on the selected computer, whether Claude Code and Codex are registered (this computer only), and the tool calls that come from or go to it. See [Agent activity](#agent-activity) |
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
+| `src/gui/stopping.rs` | Session processes told to stop: a background thread gives a viewer two seconds to say goodbye, then forces it, so the window never waits; closing the launcher waits for all of them together |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |

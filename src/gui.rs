@@ -23,6 +23,7 @@ mod power;
 mod screen;
 mod settings_page;
 mod setup;
+mod stopping;
 mod tailscale;
 mod task;
 mod terminal;
@@ -32,6 +33,8 @@ mod transfers;
 mod updates;
 mod view;
 mod widgets;
+
+use stopping::STOPPING;
 
 use crate::hosting;
 use crate::lan::{Route, saved};
@@ -290,6 +293,15 @@ struct Proc {
     exited: Option<String>,
     /// Set when the user stopped this process from the launcher.
     stopped: bool,
+    label: String,
+    /// Whether this child finishes cleanly when told `quit`.
+    hears_quit: bool,
+}
+
+/// Only the desktop viewer reads its stdin (`client::read_commands`).
+/// Transfers and `cl host` never do, so asking them to finish does nothing.
+fn hears_quit(args: &[String]) -> bool {
+    args.first().is_some_and(|command| command == "connect")
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -448,6 +460,8 @@ impl Proc {
             status,
             exited: None,
             stopped: false,
+            label,
+            hears_quit: hears_quit(args),
         })
     }
 
@@ -530,34 +544,38 @@ impl Proc {
         }
     }
 
-    /// Asks the process to finish cleanly, so the other side hears goodbye,
-    /// and forces it after two seconds.
+    /// Stops the process without waiting for it, as this runs on the window's
+    /// thread. A viewer is asked to finish cleanly, so the other side hears
+    /// goodbye, and forced after two seconds. Anything else is killed now.
     fn stop(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
         };
         self.stopped = true;
         self.exited.get_or_insert_with(|| "Stopped".into());
-        if let Some(mut stdin) = self.stdin.take() {
-            use std::io::Write;
+        let stdin = self.stdin.take();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        if self.hears_quit
+            && let Some(mut stdin) = stdin
+        {
             let _ = stdin.write_all(b"quit\n");
             let _ = stdin.flush();
         }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
+        STOPPING.add(self.label.clone(), child, !self.hears_quit);
     }
 }
 
 impl Drop for Proc {
     fn drop(&mut self) {
+        // Normally already stopped or ended. If not, the launcher is going
+        // away unexpectedly and must not leave the child behind.
+        let running = self.running();
         self.stop();
+        if running {
+            STOPPING.finish();
+        }
     }
 }
 
@@ -2379,6 +2397,9 @@ impl Gui {
                 Some("Computer Link was updated. Click Restart to update, then try again.".into());
             return false;
         }
+        if hears_quit(args) {
+            STOPPING.kill(&label);
+        }
         match Proc::spawn(
             args,
             label.clone(),
@@ -2705,6 +2726,8 @@ impl eframe::App for Gui {
         if let Some(host) = &mut self.foreground_host {
             host.stop();
         }
+        // They all finish at the same time, and none may outlive this window.
+        STOPPING.finish();
     }
 }
 
@@ -3115,6 +3138,124 @@ impl Gui {
 mod tests {
     use super::*;
 
+    /// Not a test: the child that `start_child` runs. It reports on stderr
+    /// and, like a viewer, says goodbye when told to quit unless `deaf`.
+    fn act_as_child(deaf: bool) {
+        if std::env::var_os(crate::events::ENV).is_none() {
+            return;
+        }
+        eprintln!("[0 ERROR] ready");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        if deaf {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        eprintln!("[0 ERROR] heard {}", line.trim());
+    }
+
+    #[test]
+    #[ignore = "run as a child by the stop tests"]
+    fn child_that_hears_quit() {
+        act_as_child(false);
+    }
+
+    #[test]
+    #[ignore = "run as a child by the stop tests"]
+    fn child_that_ignores_quit() {
+        act_as_child(true);
+    }
+
+    fn wait_for_line(child: &Proc, line: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.status().error.as_deref() != Some(line) {
+            assert!(Instant::now() < deadline, "the child never said {line}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Starts this test program as `command`, which it takes for a filter.
+    fn start_child(command: &str, act: &str, label: &str) -> Proc {
+        let act = format!("gui::tests::{act}");
+        let args = [command, "--exact", &act, "--ignored", "--nocapture"];
+        let child = Proc::spawn(
+            &args.map(str::to_owned),
+            label.into(),
+            false,
+            Log::default(),
+            egui::Context::default(),
+            false,
+            Status::default(),
+        )
+        .unwrap();
+        wait_for_line(&child, "ready");
+        child
+    }
+
+    #[test]
+    fn stopping_a_viewer_lets_it_say_goodbye() {
+        let mut viewer = start_child("connect", "child_that_hears_quit", "polite");
+        viewer.stop();
+        assert!(!viewer.running());
+        wait_for_line(&viewer, "heard quit");
+        STOPPING.finish();
+        assert!(STOPPING.forced("polite").is_empty());
+    }
+
+    #[test]
+    fn stopping_viewers_that_ignore_quit_does_not_wait_for_them() {
+        let mut viewers: Vec<_> = (0..3)
+            .map(|_| start_child("connect", "child_that_ignores_quit", "stuck"))
+            .collect();
+        viewers.iter_mut().for_each(Proc::stop);
+        // All are still running, with their goodbye time counting down at once.
+        assert_eq!(STOPPING.forced("stuck"), [false; 3]);
+        assert!(viewers.iter_mut().all(|viewer| !viewer.running()));
+        // Dismissing the rows leaves them to finish, and closing waits for all.
+        drop(viewers);
+        assert_eq!(STOPPING.forced("stuck"), [false; 3]);
+        STOPPING.finish();
+        assert!(STOPPING.forced("stuck").is_empty());
+    }
+
+    #[test]
+    fn stopping_a_transfer_kills_it_at_once() {
+        for command in ["send", "get", "host"] {
+            let mut transfer = start_child(command, "child_that_hears_quit", command);
+            transfer.stop();
+            assert!(STOPPING.forced(command).iter().all(|&forced| forced));
+            STOPPING.finish();
+            assert!(STOPPING.forced(command).is_empty());
+            assert_eq!(transfer.status().error.as_deref(), Some("ready"));
+        }
+    }
+
+    #[test]
+    fn a_new_viewer_forces_only_the_old_one_for_the_same_device() {
+        let mut old = start_child("connect", "child_that_ignores_quit", "again");
+        let mut other = start_child("connect", "child_that_ignores_quit", "elsewhere");
+        old.stop();
+        other.stop();
+        STOPPING.kill("again");
+        assert!(STOPPING.forced("again").iter().all(|&forced| forced));
+        assert_eq!(STOPPING.forced("elsewhere"), [false]);
+        STOPPING.finish();
+    }
+
+    #[test]
+    fn stopping_a_child_that_ended_leaves_nothing_to_wait_for() {
+        let mut child = start_child("connect", "child_that_hears_quit", "ended");
+        child.command("bye");
+        child.child.as_mut().unwrap().wait().unwrap();
+        child.stop();
+        assert!(STOPPING.forced("ended").is_empty());
+    }
+
+    #[test]
+    fn dropping_a_running_child_waits_until_it_is_gone() {
+        drop(start_child("connect", "child_that_ignores_quit", "dropped"));
+        assert!(STOPPING.forced("dropped").is_empty());
+    }
+
     #[test]
     fn push_self_host_lists_this_machine_once() {
         let node: Node = serde_json::from_value(serde_json::json!({
@@ -3446,6 +3587,8 @@ mod tests {
                     status: Arc::new(Mutex::new(status)),
                     exited: Some("Ended".into()),
                     stopped: false,
+                    label: device.into(),
+                    hears_quit: true,
                 },
                 retry_send: None,
             });
@@ -4359,6 +4502,8 @@ mod tests {
             status: Arc::new(Mutex::new(status.clone())),
             exited: Some("Ended".into()),
             stopped: false,
+            label: String::new(),
+            hears_quit: false,
         };
         assert_eq!(
             proc.display_state(false, &status),
@@ -4376,6 +4521,8 @@ mod tests {
             status: Arc::new(Mutex::new(late_error.clone())),
             exited: Some("Stopped (exit status: 1)".into()),
             stopped: false,
+            label: String::new(),
+            hears_quit: false,
         };
         assert_eq!(
             proc.display_state(false, &late_error),
@@ -4389,6 +4536,8 @@ mod tests {
             status: Arc::new(Mutex::new(status.clone())),
             exited: Some("Stopped".into()),
             stopped: true,
+            label: String::new(),
+            hears_quit: false,
         };
         assert_eq!(proc.display_state(false, &status), "Stopped");
     }

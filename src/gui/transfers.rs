@@ -3281,6 +3281,8 @@ mod tests {
                 status: std::sync::Arc::new(std::sync::Mutex::new(status)),
                 exited: Some(err_msg.into()),
                 stopped: false,
+                label: String::new(),
+                hears_quit: false,
             },
             retry_send: Some(super::super::RetrySend {
                 target: "room-pc".into(),
