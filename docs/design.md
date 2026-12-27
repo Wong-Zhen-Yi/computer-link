@@ -711,9 +711,11 @@ slot, and serves up to eight watchers at once. It answers `Reply::Load`, then
 sends each `HostLoad` (CPU and GPU percent and °C, each optional) on the
 control stream. One measuring task (`load::Feed`) serves every watcher: the
 first watcher starts it, it measures half a second later and every two
-seconds after that, and it stops when the last watcher leaves, so
+seconds after that, and it stops ten seconds after the last watcher leaves, so
 NVML is sampled at most once per reading however many launchers watch. A
-watcher that joins a running feed gets the latest reading at once. CPU usage is the busy share of `/proc/stat`
+watcher that joins a running feed gets the latest reading at once, unless it is
+over five seconds old, as after a sleep. Those ten seconds let the phone panel,
+which opens a connection for each poll, reuse the feed. CPU usage is the busy share of `/proc/stat`
 (idle and I/O wait count as idle) or `GetSystemTimes` between readings. The
 CPU temperature is the Linux `coretemp` package or `k10temp` `Tdie`/`Tctl`
 sensor, falling back to a CPU thermal zone. Windows (`hardware/windows_sensors.rs`)
@@ -723,7 +725,10 @@ for GPU names and temperatures and a storage property query for drives. macOS
 (`hardware/macos_sensors.rs`) uses the HID event system and SMC for temperatures
 and fans, IOReport for the clock, and `ioreg` for the GPU and battery. On Linux, GPU
 readings combine NVML and `amdgpu`'s `gpu_busy_percent` and hwmon sensor.
-Windows and Linux share the fan module's NVML handle. Missing individual
+Windows and Linux share the fan module's NVML handle. Windows motherboard fans
+come from PowerShell, which can take seconds to start, so `fans::latest` runs it
+in the background and the feed sends the last speeds it found, or none at first.
+A probe that takes over 30 seconds is stopped and tried again after five minutes. Missing individual
 sensors leave their fields empty. The feed primes its sampler before the
 first published reading so CPU %, network and RAPL power already have a
 baseline after the half-second wait. Transient counter read failures keep the

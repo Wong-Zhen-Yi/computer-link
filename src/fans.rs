@@ -48,6 +48,21 @@ pub(crate) fn list() -> Vec<HostFanControl> {
     }
 }
 
+/// The fans the load feed shows, without waiting for slow probes, and whether
+/// newer readings are on their way. Windows reads motherboard fans through
+/// PowerShell, which can take many seconds, so those come from the last probe
+/// while a background one replaces them. The other systems read them directly.
+pub(crate) fn latest() -> (Vec<HostFanControl>, bool) {
+    #[cfg(windows)]
+    {
+        windows::latest()
+    }
+    #[cfg(not(windows))]
+    {
+        (list(), false)
+    }
+}
+
 /// Applies `target` to one fan (`id = Some(...)`) or all controllable fans
 /// (`id = None`), then returns the refreshed fan list.
 pub(crate) fn set(id: Option<&str>, target: FanTarget) -> Result<HostFans> {
@@ -1143,8 +1158,9 @@ mod win_parse {
 mod windows {
     use std::collections::HashMap;
     use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
@@ -1153,14 +1169,210 @@ mod windows {
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-    struct FanCache {
-        fetched_at: Instant,
+    /// Fans that aren't there will not appear while Windows runs, so an empty
+    /// answer is kept this long instead of starting PowerShell again.
+    const ABSENT: Duration = Duration::from_secs(3600);
+    /// A PowerShell that takes longer than this is stopped.
+    const PROBE_LIMIT: Duration = Duration::from_secs(30);
+    /// How long to wait before probing again after that.
+    const RETRY: Duration = Duration::from_secs(300);
+    /// [`latest`] leaves out fan speeds older than this.
+    const SHOWN: Duration = Duration::from_secs(30);
+
+    static ASUSHW: BoardProbe = BoardProbe::new(Duration::from_secs(4));
+    static ACPI: BoardProbe = BoardProbe::new(Duration::from_secs(5));
+
+    /// What one of the PowerShell probes last found.
+    pub(super) struct BoardProbe {
+        state: Mutex<ProbeState>,
+        /// Held during a probe, so other callers wait for it instead of
+        /// starting another.
+        probing: Mutex<()>,
+        /// How long fans that were found stay fresh.
+        keep: Duration,
+    }
+
+    struct ProbeState {
+        found: Option<Found>,
+        /// Goes up when a fan is changed, which makes a probe that was already
+        /// running out of date.
+        changes: u64,
+    }
+
+    struct Found {
+        at: Instant,
+        keep: Duration,
         fans: Vec<HostFanControl>,
     }
 
-    fn asushw_cache() -> &'static Mutex<Option<FanCache>> {
-        static CACHE: OnceLock<Mutex<Option<FanCache>>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(None))
+    /// A [`BoardProbe`]'s last answer, read without waiting.
+    pub(super) struct Look {
+        pub(super) fans: Vec<HostFanControl>,
+        /// The last probe found no fans.
+        pub(super) absent: bool,
+        /// It is time to probe again.
+        pub(super) due: bool,
+    }
+
+    impl BoardProbe {
+        pub(super) const fn new(keep: Duration) -> Self {
+            Self {
+                state: Mutex::new(ProbeState {
+                    found: None,
+                    changes: 0,
+                }),
+                probing: Mutex::new(()),
+                keep,
+            }
+        }
+
+        fn state(&self) -> MutexGuard<'_, ProbeState> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn fresh(&self) -> Option<Vec<HostFanControl>> {
+            let state = self.state();
+            let found = state.found.as_ref()?;
+            (found.at.elapsed() < found.keep).then(|| found.fans.clone())
+        }
+
+        pub(super) fn look(&self) -> Look {
+            let state = self.state();
+            let Some(found) = &state.found else {
+                return Look {
+                    fans: Vec::new(),
+                    absent: false,
+                    due: true,
+                };
+            };
+            // `Instant` counts time asleep on Windows, so speeds from before
+            // a sleep are left out too.
+            let age = found.at.elapsed();
+            Look {
+                fans: if age < SHOWN {
+                    found.fans.clone()
+                } else {
+                    Vec::new()
+                },
+                absent: found.fans.is_empty(),
+                due: age >= found.keep,
+            }
+        }
+
+        /// The fans, from `probe` unless the last answer is still fresh.
+        /// `probe` returns `None` when it ran out of time.
+        pub(super) fn get(
+            &self,
+            probe: impl FnOnce() -> Option<Vec<HostFanControl>>,
+        ) -> Vec<HostFanControl> {
+            if let Some(fans) = self.fresh() {
+                return fans;
+            }
+            let _probing = self.probing.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(fans) = self.fresh() {
+                return fans;
+            }
+            let changes = self.state().changes;
+            let (fans, keep) = match probe() {
+                Some(fans) if fans.is_empty() => (fans, ABSENT),
+                Some(fans) => (fans, self.keep),
+                None => (Vec::new(), RETRY),
+            };
+            let mut state = self.state();
+            if state.changes == changes {
+                state.found = Some(Found {
+                    at: Instant::now(),
+                    keep,
+                    fans: fans.clone(),
+                });
+            }
+            fans
+        }
+
+        /// Says a fan was changed, so the next caller probes again. The feed
+        /// shows the old speeds until then.
+        pub(super) fn changed(&self) {
+            let mut state = self.state();
+            state.changes += 1;
+            if let Some(found) = &mut state.found {
+                found.keep = Duration::ZERO;
+            }
+        }
+    }
+
+    /// Runs a read-only probe script and returns what it printed, or `None`
+    /// if it took longer than [`PROBE_LIMIT`]. A script that fails prints
+    /// nothing useful, so it counts as finding no fans.
+    fn probe_output(script: &str) -> Option<String> {
+        let mut command = Command::new("powershell.exe");
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]);
+        match output_within(command, PROBE_LIMIT) {
+            Ok(output) => output,
+            Err(e) => {
+                log::debug!("fan probe failed: {e:#}");
+                Some(String::new())
+            }
+        }
+    }
+
+    /// What `command` prints, or `None` if it takes longer than `limit`. It
+    /// and anything it started are stopped then, and also if this process ends.
+    pub(super) fn output_within(mut command: Command, limit: Duration) -> Result<Option<String>> {
+        use std::io::Read;
+        use std::os::windows::io::AsRawHandle;
+
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        let job = crate::hosting::Job::new().and_then(|job| {
+            job.assign_handle(child.as_raw_handle())?;
+            Ok(job)
+        });
+        let stdout = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            if let Some(mut stdout) = stdout {
+                let _ = stdout.read_to_end(&mut out);
+            }
+            out
+        });
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => break None,
+            }
+        };
+        // Closing the job stops whatever is left in it, which also closes the
+        // pipe the reader waits on.
+        drop(job);
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            log::warn!(
+                "a fan probe took over {} s and was stopped",
+                limit.as_secs()
+            );
+            return Ok(None);
+        };
+        let out = reader.join().unwrap_or_default();
+        if !status.success() {
+            bail!("the fan probe exited with {status}");
+        }
+        Ok(Some(String::from_utf8_lossy(&out).into_owned()))
     }
 
     fn asushw_auto_modes() -> &'static Mutex<HashMap<usize, u8>> {
@@ -1169,18 +1381,56 @@ mod windows {
     }
 
     pub(super) fn list() -> Vec<HostFanControl> {
-        let mut out = nvml::list();
-        let has_nvml = !out.is_empty();
+        with_gpu_fans(board_fans())
+    }
 
+    /// Set while a background thread runs [`board_fans`].
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    /// See [`super::latest`].
+    pub(super) fn latest() -> (Vec<HostFanControl>, bool) {
+        let asus = ASUSHW.look();
+        let (board, due) = if asus.absent {
+            let acpi = ACPI.look();
+            (acpi.fans, asus.due || acpi.due)
+        } else {
+            (asus.fans, asus.due)
+        };
+        if due && !REFRESHING.swap(true, Ordering::AcqRel) {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    REFRESHING.store(false, Ordering::Release);
+                }
+            }
+            let done = Done;
+            // A plain thread, so a slow probe can't hold up the host's exit.
+            let thread = std::thread::Builder::new().name("fan-probe".into());
+            if let Err(e) = thread.spawn(move || {
+                let _done = done;
+                board_fans();
+            }) {
+                log::debug!("could not start the fan probe: {e}");
+            }
+        }
+        (with_gpu_fans(board), due)
+    }
+
+    /// Motherboard fans, waiting for PowerShell when the last answer is old.
+    fn board_fans() -> Vec<HostFanControl> {
         // Built-in ASUS ACPI WMI motherboard CPU/case fans (no third-party drivers; cached).
         let asus_fans = list_asushw_fans();
-        let has_board_fans = !asus_fans.is_empty();
-        out.extend(asus_fans);
-
-        // Native Windows ACPI Win32_Fan (no third-party apps; cached).
-        if !has_board_fans {
-            out.extend(list_acpi_fans());
+        if !asus_fans.is_empty() {
+            return asus_fans;
         }
+        // Native Windows ACPI Win32_Fan (no third-party apps; cached).
+        list_acpi_fans()
+    }
+
+    fn with_gpu_fans(board: Vec<HostFanControl>) -> Vec<HostFanControl> {
+        let mut out = nvml::list();
+        let has_nvml = !out.is_empty();
+        out.extend(board);
 
         // Non-NVIDIA GPU fan RPMs from Windows D3DKMT.
         for (index, (adapter_name, rpm)) in crate::hardware::windows_sensors::gpu_fan_rpms()
@@ -1211,9 +1461,7 @@ mod windows {
                 .parse()
                 .with_context(|| format!("invalid ASUS WMI fan channel: {id}"))?;
             set_asushw_fan(channel, target)?;
-            if let Ok(mut guard) = asushw_cache().lock() {
-                *guard = None;
-            }
+            ASUSHW.changed();
             return Ok(());
         }
         if id.starts_with("nvml:") {
@@ -1230,21 +1478,6 @@ mod windows {
     }
 
     fn list_asushw_fans() -> Vec<HostFanControl> {
-        let cache = asushw_cache();
-        if let Ok(guard) = cache.lock()
-            && let Some(entry) = guard.as_ref()
-        {
-            // Absent ASUS WMI hardware will not appear while the OS runs; cache
-            // negative probes for an hour instead of spawning PowerShell every 60s.
-            let ttl = if entry.fans.is_empty() {
-                Duration::from_secs(3600)
-            } else {
-                Duration::from_secs(4)
-            };
-            if entry.fetched_at.elapsed() < ttl {
-                return entry.fans.clone();
-            }
-        }
         const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue';
 $hw = Get-CimInstance -Namespace root/WMI -ClassName ASUSHW;
 if (-not $hw) { exit 0 }
@@ -1263,35 +1496,17 @@ for ($i = 0; $i -lt $banks.Length; $i++) {
   $p = (Invoke-CimMethod -InputObject $hw -MethodName asio_hw_fun21 -Arguments @{Bank=$b; Index=[byte]0x09}).Data;
   "$i`t$rpm`t$m`t$p"
 }"#;
-        let (fans, auto_modes) = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                SCRIPT,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| win_parse::parse_asushw_fan_lines(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        if !auto_modes.is_empty()
-            && let Ok(mut modes) = asushw_auto_modes().lock()
-        {
-            for (idx, nibble) in auto_modes {
-                modes.insert(idx, nibble);
+        ASUSHW.get(|| {
+            let (fans, auto_modes) = win_parse::parse_asushw_fan_lines(&probe_output(SCRIPT)?);
+            if !auto_modes.is_empty()
+                && let Ok(mut modes) = asushw_auto_modes().lock()
+            {
+                for (idx, nibble) in auto_modes {
+                    modes.insert(idx, nibble);
+                }
             }
-        }
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some(FanCache {
-                fetched_at: Instant::now(),
-                fans: fans.clone(),
-            });
-        }
-        fans
+            Some(fans)
+        })
     }
 
     fn set_asushw_fan(channel: usize, target: FanTarget) -> Result<()> {
@@ -1369,45 +1584,8 @@ for ($i = 0; $i -lt $banks.Length; $i++) {
     }
 
     fn list_acpi_fans() -> Vec<HostFanControl> {
-        static CACHE: OnceLock<Mutex<Option<FanCache>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| Mutex::new(None));
-        if let Ok(guard) = cache.lock()
-            && let Some(entry) = guard.as_ref()
-        {
-            // Cache empty Win32_Fan results for an hour to avoid spawning
-            // PowerShell every minute on systems without ACPI fan objects.
-            let ttl = if entry.fans.is_empty() {
-                Duration::from_secs(3600)
-            } else {
-                Duration::from_secs(5)
-            };
-            if entry.fetched_at.elapsed() < ttl {
-                return entry.fans.clone();
-            }
-        }
         const SCRIPT: &str = r#"$ErrorActionPreference='SilentlyContinue'; foreach ($f in (Get-CimInstance -ClassName Win32_Fan)) { if ($f.DesiredSpeed -gt 0) { "$($f.DeviceID)`t$($f.Name)`t$($f.DesiredSpeed)" } }"#;
-        let fans = Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                SCRIPT,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| win_parse::parse_acpi_fan_lines(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default();
-        if let Ok(mut guard) = cache.lock() {
-            *guard = Some(FanCache {
-                fetched_at: Instant::now(),
-                fans: fans.clone(),
-            });
-        }
-        fans
+        ACPI.get(|| Some(win_parse::parse_acpi_fan_lines(&probe_output(SCRIPT)?)))
     }
 }
 
@@ -1593,6 +1771,107 @@ mod tests {
         assert_eq!(fans[1].rpm, Some(1350));
         assert_eq!(fans[1].percent, Some(60));
         assert!(!fans[1].controllable);
+    }
+
+    #[cfg(windows)]
+    fn board_fan(rpm: u32) -> HostFanControl {
+        HostFanControl {
+            id: "asushw:0".into(),
+            label: "CPU Fan".into(),
+            rpm: Some(rpm),
+            percent: None,
+            target_percent: None,
+            min_rpm: None,
+            max_rpm: None,
+            mode: FanMode::Auto,
+            controllable: true,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn looking_at_board_fans_never_waits_for_a_running_probe() {
+        use std::sync::mpsc;
+        let probe = windows::BoardProbe::new(Duration::from_secs(60));
+        let (started_tx, started) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let probe = &probe;
+            let slow = scope.spawn(move || {
+                probe.get(|| {
+                    started_tx.send(()).unwrap();
+                    finish_rx.recv().unwrap();
+                    Some(vec![board_fan(900)])
+                })
+            });
+            started.recv().unwrap();
+            // Would deadlock here if it waited.
+            let look = probe.look();
+            assert!(look.fans.is_empty() && look.due && !look.absent);
+            // A second caller shares the running probe.
+            let waiting = scope.spawn(move || probe.get(|| panic!("probed twice")));
+            finish.send(()).unwrap();
+            assert_eq!(slow.join().unwrap(), vec![board_fan(900)]);
+            assert_eq!(waiting.join().unwrap(), vec![board_fan(900)]);
+        });
+        let look = probe.look();
+        assert_eq!(look.fans, vec![board_fan(900)]);
+        assert!(!look.due && !look.absent);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn absent_and_timed_out_board_fans_are_not_probed_again_at_once() {
+        for answer in [Some(Vec::new()), None] {
+            let probe = windows::BoardProbe::new(Duration::ZERO);
+            assert!(probe.get(|| answer).is_empty());
+            let look = probe.look();
+            assert!(look.absent && !look.due);
+            assert!(probe.get(|| panic!("probed again")).is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_fan_change_outdates_a_probe_that_was_already_running() {
+        let probe = windows::BoardProbe::new(Duration::from_secs(60));
+        probe.get(|| Some(vec![board_fan(800)]));
+        probe.changed();
+        let look = probe.look();
+        assert_eq!(look.fans, vec![board_fan(800)], "still shown meanwhile");
+        assert!(look.due);
+        probe.get(|| {
+            probe.changed();
+            Some(vec![board_fan(900)])
+        });
+        assert!(probe.look().due, "the change came after that probe began");
+        assert_eq!(
+            probe.get(|| Some(vec![board_fan(1500)])),
+            vec![board_fan(1500)]
+        );
+        assert!(!probe.look().due);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_hung_probe_is_stopped_with_everything_it_started() {
+        // `ping` inherits the output pipe, so this only returns promptly when
+        // it is stopped along with `cmd`.
+        let mut hung = std::process::Command::new("cmd.exe");
+        hung.args(["/c", "ping -n 120 127.0.0.1"]);
+        let began = std::time::Instant::now();
+        let output = windows::output_within(hung, Duration::from_millis(300)).unwrap();
+        assert_eq!(output, None);
+        assert!(began.elapsed() < Duration::from_secs(60));
+
+        let mut quick = std::process::Command::new("cmd.exe");
+        quick.args(["/c", "echo 1200"]);
+        let output = windows::output_within(quick, Duration::from_secs(60)).unwrap();
+        assert_eq!(output.as_deref().map(str::trim), Some("1200"));
+
+        let mut failing = std::process::Command::new("cmd.exe");
+        failing.args(["/c", "exit 3"]);
+        assert!(windows::output_within(failing, Duration::from_secs(60)).is_err());
     }
 
     #[test]

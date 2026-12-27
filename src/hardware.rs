@@ -518,8 +518,10 @@ impl Sampler {
         {
             return self.fan_controls_cache.clone();
         }
-        self.fan_controls_cache = crate::fans::list();
-        self.fan_controls_at = Some(Instant::now());
+        let (fans, refreshing) = crate::fans::latest();
+        self.fan_controls_cache = fans;
+        // Newer readings are on their way: ask again at the next sample.
+        self.fan_controls_at = (!refreshing).then(Instant::now);
         self.fan_controls_cache.clone()
     }
 
