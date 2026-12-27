@@ -91,6 +91,9 @@ debug = "line-tables-only"
 
 [profile.release]
 debug = 1
+# Incremental so a small edit doesn't recompile the whole crate. The updater's
+# profile below already builds installed copies this way.
+incremental = true
 
 # Updater builds. Incremental so a one-commit update does not recompile the
 # whole crate. No debug info, unlike a manual `cargo build --release`.

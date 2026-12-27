@@ -1203,7 +1203,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
-   `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   `release` is incremental, so a small edit doesn't recompile the whole crate. `release-update` inherits it and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
    Before starting any automatic or background update build (background host
    self-update, remote `Request::Update`, automatic launcher build, or plain
    `cl`), the updater checks host headroom and competing work:
