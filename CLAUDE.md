@@ -8,13 +8,15 @@ Computer Link (formerly Open Remote Desktop, ORD) provides remote desktop and fi
 
 ```sh
 cargo build --release                 # needs GStreamer dev packages (see README "Build")
-cargo fmt && cargo clippy --release --all-targets
-cargo test --release                  # unit tests + tests/linux_cli.rs
-cargo test --release lan::tests       # one module; or a test name substring
+cargo fmt
+bash scripts/check.sh                 # before a commit: fmt, clippy, every test, one at a time
+cargo test --lib lan::tests           # while working: one module, or a test name substring
 cargo test restart_reopens -- --ignored   # Xvfb-only launcher test
 COMPUTER_LINK_SMOKE_ADDR=100.x.y.z:47820 cargo test desktop_sessions -- --ignored  # needs a second host, see README "Tests"
 ./target/release/computer-link config --check   # report deps/encoders/LAN addresses without changing anything
 ```
+
+Check and test without `--release`: it compiles this crate at several times the CPU cost and shares nothing with the dev build. Use it only to run, install or time the program. Don't run several cargo commands at once, here or in other worktrees.
 
 `tests/linux_cli.rs` runs the built binary with `HOME` and the `XDG_*` variables pointed at a temp dir, so it never touches the real install.
 
