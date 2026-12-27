@@ -1181,6 +1181,17 @@ pub async fn survey(port: u16) -> Result<Vec<Device>> {
     survey_matching(port, |_| true).await
 }
 
+/// How long a survey stays after its last answer. That only has to be enough to
+/// send the last close: a closed connection drains for up to 3 s, and a host
+/// that misses the close drops the probe by itself.
+const SURVEY_GOODBYE: Duration = Duration::from_millis(100);
+
+/// Lets the endpoint send the closes still queued. `cl devices` runs on one
+/// thread, so without this wait the last one would never go out.
+async fn send_last_closes(endpoint: &quinn::Endpoint) {
+    let _ = tokio::time::timeout(SURVEY_GOODBYE, endpoint.wait_idle()).await;
+}
+
 /// `survey`, but listing and asking only the devices whose short name
 /// `wanted` accepts.
 pub(crate) async fn survey_matching(
@@ -1276,7 +1287,7 @@ pub(crate) async fn survey_matching(
             commit,
         });
     }
-    let _ = tokio::time::timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
+    send_last_closes(&endpoint).await;
     Ok(devices)
 }
 
@@ -4353,6 +4364,43 @@ mod tests {
         server_conn.close(0u32.into(), b"desktop session ended");
         let _ = conn.closed().await;
         assert_eq!(taken_over_reason(&conn), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_probe_still_sends_its_close_from_one_thread() -> Result<()> {
+        let one_thread = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        };
+        // The host needs its own thread, so only the wait under test drives the client.
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            one_thread()?.block_on(async {
+                let (server, _) = net::test_server("127.0.0.1:0".parse()?)?;
+                addr_tx.send(server.local_addr()?)?;
+                let conn = server.accept().await.context("no client")?.await?;
+                let (mut send, _recv) = conn.accept_bi().await?;
+                proto::write_msg(&mut send, &Reply::Refused("not yours".into())).await?;
+                // Without the close, this ends with `TimedOut` instead.
+                anyhow::Ok(conn.closed().await)
+            })
+        });
+        let addr = addr_rx.recv()?;
+        one_thread()?.block_on(async {
+            let endpoint = net::client()?;
+            let refused = probe(&endpoint, addr, None).await.err();
+            assert_eq!(refused.context("not refused")?.to_string(), "not yours");
+            send_last_closes(&endpoint).await;
+            anyhow::Ok(())
+        })?;
+        match host.join().unwrap()? {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(&close.reason[..], b"probe done");
+            }
+            other => panic!("the host never got the close: {other}"),
+        }
         Ok(())
     }
 
