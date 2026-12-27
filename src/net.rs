@@ -72,6 +72,14 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// tunnel or a shared link.
 const LAN_VIDEO_BURST: u64 = 400 * 1024;
 
+/// The round trip assumed before the first one is measured. A lost handshake
+/// packet is sent again after three of these, then twice as long each time.
+/// Quinn assumes 333 ms, so one lost packet costs a second and three outlast
+/// the viewer's 2 s LAN dial. The first acknowledgement replaces this guess, so
+/// a slower LAN only gets a few spare handshake packets. Tailscale keeps
+/// Quinn's value, because a relay really can be that far away.
+const LAN_INITIAL_RTT: Duration = Duration::from_millis(30);
+
 fn desktop_bbr(traffic: Traffic, tailnet: bool) -> quinn::congestion::BbrConfig {
     let mut bbr = quinn::congestion::BbrConfig::default();
     if traffic == Traffic::Desktop && !tailnet {
@@ -117,6 +125,9 @@ fn transport(traffic: Traffic, tailnet: bool) -> Arc<quinn::TransportConfig> {
         t.send_fairness(false)
             .max_concurrent_uni_streams(quinn::VarInt::from_u32(512))
             .ack_frequency_config(Some(ack));
+    }
+    if !tailnet {
+        t.initial_rtt(LAN_INITIAL_RTT);
     }
     if tailnet {
         // Both files and desktop share the 1280-byte tunnel. Larger probes
@@ -477,6 +488,78 @@ mod tests {
         .await?;
         viewer?;
         host?;
+        Ok(())
+    }
+
+    /// Forwards UDP to and from `host`, dropping the first `lost` datagrams
+    /// a viewer sends.
+    async fn lossy_path(host: SocketAddr, lost: usize) -> Result<SocketAddr> {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let front = tokio::net::UdpSocket::bind(bind).await?;
+        let back = tokio::net::UdpSocket::bind(bind).await?;
+        back.connect(host).await?;
+        let addr = front.local_addr()?;
+        tokio::spawn(async move {
+            let (mut up, mut down) = ([0; 2048], [0; 2048]);
+            let mut viewer = None;
+            let mut seen = 0;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut up) => {
+                        viewer = Some(from);
+                        seen += 1;
+                        if seen > lost {
+                            let _ = back.send(&up[..n]).await;
+                        }
+                    }
+                    Ok(n) = back.recv(&mut down) => {
+                        if let Some(viewer) = viewer {
+                            let _ = front.send_to(&down[..n], viewer).await;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(addr)
+    }
+
+    /// `client::connect_lan` gives each address 2 s.
+    #[tokio::test]
+    async fn lan_dial_survives_losing_its_first_three_packets() -> Result<()> {
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let (server, cert) = test_server(bind)?;
+        let path = lossy_path(server.local_addr()?, 3).await?;
+        tokio::spawn(async move { server.accept().await.unwrap().await });
+        let client = lan_client(bind, cert.to_vec(), Traffic::Desktop)?;
+        tokio::time::timeout(Duration::from_secs(2), client.connect(path, CERT_NAME)?).await??;
+        Ok(())
+    }
+
+    /// Datagrams `client` sends to a host that never answers within `wait`.
+    async fn sent_to_a_silent_host(client: quinn::Endpoint, wait: Duration) -> Result<usize> {
+        let silent = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        silent.set_nonblocking(true)?;
+        let mut connecting = client.connect(silent.local_addr()?, CERT_NAME)?;
+        assert!(tokio::time::timeout(wait, &mut connecting).await.is_err());
+        // Counted before the attempt is dropped, which sends a close.
+        let mut buf = [0; 2048];
+        Ok(std::iter::from_fn(|| silent.recv(&mut buf).ok()).count())
+    }
+
+    #[tokio::test]
+    async fn a_silent_lan_host_gets_only_a_few_packets() -> Result<()> {
+        let cert = crate::lan::saved::HostKeys::ephemeral().certificate().0;
+        let client = lan_client((Ipv4Addr::LOCALHOST, 0).into(), cert, Traffic::Files)?;
+        let sent = sent_to_a_silent_host(client, Duration::from_secs(2)).await?;
+        assert!((2..=9).contains(&sent), "{sent} datagrams");
+        Ok(())
+    }
+
+    /// A relayed path can take hundreds of milliseconds to answer.
+    #[tokio::test]
+    async fn tailscale_dials_wait_before_resending() -> Result<()> {
+        let sent = sent_to_a_silent_host(client()?, Duration::from_millis(500)).await?;
+        assert_eq!(sent, 1);
         Ok(())
     }
 
