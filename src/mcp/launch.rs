@@ -1,6 +1,6 @@
 //! MCP `launch_app`: prefer Computer Link hosting, fall back to SSH.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -32,8 +32,9 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     );
     ensure!(args.args.len() <= 64, "too many arguments (max 64)");
     let port = check_port(args.port)?;
-    let devices = client::survey(port).await?;
-    let device = find_device(&devices, &args.device)?;
+    let name = requested_name(&args.device)?;
+    let devices = client::survey_matching(port, |short| may_match(short, name)).await?;
+    let device = find_device(&devices, name)?;
 
     if let Some(addr) = hosting_addr(device, port) {
         match client::request_launch(addr, args.program.clone(), args.args.clone()).await {
@@ -89,19 +90,34 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
     )
 }
 
-fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a client::Device> {
-    let name = name.trim().trim_end_matches('.');
+/// The device as the caller named it, without outer spaces or a trailing dot.
+fn requested_name(device: &str) -> Result<&str> {
+    let name = device.trim().trim_end_matches('.');
     ensure!(!name.is_empty(), "supply a device from list_devices");
+    Ok(name)
+}
+
+/// Whether `name` is a device's short name or that name's first label.
+fn is_named(short_name: &str, name: &str) -> bool {
+    short_name.eq_ignore_ascii_case(name)
+        || short_name
+            .split('.')
+            .next()
+            .is_some_and(|label| label.eq_ignore_ascii_case(name))
+}
+
+/// Whether the survey has to ask the device called `short_name`. The survey
+/// filters by name only, so an IP address needs every device.
+fn may_match(short_name: &str, name: &str) -> bool {
+    name.parse::<IpAddr>().is_ok() || is_named(short_name, name)
+}
+
+/// Picks the one device `name` (from `requested_name`) stands for.
+fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a client::Device> {
     let requested_ip = name.parse().ok();
     let mut matches = devices.iter().filter(|d| match requested_ip {
         Some(ip) => d.address == Some(ip),
-        None => {
-            d.name.eq_ignore_ascii_case(name)
-                || d.name
-                    .split('.')
-                    .next()
-                    .is_some_and(|short| short.eq_ignore_ascii_case(name))
-        }
+        None => is_named(&d.name, name),
     });
     let device = matches.next().with_context(|| {
         format!("no owned Tailscale computer matches `{name}`; use list_devices")
@@ -208,6 +224,89 @@ fn cmd_quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(name: &str, address: &str) -> client::Device {
+        client::Device {
+            name: name.into(),
+            os: "linux".into(),
+            address: Some(address.parse().unwrap()),
+            online: true,
+            path: "direct".into(),
+            app: None,
+            commit: None,
+        }
+    }
+
+    /// The names `launch_app` would survey for `requested`.
+    fn surveyed<'a>(names: &[&'a str], requested: &str) -> Vec<&'a str> {
+        let name = requested_name(requested).unwrap();
+        names
+            .iter()
+            .copied()
+            .filter(|short| may_match(short, name))
+            .collect()
+    }
+
+    #[test]
+    fn requested_name_drops_spaces_and_trailing_dot_and_rejects_empty() {
+        assert_eq!(requested_name("  desk-a. ").unwrap(), "desk-a");
+        for empty in ["", "  ", ".", " . "] {
+            let error = requested_name(empty).unwrap_err().to_string();
+            assert!(error.contains("supply a device"), "{error}");
+        }
+    }
+
+    #[test]
+    fn survey_asks_only_the_named_device() {
+        let names = ["desk-a", "desk-ab", "my-desk-a", "Mac.local", "mac-mini"];
+        assert_eq!(surveyed(&names, "DESK-A"), ["desk-a"]);
+        assert_eq!(surveyed(&names, " desk-a. "), ["desk-a"]);
+        assert_eq!(surveyed(&names, "mac"), ["Mac.local"]);
+        assert_eq!(surveyed(&names, "mac.LOCAL"), ["Mac.local"]);
+        for partial in ["desk", "esk-a", "local", "mac.loc", "desk-a.example.ts.net"] {
+            assert!(surveyed(&names, partial).is_empty(), "{partial}");
+        }
+    }
+
+    #[test]
+    fn ip_address_keeps_the_full_survey() {
+        let names = ["desk-a", "desk-b"];
+        assert_eq!(surveyed(&names, " 100.64.0.2 "), names);
+        assert_eq!(surveyed(&names, "fd7a:115c:a1e0::2"), names);
+
+        let devices = [
+            device("desk-a", "100.64.0.1"),
+            device("desk-b", "100.64.0.2"),
+        ];
+        assert_eq!(find_device(&devices, "100.64.0.2").unwrap().name, "desk-b");
+    }
+
+    #[test]
+    fn duplicate_names_are_all_surveyed_and_refused() {
+        assert_eq!(
+            surveyed(&["mac.local", "MAC", "desk-a"], "mac"),
+            ["mac.local", "MAC"]
+        );
+        let devices = [
+            device("mac.local", "100.64.0.1"),
+            device("MAC", "100.64.0.2"),
+        ];
+        let error = find_device(&devices, "mac").err().unwrap().to_string();
+        assert!(error.contains("multiple computers match `mac`"), "{error}");
+    }
+
+    #[test]
+    fn full_magicdns_name_is_still_not_found() {
+        let devices = [device("desk-a", "100.64.0.1")];
+        let error = find_device(&devices, "desk-a.example.ts.net")
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("no owned Tailscale computer matches"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn ssh_launch_command_uses_interactive_task_only_for_explicit_launch_app() {

@@ -1802,7 +1802,9 @@ call the same code as `cl devices`, `cl send` and `cl sync`
 `start_session` starts a
 detached `cl connect`, logs to a file, and waits up to 25 s for the
 `connected to ` line or for the process to exit. `open_launcher` is
-`launcher::open_detached`. `launch_app` sends `Request::Launch` when the
+`launcher::open_detached`. `launch_app` surveys only the devices with the name it
+was given (`client::survey_matching`), or every device when given an IP address,
+because the survey filters by name. It sends `Request::Launch` when the
 device is hosting, otherwise falls back to SSH (interactive trampoline on
 Windows). When the host was asked but didn't answer (`LaunchError::Unknown`), it
 doesn't fall back, which could start the program twice. Argument structs deny
