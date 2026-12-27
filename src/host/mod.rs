@@ -9,6 +9,7 @@ mod updates;
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -1071,8 +1072,8 @@ async fn handle(
             return stop_activity(&mut send, pid, &name).await;
         }
         (Some(_), Request::UpdateHealth) => {
-            let state = update::health(shared.program.as_deref())?;
-            return reply(&mut send, Reply::UpdateHealth(state)).await;
+            let (state, postponed) = update::health_with_postponed(shared.program.as_deref())?;
+            return reply_with(&mut send, Reply::UpdateHealth(state), postponed).await;
         }
         (Some(_), Request::PoolGuard) => {
             let json = tokio::task::spawn_blocking(|| {
@@ -1154,7 +1155,7 @@ async fn handle(
             return accept_files(conn, send, &shared, device, folder).await;
         }
         (Some(peer), Request::Sync { folder, subfolder }) => {
-            return accept_sync(conn, send, &shared, peer.device, folder, subfolder).await;
+            return accept_sync(conn, send, &shared, peer.device, None, folder, subfolder).await;
         }
         (
             None,
@@ -1171,8 +1172,7 @@ async fn handle(
                 )
                 .await;
             };
-            log::info!("{device} is syncing a folder over the LAN from {ip}");
-            return accept_sync(conn, send, &shared, device, folder, subfolder).await;
+            return accept_sync(conn, send, &shared, device, Some(ip), folder, subfolder).await;
         }
         (Some(peer), Request::Preview { max_width }) => {
             return preview::serve(
@@ -1445,21 +1445,27 @@ async fn accept_files(
 }
 
 /// Answers a sync connection, then serves it for `subfolder` in `folder` (the
-/// received-files folder when unset). Doesn't take the session slot.
+/// received-files folder when unset). `lan` is the viewer's address when it
+/// came over the LAN. Doesn't take the session slot.
 async fn accept_sync(
     conn: quinn::Connection,
     mut send: quinn::SendStream,
     shared: &Shared,
     device: String,
+    lan: Option<IpAddr>,
     folder: Option<String>,
     subfolder: Option<String>,
 ) -> Result<()> {
     let root = match sync::host_folder(folder.as_deref(), subfolder.as_deref()) {
         Ok(root) => root,
         // `reply` waits for the refusal to arrive before the connection closes.
-        Err(e) => return reply(&mut send, Reply::Refused(format!("{e:#}"))).await,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            log::warn!("{}", sync_refused_line(&device, lan, &reason));
+            return reply(&mut send, Reply::Refused(reason)).await;
+        }
     };
-    log::info!("{device} is syncing {}", root.display());
+    log::info!("{}", sync_line(&device, lan, &root));
     // Pulled files flow from here. The host's endpoint uses the desktop
     // transport, whose 1 MB window would cap a pull at about 1 MB per round
     // trip, so give it the file connection's window.
@@ -1482,6 +1488,28 @@ async fn accept_sync(
     .context("the viewer did not read the reply")??;
     sync::serve(conn, device, root).await;
     Ok(())
+}
+
+/// The one log line for an accepted sync connection. The other computer picks
+/// the folder name, so it must not be able to start a new line in the log.
+fn sync_line(device: &str, lan: Option<IpAddr>, root: &Path) -> String {
+    let root = tailnet::sanitize_label(&root.display().to_string());
+    format!("{device} is syncing {root}{}", over_lan(lan))
+}
+
+/// The log line for a sync connection whose folder can't be used. The reason
+/// can quote the name the other computer sent.
+fn sync_refused_line(device: &str, lan: Option<IpAddr>, reason: &str) -> String {
+    let reason = tailnet::sanitize_label(reason);
+    format!(
+        "refused a folder sync for {device}{}: {reason}",
+        over_lan(lan)
+    )
+}
+
+fn over_lan(lan: Option<IpAddr>) -> String {
+    lan.map(|ip| format!(" over the LAN from {ip}"))
+        .unwrap_or_default()
 }
 
 /// Answers a probe with this computer's monitors.
@@ -2748,6 +2776,33 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::task::JoinSet;
+
+    #[test]
+    fn sync_log_lines_name_the_address_only_for_lan_connections() {
+        let root = Path::new("shared");
+        let lan = Some(IpAddr::from([192, 168, 1, 20]));
+        assert_eq!(
+            sync_line("laptop", lan, root),
+            "laptop is syncing shared over the LAN from 192.168.1.20"
+        );
+        assert_eq!(sync_line("laptop", None, root), "laptop is syncing shared");
+        assert_eq!(
+            sync_refused_line("laptop", lan, "no such folder"),
+            "refused a folder sync for laptop over the LAN from 192.168.1.20: no such folder"
+        );
+        assert_eq!(
+            sync_refused_line("laptop", None, "no such folder"),
+            "refused a folder sync for laptop: no such folder"
+        );
+        assert_eq!(
+            sync_line("laptop", None, Path::new("a\nb")),
+            "laptop is syncing a?b"
+        );
+        assert_eq!(
+            sync_refused_line("laptop", None, "`a\nb` is not usable"),
+            "refused a folder sync for laptop: `a?b` is not usable"
+        );
+    }
 
     #[tokio::test]
     async fn drain_workers_returns_after_the_budget_when_a_worker_never_finishes() {

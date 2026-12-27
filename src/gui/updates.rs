@@ -29,7 +29,7 @@ use super::task::{BgTask, PollState};
 use super::widgets::{self, Button, Icon, Kind};
 use super::{AppState, Gui, push_log, theme};
 use crate::client::UpdateOutcome;
-use crate::update::{self, Check};
+use crate::update::{self, Check, LauncherInstall};
 
 /// Header label while a newer commit is known.
 fn update_available_label(summary: &str) -> String {
@@ -70,6 +70,11 @@ pub(super) struct Watch {
     /// Tailscale peer IDs already sent an automatic update request for
     /// `upstream` (used when background hosting is not running).
     propagated: HashSet<String>,
+    /// Last postponed reason logged/shown for a background build, to avoid
+    /// repeating the same Activity line on every `LOOK_EVERY` tick.
+    postponed_reason: Option<String>,
+    /// Cached postponed state from `update.json`, refreshed every `LOOK_EVERY`.
+    postponed_state: Option<update::HealthPostponed>,
 }
 
 #[derive(Default)]
@@ -89,8 +94,9 @@ pub(super) enum Updates {
         show_details: bool,
     },
     Building {
+        commit: String,
         summary: String,
-        job: Receiver<Result<PathBuf>>,
+        job: Receiver<Result<LauncherInstall>>,
     },
     /// Installed, waiting to restart once no session is open.
     Installed {
@@ -224,14 +230,26 @@ impl Gui {
         if !self.settings.auto_update || update::streaming() {
             return;
         }
+        self.update_watch.postponed_state = update::postponed();
 
-        // A newer commit found earlier builds as soon as it is known.
+        // A newer commit found earlier builds as soon as it is known, unless
+        // commits still landing, battery, low RAM, memory pressure, another
+        // cargo build, or the shared heavy-job lock asks it to wait.
         if let Updates::Checked(Check::Available { commit, summary }, _) = &self.updates
             && !update::failed_before(commit)
-            && crate::budget::Machine::here().updates_wait().is_none()
         {
+            if let Some(why) = update::background_build_wait(commit) {
+                update::record_postponed(commit, &why);
+                self.update_watch.postponed_state = update::postponed();
+                if self.update_watch.postponed_reason.as_deref() != Some(why.as_str()) {
+                    push_log(&self.log, format!("update: postponed {summary} ({why})"));
+                    self.update_watch.postponed_reason = Some(why);
+                }
+                return;
+            }
+            self.update_watch.postponed_reason = None;
             let (commit, summary) = (commit.clone(), summary.clone());
-            self.build_update(ctx, commit, summary);
+            self.build_update(ctx, commit, summary, false);
             return;
         }
 
@@ -355,15 +373,26 @@ impl Gui {
     }
 
     /// Builds and installs `commit` in the background.
-    fn build_update(&mut self, ctx: &egui::Context, commit: String, summary: String) {
+    fn build_update(
+        &mut self,
+        ctx: &egui::Context,
+        commit: String,
+        summary: String,
+        explicit: bool,
+    ) {
         let log = self.log.clone();
         push_log(&log, format!("update: building {summary}"));
+        let target_commit = commit.clone();
         let job = spawn(ctx, move || {
-            update::install_from_launcher(&commit, move |line| {
+            update::install_from_launcher(&target_commit, explicit, move |line| {
                 push_log(&log, format!("update: {}", line.trim()));
             })
         });
-        self.updates = Updates::Building { summary, job };
+        self.updates = Updates::Building {
+            commit,
+            summary,
+            job,
+        };
     }
 
     /// Moves the update along. Called every frame.
@@ -421,15 +450,30 @@ impl Gui {
             {
                 self.updates = Updates::Idle;
             }
-            Updates::Building { summary, job } => {
+            Updates::Building {
+                commit,
+                summary,
+                job,
+            } => {
                 let Some(result) = finished(job) else { return };
+                let (commit, summary) = (commit.clone(), summary.clone());
                 self.updates = match result {
-                    Ok(exe) => {
+                    Ok(LauncherInstall::Installed(exe)) => {
+                        self.update_watch.postponed_reason = None;
+                        self.update_watch.postponed_state = None;
                         push_log(&self.log, format!("update: installed {summary}"));
                         Updates::Installed {
                             exe,
                             restart_attempted: false,
                         }
+                    }
+                    Ok(LauncherInstall::Postponed(why)) => {
+                        self.update_watch.postponed_state = update::postponed();
+                        if self.update_watch.postponed_reason.as_deref() != Some(why.as_str()) {
+                            push_log(&self.log, format!("update: postponed {summary} ({why})"));
+                            self.update_watch.postponed_reason = Some(why);
+                        }
+                        Updates::Checked(Check::Available { commit, summary }, Instant::now())
                     }
                     Err(e) => {
                         // update.json now names the commit, so it builds by
@@ -563,10 +607,31 @@ impl Gui {
         };
         match &mut self.updates {
             Updates::Idle => {
-                // Checks run by themselves, so the button stays small.
-                let button = Button::icon_only(Icon::Update, "Check for updates").height(26.0);
-                if ui.add(button).clicked() {
-                    self.check_updates(&ctx);
+                if let Some(postponed) = &self.update_watch.postponed_state
+                    && let Some(commit) = &postponed.commit
+                {
+                    let label = format!("Update postponed ({})", update::short(commit));
+                    let why = postponed
+                        .reason
+                        .as_deref()
+                        .unwrap_or("waiting for host resources");
+                    let button = Button::new(&label).kind(Kind::Outline).height(26.0);
+                    if ui
+                        .add(button)
+                        .on_hover_text(format!(
+                            "Automatic update to {} is postponed: {why}. Click to check for updates.",
+                            update::short(commit)
+                        ))
+                        .clicked()
+                    {
+                        self.check_updates(&ctx);
+                    }
+                } else {
+                    // Checks run by themselves, so the button stays small.
+                    let button = Button::icon_only(Icon::Update, "Check for updates").height(26.0);
+                    if ui.add(button).clicked() {
+                        self.check_updates(&ctx);
+                    }
                 }
             }
             Updates::Failed {
@@ -597,16 +662,27 @@ impl Gui {
                 ));
             }
             Updates::Checked(Check::Available { commit, summary }, _) => {
-                let label = update_available_label(summary);
+                let postponed_why = self.update_watch.postponed_reason.clone().or_else(|| {
+                    self.update_watch
+                        .postponed_state
+                        .as_ref()
+                        .filter(|p| p.commit.as_deref() == Some(commit.as_str()))
+                        .and_then(|p| p.reason.clone())
+                });
+                let label = if postponed_why.is_some() {
+                    format!("Update postponed ({})", update::short(commit))
+                } else {
+                    update_available_label(summary)
+                };
                 let button = Button::new(&label).kind(Kind::Outline).height(26.0);
                 let hover = if update::failed_before(commit) {
                     "An earlier build of this commit failed. Click to try again, which can take \
                      several minutes."
                         .to_owned()
-                } else if let Some(why) = crate::budget::Machine::here().updates_wait() {
+                } else if let Some(why) = postponed_why {
                     format!(
-                        "This waits until the computer is plugged in, because {why}. Click to \
-                         build it now, which can take several minutes."
+                        "Automatic update to {summary} is postponed: {why}. Click to build it \
+                         now, which can take several minutes."
                     )
                 } else {
                     "Click to build this update. This can take several minutes.".to_owned()
@@ -616,7 +692,7 @@ impl Gui {
                 ));
                 if response.clicked() {
                     let (commit, summary) = (commit.clone(), summary.clone());
-                    self.build_update(&ctx, commit, summary);
+                    self.build_update(&ctx, commit, summary, true);
                 }
             }
             Updates::Building { summary, .. } => {
