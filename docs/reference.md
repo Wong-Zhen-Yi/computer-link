@@ -1083,7 +1083,7 @@ T3 Code can use it to work with your devices.
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. For quick commands: builds, tests and renders belong in `pool_submit` |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
-| `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session. The agent can't see the remote screen |
+| `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
 | `wake_device` | Sends a Wake-on-LAN magic packet using saved Power dialog MAC/relay settings (or explicit `mac`/`via`), with optional `wait_online_seconds` — useful for waking sleeping T3 Code linked environments |
 | `pool_status` | One-shot overview of local and remote compute peers: hosting state, commit, direct/relay route, Wake-on-LAN availability, CPU/RAM, GPU/VRAM, locks, shared mount, and active jobs |
@@ -1095,6 +1095,9 @@ T3 Code can use it to work with your devices.
 | `pool_cancel` | Cancels a running or queued detached job by `run_id` or `job` name |
 | `pool_map` | Fans out a command template across pool machines with dynamic work-stealing (`items`, `items_file`, `glob`, `range`, `exclude`, `sync_delete`) |
 | `pool_pipeline` | Executes a multi-stage parallel DAG pipeline across pool machines |
+| `computer_use_start` | Shows the agent one open app, on this computer or on a hosting `device`: a screenshot of that app's windows and its controls as numbered elements. See [Computer use](#computer-use) |
+| `computer_use_step` | Types and presses controls in that app (`lines`, such as `type #1 "text"` or `press #3`), then shows the result |
+| `computer_use_stop` | Ends the task |
 
 `cl config` registers the server under the name `computer-link` for each agent it finds,
 pointing at the installed program (Linux) or `computer-link.exe` (Windows):
@@ -1132,6 +1135,46 @@ call with `no answer` is still running, or its agent quit first. The log is
 On Linux and macOS only your account can read the file. Command output isn't
 logged. Terminal commands an agent runs itself, such as `cl send`, don't go
 through `cl mcp` and aren't in the log.
+
+Text an agent types with `computer_use_step` is the exception: the log keeps only its length.
+
+### Computer use
+
+Agents can see and operate an app's window, on this computer or on another of your computers that
+is hosting. It is off until you allow an app, on the computer that has it:
+
+```sh
+cl computer-use allow gedit   # one app, by its program name
+cl computer-use allow --all   # any app
+cl computer-use               # what is allowed, and whether Freefall is found
+cl computer-use deny gedit
+cl computer-use off
+```
+
+`allow` asks first. `--yes` skips the question, for an agent you told to do this. What the agent
+sees goes to the company that runs its model, such as Anthropic or OpenAI. No other company gets
+it. Changes apply from the next task, without a restart.
+
+Computer Link uses [Freefall](https://github.com/walidboulanouar/freefall) 0.3 or later for this,
+which you install on the computer to be controlled:
+
+| | Install | What works |
+| --- | --- | --- |
+| Linux (x86-64) | Save the AppImage from the [releases page](https://github.com/walidboulanouar/freefall/releases) as `~/.local/bin/freefall`, or run Freefall's installer | Pressing, focusing and typing into controls the app lists for accessibility. Clicks at a position and keyboard shortcuts don't work |
+| Windows (x64) | Run the MSI from the releases page | The same, plus clicks at a position and plain keys |
+| macOS | | Not available yet: Freefall's Mac app has no command Computer Link can use |
+
+For Freefall somewhere else, add `--freefall PATH` to `cl computer-use allow` once. On Linux,
+Computer Link unpacks the AppImage into its data directory (about 280 MB) and does so again after
+you update it.
+
+- The agent sees and operates only the app it named, in the background. Your pointer doesn't move.
+  Windows of password managers are blacked out, and password fields are never read.
+- Freefall asks before it sends, deletes, pays, signs in or closes a window. An agent can't answer
+  that question, so the step is refused and the task ends. Do that step yourself.
+- Press Esc twice on the controlled computer to stop. A task also ends when its agent quits, after
+  5 minutes without a step, or after 30 minutes.
+- Without Freefall, or on a Mac, everything else in Computer Link works as before.
 
 The launcher shows the same log in the Screen card's **Agents** view (after
 **Preview** and **Choose Monitor**). For the selected computer it lists:

@@ -86,6 +86,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
 | `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on a Windows worker. See "Compute pool jobs" |
+| `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1863,6 +1864,41 @@ for passwords and host keys only when there is a terminal. Nonzero SSH exits ret
 exit code and captured output as a tool error. The deadline closes the local
 SSH process and returns the output so far. Remote process lifetime after disconnect is controlled by the
 host and command.
+
+### Computer use
+
+`computer_use_start` runs two programs from the user's Freefall install, both
+children of `cl mcp` (or of the host, for another computer): its brain, on a
+free loopback port, and its client, in background mode bound to one app
+(`--private APP`). The brain normally asks a model what to do next. Here its
+provider is `openai-compatible` at a loopback address that `cl mcp` itself
+serves (`computer_use::relay`), so each prompt (screenshot, numbered elements)
+becomes a tool result and the agent's next `computer_use_step` is the model's
+reply. The brain's safety gate, the client's app binding and Esc twice all
+stay in force, and no other model provider is involved. Freefall's own MCP
+server isn't used, because on Linux and Windows it can only do dry runs.
+
+- The relay needs a random bearer token that only the brain gets. The brain and
+  client prove to each other that they come from the same launch with
+  Freefall's owner token. `FREEFALL_*` variables from the environment are
+  dropped, since they can name a remote pointer service.
+- Freefall reads the request text as the user's words: it runs short ones
+  itself and skips some confirmations. It always gets the same neutral
+  sentence (`REQUEST`), never the agent's words.
+- The client can't ask the user anything in this mode, so it denies what the
+  gate wants confirmed.
+- The brain's stdin is a pipe from its parent. It interrupts itself when that
+  closes, so nothing keeps running after a crash.
+- `Settings::computer_use_apps` lists the allowed apps, `*` for all. `Desk`
+  checks it on the computer being controlled.
+- The AppImage is unpacked once per version, because it can only start its
+  programs on a fixed port and its Python starts slowly from the mounted image.
+
+`Request::ComputerUse` (Tailscale only, like `Launch`) opens a connection for
+one agent. After `Reply::ComputerUse` its stream carries tool calls and answers
+as length-prefixed JSON, since screenshots don't fit `proto::MAX_MESSAGE`. The
+host runs them in its own process, which is on the interactive desktop. When
+the connection closes, the task ends.
 
 `cl config` registers the server (`agents.rs`). For Claude Code it uses `claude
 mcp add --scope user`, because Claude Code keeps rewriting `~/.claude.json`

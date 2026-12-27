@@ -757,7 +757,10 @@ fn check_user(user: &str) -> Result<()> {
     Ok(())
 }
 
-fn find<'a>(status: &'a tailnet::Status, device: &str) -> Result<(IpAddr, &'a tailnet::Node)> {
+pub(super) fn find<'a>(
+    status: &'a tailnet::Status,
+    device: &str,
+) -> Result<(IpAddr, &'a tailnet::Node)> {
     let device = device.trim().trim_end_matches('.');
     ensure!(!device.is_empty(), "supply a device from list_devices");
     let requested_ip = device.parse::<IpAddr>().ok();

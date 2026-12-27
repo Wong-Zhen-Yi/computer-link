@@ -130,7 +130,10 @@ fn request_record(call: &str, now: Duration, client: Option<&str>, message: &Val
     }
     if method == "tools/call" {
         record["tool"] = params["name"].clone();
-        record["arguments"] = capped(&params["arguments"]);
+        record["arguments"] = capped(&crate::computer_use::loggable(
+            &params["name"],
+            &params["arguments"],
+        ));
     } else if !params.is_null() {
         record["params"] = capped(params);
     }
