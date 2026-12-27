@@ -15,9 +15,12 @@ Install Rust and the GStreamer development packages listed in the README’s Bui
 - `cargo build --release` builds the executable at `target/release/computer-link`.
 - `./target/release/computer-link config --check` reports dependency, encoder, and network diagnostics.
 - `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
-- `cargo clippy --release --all-targets` lints the binary and tests.
+- `bash scripts/check.sh [TEST FILTER]` runs formatting, clippy and the tests, one after another, with the dev profile. Run it before a commit.
+- `cargo test --lib MODULE` checks one module while you work.
 
-For a linked T3 Code worktree, run `bash scripts/share-worktree-cargo.sh` as a worktree creation script or before the first Cargo build. It adds a local Cargo config pointing to `target/t3-worktrees` in the main checkout. Use `cargo metadata --format-version 1 --no-deps` to find the configured output directory. It also gives the worktree its own codegen-unit count, which keeps Cargo from running another worktree's build of this crate as yours, so never set the shared `target-dir` by hand. Dependencies and the finished program's path are shared, so copy a binary out before building another branch if you need to keep it. A clean of the shared target affects every linked worktree that uses it.
+Don't add `--release` to `clippy` or `test`. It costs several times the CPU and shares nothing with the dev build. Keep it for a program you will run, install or time. One compiler for this crate uses several GB of memory, so never run cargo commands in parallel.
+
+In a linked T3 Code worktree, `scripts/check.sh` first runs `scripts/share-worktree-cargo.sh`. Run that script yourself before any other first Cargo build, or have T3 Code run it when it creates a worktree. Without it, the worktree compiles every dependency again. It adds a local Cargo config pointing to `target/t3-worktrees` in the main checkout. Use `cargo metadata --format-version 1 --no-deps` to find the configured output directory. It also gives the worktree its own codegen-unit count, which keeps Cargo from running another worktree's build of this crate as yours, so never set the shared `target-dir` by hand. Dependencies and the finished program's path are shared, so copy a binary out before building another branch if you need to keep it. A clean of the shared target affects every linked worktree that uses it.
 
 ## Coding Conventions
 

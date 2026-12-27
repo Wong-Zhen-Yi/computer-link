@@ -118,6 +118,11 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
     let root = manifest_dir();
+    // Windows gives the main thread 1 MiB of stack where Linux and macOS give 8.
+    // Unoptimized builds need more than 1 MiB just to parse the command line.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let adapter = root.join("src/media/desktop_audio.m");
         watch(&adapter);
