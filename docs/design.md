@@ -1122,7 +1122,9 @@ and compares it with the manifest. A manifest is never a list of write targets.
 
 The appended `UpdateHealth` request and reply carry running, installed,
 automatic update and last failure information over the authenticated Tailscale
-control path. Older hosts fall back to a regular probe. The updater keeps a
+control path, with a trailing `HealthPostponed` extension carrying any
+postponed background update commit and reason (omitted by older hosts and
+ignored by older clients). Older hosts fall back to a regular probe. The updater keeps a
 `.previous` copy next to each executable under the update lock. After replacement
 it runs a bounded startup check for the expected full commit, settings, media
 initialisation and QUIC endpoint creation. A failed check restores every changed
@@ -1202,6 +1204,34 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
    `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   Before starting any automatic or background update build (background host
+   self-update, remote `Request::Update`, automatic launcher build, or plain
+   `cl`), the updater checks host headroom and competing work:
+   - Available RAM must be at least 4,096 MiB (4 GiB), chosen from a measured
+     `cargo build --profile release-update --locked --bin computer-link` peak
+     of 2,355 MiB single-process `rustc` working set (4,954 MiB working set /
+     5,747 MiB private across the full dependency tree) so a no-swap host keeps
+     ~1.7 GiB of OS/SSH headroom. On Windows this is the smaller of free RAM
+     and free commit, since allocations fail there once commit runs out even
+     with RAM to spare. Background builds also cap `CARGO_BUILD_JOBS`
+     when available RAM is below 8 GiB.
+   - On Linux, `/proc/pressure/memory` must stay below `full avg10 >= 10%` and
+     `some avg10 >= 25%`.
+   - No competing Cargo build of this repository may be active (checked via
+     non-blocking shared locks on existing `.cargo-lock` files in the main
+     checkout, `target/t3-worktrees`, and linked worktrees, plus `/proc`
+     inspection for `rustc --crate-name computer_link` or `cargo` in the repo
+     on Linux).
+   - The shared heavy-job lock (`ASSET_GALLERY_LOCK`, or
+     `~/.local/share/Alterra/heavy.lock` when present) must not be held; when
+     present, background builds hold that same lock for the build duration
+     without creating a second lock file.
+   If any check fails, the build is postponed and retried later; `update.json`
+   records `postponed` and `postponed_reason` without marking `failed`, and
+   `cl health` / `Reply::UpdateHealth` and the launcher header control display
+   the postponed state and reason. Explicit updates (`cl update` or clicking
+   the launcher update button) still run, printing or logging a clear warning
+   when memory is low.
 4. Replace the running program and, on Linux, the per-user copy, then run
    `cl config` from it (below). A launcher that opened during the build
    starts its sessions from its own program path, so it notices the new file
