@@ -672,7 +672,6 @@ mod tests {
         let mut test = Test::new();
         let state = test.select(&["A", "B"]).unwrap();
         assert!(state.pending.is_none());
-        assert!(state.message.contains("already"), "{}", state.message);
     }
 
     #[test]

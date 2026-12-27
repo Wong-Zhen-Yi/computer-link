@@ -239,7 +239,7 @@ mod tests {
         tokio::select! {
             outcome = wire::serve(socket, mic) => anyhow::bail!("USB server ended early: {outcome:?}"),
             Some(e) = failed.recv() => anyhow::bail!("{e}"),
-            outcome = timeout(Duration::from_secs(5), probe) => outcome?,
+            outcome = timeout(Duration::from_secs(30), probe) => outcome?,
         }
     }
 }

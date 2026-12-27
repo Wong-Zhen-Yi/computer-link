@@ -40,6 +40,7 @@ fn assert_success(output: Output) {
 fn config(home: &Path, args: &[&str]) -> Output {
     let output = cli(home, BIN).arg("config").args(args).output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));
+    println!("{}", String::from_utf8_lossy(&output.stderr));
     output
 }
 
@@ -287,9 +288,12 @@ fn managed_host_exits_for_a_replacement_when_idle() {
     let exe = bin_dir.join("computer-link");
     let staged = bin_dir.join("replacement");
     // Rename affects only the temporary path, never Cargo's running binary.
-    fs::hard_link(BIN, &exe)
-        .or_else(|_| fs::copy(BIN, &exe).map(|_| ()))
-        .unwrap();
+    if fs::hard_link(BIN, &exe).is_err() {
+        // Copy in another process. A test starting a child at this moment would
+        // hand it our open file, and Linux won't run a program open for writing.
+        let copied = Command::new("cp").arg(BIN).arg(&exe).status().unwrap();
+        assert!(copied.success());
+    }
     fs::write(&staged, b"replacement").unwrap();
     let port = std::net::UdpSocket::bind(("127.0.0.1", 0))
         .unwrap()
@@ -302,6 +306,7 @@ fn managed_host_exits_for_a_replacement_when_idle() {
         cli(home, exe.to_str().unwrap())
             .args(["host", "--managed", "--port", &port])
             .env("PATH", home)
+            .env("COMPUTER_LINK_REPLACEMENT_LOOK_MS", "100")
             .stderr(File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -317,9 +322,10 @@ fn managed_host_exits_for_a_replacement_when_idle() {
     );
     fs::rename(staged, exe).unwrap();
     let mut exit = None;
-    // An idle host looks for a replacement every 30 seconds.
+    // An idle host looks for a replacement every 30 seconds, or as often as
+    // the variable above says.
     assert!(
-        wait_within(Duration::from_secs(45), || {
+        wait_until(|| {
             exit = host.0.try_wait().unwrap();
             exit.is_some()
         }),

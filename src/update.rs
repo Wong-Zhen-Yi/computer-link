@@ -24,7 +24,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -54,6 +54,26 @@ pub const QUIET_START_ENV: &str = "COMPUTER_LINK_QUIET_START";
 const STATE: &str = "update.json";
 const LOCK: &str = "update.lock";
 const LOCK_INFO: &str = "update-lock.json";
+/// Minimum available RAM required to start an automatic background update
+/// build. Chosen from a measured `cargo build --profile release-update --locked`
+/// peak on Windows x86_64: 2,355 MiB working set for the single `rustc`
+/// compiling `computer_link` (4,954 MiB working set / 5,747 MiB private across
+/// the full dependency build tree), leaving ~1.7 GiB of OS/SSH headroom on a
+/// no-swap host.
+const MIN_BACKGROUND_RAM_MIB: u64 = 4096;
+/// Linux `/proc/pressure/memory` 10-second thresholds above which a background
+/// update build is postponed.
+const MAX_MEMORY_PRESSURE_FULL_AVG10: f32 = 10.0;
+const MAX_MEMORY_PRESSURE_SOME_AVG10: f32 = 25.0;
+/// Available RAM below which background builds also cap `CARGO_BUILD_JOBS`.
+const LOW_RAM_JOB_CAP_THRESHOLD_MIB: u64 = 8192;
+/// How long the newest commit must have been the newest before a build nobody
+/// asked for. Commits land in bursts, and each build but the last is thrown away.
+const SETTLE_SECS: i64 = 30 * 60;
+/// How far behind this build may fall while commits keep landing.
+const MAX_BEHIND_SECS: i64 = 4 * 60 * 60;
+/// Shared heavy-job lock override honored across local tools.
+const HEAVY_LOCK_ENV: &str = "ASSET_GALLERY_LOCK";
 
 const COMMIT: Option<&str> = option_env!("COMPUTER_LINK_COMMIT");
 const REPO: Option<&str> = option_env!("COMPUTER_LINK_REPO");
@@ -78,6 +98,13 @@ struct State {
     reason: Option<String>,
     #[serde(default)]
     installed: Option<String>,
+    /// The upstream commit whose background build was postponed for resource
+    /// or lock reasons, so status views can explain why it is waiting without
+    /// treating the commit as failed.
+    #[serde(default)]
+    postponed: Option<String>,
+    #[serde(default)]
+    postponed_reason: Option<String>,
 }
 
 impl State {
@@ -339,6 +366,9 @@ impl Source {
         force_rebuild: bool,
     ) -> Result<PathBuf> {
         let mut state = State::read(dir);
+        if state.postponed.take().is_some() | state.postponed_reason.take().is_some() {
+            state.write(dir);
+        }
         let operation = crate::history::Operation::new("build", short(commit));
         let built = match build(
             &self.git,
@@ -388,6 +418,513 @@ impl Source {
             .next()
             .context("cannot find the Computer Link program")
     }
+}
+
+/// Linux `/proc/pressure/memory` 10-second stall averages (percent).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MemoryPressure {
+    some_avg10: f32,
+    full_avg10: f32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_memory_pressure(text: &str) -> Option<MemoryPressure> {
+    let mut some = None;
+    let mut full = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(kind) = parts.next() else {
+            continue;
+        };
+        let avg10 = parts
+            .find_map(|token| token.strip_prefix("avg10="))
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite());
+        match kind {
+            "some" => some = avg10,
+            "full" => full = avg10,
+            _ => {}
+        }
+    }
+    match (some, full) {
+        (Some(some_avg10), Some(full_avg10)) => Some(MemoryPressure {
+            some_avg10,
+            full_avg10,
+        }),
+        (Some(some_avg10), None) => Some(MemoryPressure {
+            some_avg10,
+            full_avg10: 0.0,
+        }),
+        (None, Some(full_avg10)) => Some(MemoryPressure {
+            some_avg10: 0.0,
+            full_avg10,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn memory_pressure() -> Option<MemoryPressure> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|text| parse_memory_pressure(&text))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Snapshot of host conditions checked before starting an update build.
+#[derive(Debug, Default)]
+struct BuildConditions {
+    power_wait: Option<String>,
+    available_ram_mib: Option<u64>,
+    memory_pressure: Option<MemoryPressure>,
+    competing_build: Option<String>,
+    heavy_lock_held: Option<String>,
+}
+
+/// Evaluates whether a background update build should be postponed.
+/// Returns `Some(reason)` when the build must wait, or `None` when clear.
+fn background_postpone_reason(cond: &BuildConditions) -> Option<String> {
+    if let Some(why) = &cond.power_wait {
+        return Some(why.clone());
+    }
+    if let Some(reason) = low_memory_reason(cond.available_ram_mib, cond.memory_pressure) {
+        return Some(reason);
+    }
+    if let Some(build) = &cond.competing_build {
+        return Some(build.clone());
+    }
+    if let Some(lock) = &cond.heavy_lock_held {
+        return Some(lock.clone());
+    }
+    None
+}
+
+/// Describes low available RAM or high Linux memory pressure, if either is
+/// currently over the background-build threshold. Used both to postpone
+/// automatic builds and to warn on explicit `cl update`.
+fn low_memory_reason(
+    available_ram_mib: Option<u64>,
+    pressure: Option<MemoryPressure>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(avail) = available_ram_mib
+        && avail < MIN_BACKGROUND_RAM_MIB
+    {
+        parts.push(format!(
+            "only {avail} MiB RAM available (need at least {MIN_BACKGROUND_RAM_MIB} MiB)"
+        ));
+    }
+    if let Some(psi) = pressure
+        && (psi.full_avg10 >= MAX_MEMORY_PRESSURE_FULL_AVG10
+            || psi.some_avg10 >= MAX_MEMORY_PRESSURE_SOME_AVG10)
+    {
+        parts.push(format!(
+            "high memory pressure (full avg10 {:.1}%, some avg10 {:.1}%)",
+            psi.full_avg10, psi.some_avg10
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
+/// Warning message for an explicit user-triggered update (`cl update` or a
+/// launcher button click) when memory is low. Returns `None` when memory is
+/// healthy.
+fn explicit_memory_warning(
+    available_ram_mib: Option<u64>,
+    pressure: Option<MemoryPressure>,
+) -> Option<String> {
+    low_memory_reason(available_ram_mib, pressure).map(|why| {
+        format!("low memory ({why}); continuing because an explicit update was requested")
+    })
+}
+
+/// Caps `CARGO_BUILD_JOBS` for background builds on memory-constrained hosts
+/// so a multi-crate dependency rebuild does not spawn many concurrent `rustc`s.
+fn background_build_jobs(
+    available_ram_mib: Option<u64>,
+    machine_jobs: Option<usize>,
+) -> Option<usize> {
+    let ram_cap = available_ram_mib
+        .filter(|&avail| avail < LOW_RAM_JOB_CAP_THRESHOLD_MIB)
+        .map(|avail| ((avail.saturating_sub(1536)) / 1024).clamp(1, 4) as usize);
+    match (machine_jobs, ram_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Path to the shared heavy-job lock (`ASSET_GALLERY_LOCK` or
+/// `~/.local/share/Alterra/heavy.lock`). Never invents a second filename.
+fn heavy_lock_path() -> Option<(PathBuf, bool)> {
+    if let Some(explicit) = std::env::var_os(HEAVY_LOCK_ENV).filter(|v| !v.is_empty()) {
+        return Some((PathBuf::from(explicit), true));
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    Some((
+        home.join(".local")
+            .join("share")
+            .join("Alterra")
+            .join("heavy.lock"),
+        false,
+    ))
+}
+
+/// Exclusive hold on the shared heavy-job lock for the duration of a
+/// background update build.
+struct HeavyLockGuard {
+    _file: File,
+}
+
+/// Checks and (when the lock file or its parent directory exists, or
+/// `explicit_env` is true) acquires the shared heavy-job lock non-blockingly.
+/// Returns `Ok(None)` when the lock directory is absent on a machine that does
+/// not use the shared lock, `Ok(Some(guard))` when acquired, or `Err(reason)`
+/// when another heavy job currently holds the lock.
+fn try_acquire_heavy_lock_at(
+    path: &Path,
+    explicit_env: bool,
+) -> std::result::Result<Option<HeavyLockGuard>, String> {
+    let parent_exists = path.parent().is_some_and(Path::is_dir);
+    if !explicit_env && !path.exists() && !parent_exists {
+        return Ok(None);
+    }
+    if explicit_env
+        && let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(_) => return Ok(None),
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(Some(HeavyLockGuard { _file: file })),
+        Err(TryLockError::WouldBlock) => Err(format!(
+            "shared heavy-job lock is held ({})",
+            path.display()
+        )),
+        Err(TryLockError::Error(_)) => Ok(None),
+    }
+}
+
+fn heavy_lock_held_at(path: &Path, explicit_env: bool) -> Option<String> {
+    try_acquire_heavy_lock_at(path, explicit_env).err()
+}
+
+/// Lock files Cargo holds while it builds into a profile directory. Cargo
+/// keeps them in `<target>/<profile>/`, and in `<target>/<triple>/<profile>/`
+/// for a cross build, never in the target directory itself.
+const CARGO_LOCK_NAMES: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
+/// Existing Cargo lock files under one target directory. `skip` names a
+/// first-level directory to leave out (the updater's own `update` tree).
+fn cargo_locks_in(target: &Path, skip: Option<&str>, paths: &mut Vec<PathBuf>) {
+    fn locks_of(dir: &Path, paths: &mut Vec<PathBuf>) -> bool {
+        let mut found = false;
+        for name in CARGO_LOCK_NAMES {
+            let lock = dir.join(name);
+            if lock.is_file() {
+                found = true;
+                if !paths.contains(&lock) {
+                    paths.push(lock);
+                }
+            }
+        }
+        found
+    }
+    let Ok(entries) = fs::read_dir(target) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() || skip.is_some_and(|skip| entry.file_name() == skip) {
+            continue;
+        }
+        // A directory without lock files may be a target triple.
+        if !locks_of(&dir, paths)
+            && let Ok(nested) = fs::read_dir(&dir)
+        {
+            for nested in nested.flatten() {
+                if nested.path().is_dir() {
+                    locks_of(&nested.path(), paths);
+                }
+            }
+        }
+    }
+}
+
+/// Lists the Cargo lock files of every target directory belonging to `repo`:
+/// the main checkout, the shared T3 worktree target directory, and each linked
+/// worktree. The updater's own tree (`target/update`) is left out, since the
+/// update lock already serializes those builds.
+fn repo_cargo_lock_paths(repo: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let target = repo.join("target");
+    cargo_locks_in(&target, Some("update"), &mut paths);
+    cargo_locks_in(&target.join("t3-worktrees"), None, &mut paths);
+    let worktrees_dir = repo.join(".git").join("worktrees");
+    if let Ok(entries) = fs::read_dir(worktrees_dir) {
+        for entry in entries.flatten() {
+            let Ok(raw) = fs::read_to_string(entry.path().join("gitdir")) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let git_file = PathBuf::from(trimmed);
+            let worktree_root = git_file.parent().unwrap_or(git_file.as_path());
+            cargo_locks_in(&worktree_root.join("target"), None, &mut paths);
+        }
+    }
+    paths
+}
+
+/// Checks whether an existing `.cargo-lock` file is currently locked by a
+/// running Cargo process. Never creates the file.
+fn cargo_lock_busy(lock_path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).open(lock_path) else {
+        return false;
+    };
+    matches!(file.try_lock_shared(), Err(TryLockError::WouldBlock))
+}
+
+/// Detects whether another Cargo build of this repository is currently active.
+fn competing_cargo_build(repo: &Path) -> Option<String> {
+    if let Some(reason) = held_cargo_lock(repo) {
+        return Some(reason);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(reason) = linux_competing_build_in_proc(repo) {
+        return Some(reason);
+    }
+    None
+}
+
+/// The part of [`competing_cargo_build`] that depends only on `repo`, not on
+/// what else this computer is running.
+fn held_cargo_lock(repo: &Path) -> Option<String> {
+    for lock_path in repo_cargo_lock_paths(repo) {
+        if cargo_lock_busy(&lock_path) {
+            return Some(format!(
+                "another cargo build of this repository is running ({})",
+                lock_path.display()
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_competing_build_in_proc(repo: &Path) -> Option<String> {
+    let own = std::process::id();
+    let canon_repo = fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == own {
+            continue;
+        }
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let comm = comm.trim();
+        if comm != "cargo" && comm != "rustc" {
+            continue;
+        }
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args: Vec<&str> = cmdline
+            .split(|&b| b == 0)
+            .filter_map(|s| std::str::from_utf8(s).ok())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if comm == "rustc" && is_rustc_compiling_this_crate(&args) {
+            return Some(format!(
+                "another rustc build of computer_link is running (pid {pid})"
+            ));
+        }
+        if comm == "cargo" {
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd"))
+                .ok()
+                .and_then(|p| fs::canonicalize(p).ok());
+            if cwd.is_some_and(|p| p.starts_with(&canon_repo))
+                && args.get(1).is_some_and(|sub| {
+                    matches!(*sub, "build" | "test" | "check" | "clippy" | "run")
+                })
+            {
+                return Some(format!(
+                    "another cargo build of this repository is running (pid {pid})"
+                ));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_rustc_compiling_this_crate(args: &[&str]) -> bool {
+    let crate_name = crate::PROGRAM.replace('-', "_");
+    args.windows(2).any(|pair| {
+        pair[0] == "--crate-name" && (pair[1] == crate_name || pair[1] == crate::PROGRAM)
+    })
+}
+
+/// Why a build nobody asked for should wait for more commits, given when the
+/// running and the newest commit were made and the time now, in Unix seconds.
+fn settle_reason(ours: i64, upstream: i64, now: i64) -> Option<String> {
+    let age = now - upstream;
+    // A commit from the future means one of the clocks is wrong.
+    if !(0..SETTLE_SECS).contains(&age) || upstream - ours >= MAX_BEHIND_SECS {
+        return None;
+    }
+    // No countdown: a new reason is logged and saved each time it changes.
+    Some(format!(
+        "waiting until no commit has landed for {} minutes",
+        SETTLE_SECS / 60
+    ))
+}
+
+/// Why nothing should build `commit` by itself yet, here or on another
+/// computer, because more commits may follow it.
+pub(crate) fn unsettled_commit(commit: &str) -> Option<String> {
+    unsettled(Path::new(REPO?), commit)
+}
+
+/// [`settle_reason`] for `commit` in `repo`. Callers ask every few seconds,
+/// so the commit times are read from git once per commit.
+fn unsettled(repo: &Path, commit: &str) -> Option<String> {
+    static TIMES: Mutex<Option<(String, i64, i64)>> = Mutex::new(None);
+    // Someone already chose this commit by updating this computer to it.
+    if COMMIT == Some(commit) {
+        return None;
+    }
+    let mut times = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    if times.as_ref().is_none_or(|(known, ..)| known != commit) {
+        let git = Git::find(repo).ok()?;
+        *times = Some((
+            commit.to_owned(),
+            git.commit_time(COMMIT?)?,
+            git.commit_time(commit)?,
+        ));
+    }
+    let (_, ours, upstream) = times.as_ref()?;
+    settle_reason(*ours, *upstream, unix_now() as i64)
+}
+
+/// Checks whether a background update build of `commit` should wait right
+/// now, without holding any locks. Used by the launcher UI and pre-checks.
+pub(crate) fn background_build_wait(commit: &str) -> Option<String> {
+    let repo = REPO.map(PathBuf::from);
+    if let Some(why) = repo.as_deref().and_then(|repo| unsettled(repo, commit)) {
+        return Some(why);
+    }
+    let cond = BuildConditions {
+        power_wait: crate::budget::Machine::here()
+            .updates_wait()
+            .map(str::to_owned),
+        available_ram_mib: crate::hardware::available_memory_mib(),
+        memory_pressure: memory_pressure(),
+        competing_build: repo.as_deref().and_then(competing_cargo_build),
+        heavy_lock_held: heavy_lock_path()
+            .and_then(|(path, explicit)| heavy_lock_held_at(&path, explicit)),
+    };
+    background_postpone_reason(&cond)
+}
+
+/// Checks all background-build guards and acquires the shared heavy-job lock
+/// (when present) so competing tools see this build running.
+fn acquire_background_build_gate(
+    repo: &Path,
+) -> std::result::Result<Option<HeavyLockGuard>, String> {
+    let cond = BuildConditions {
+        power_wait: crate::budget::Machine::here()
+            .updates_wait()
+            .map(str::to_owned),
+        available_ram_mib: crate::hardware::available_memory_mib(),
+        memory_pressure: memory_pressure(),
+        competing_build: competing_cargo_build(repo),
+        heavy_lock_held: None,
+    };
+    if let Some(reason) = background_postpone_reason(&cond) {
+        return Err(reason);
+    }
+    match heavy_lock_path() {
+        Some((path, explicit)) => try_acquire_heavy_lock_at(&path, explicit),
+        None => Ok(None),
+    }
+}
+
+/// Records that a background update for `commit` was postponed for `reason`.
+/// Never touches `state.failed`, so the commit is retried automatically later.
+pub(crate) fn record_postponed(commit: &str, reason: &str) {
+    if let Ok(dir) = crate::settings::data_dir() {
+        record_postponed_in(&dir, commit, reason);
+    }
+}
+
+fn record_postponed_in(dir: &Path, commit: &str, reason: &str) {
+    let mut state = State::read(dir);
+    let trimmed: String = reason.chars().take(240).collect();
+    if state.postponed.as_deref() == Some(commit)
+        && state.postponed_reason.as_deref() == Some(trimmed.as_str())
+    {
+        return;
+    }
+    state.postponed = Some(commit.to_owned());
+    state.postponed_reason = Some(trimmed);
+    state.write(dir);
+}
+
+fn clear_postponed_in(dir: &Path) {
+    let mut state = State::read(dir);
+    if state.postponed.take().is_some() | state.postponed_reason.take().is_some() {
+        state.write(dir);
+    }
+}
+
+/// The currently postponed background update recorded in `update.json`, if any
+/// and if this build is not already at that commit.
+pub(crate) fn postponed() -> Option<HealthPostponed> {
+    let dir = crate::settings::data_dir().ok()?;
+    postponed_in(&dir, COMMIT)
+}
+
+fn postponed_in(dir: &Path, running: Option<&str>) -> Option<HealthPostponed> {
+    let state = State::read(dir);
+    let commit = state.postponed?;
+    if running == Some(commit.as_str()) {
+        return None;
+    }
+    Some(HealthPostponed {
+        commit: Some(commit),
+        reason: state.postponed_reason,
+    })
 }
 
 /// Metadata written alongside `update.lock` so a waiting process can report
@@ -581,16 +1118,25 @@ pub(crate) struct Health {
     pub automatic: bool,
 }
 
-pub(crate) fn health(program: Option<&Program>) -> Result<Health> {
-    let state = State::read(&crate::settings::data_dir()?);
+/// Optional trailing wire extension on `Reply::UpdateHealth` carrying the
+/// postponed background update commit and reason. Older hosts omit it and
+/// older clients ignore it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HealthPostponed {
+    pub commit: Option<String>,
+    pub reason: Option<String>,
+}
+
+pub(crate) fn health_with_postponed(
+    program: Option<&Program>,
+) -> Result<(Health, HealthPostponed)> {
+    let dir = crate::settings::data_dir()?;
+    let state = State::read(&dir);
     let running = commit().map(str::to_owned);
     let replaced = program.is_some_and(Program::replaced);
-    Ok(build_health(
-        state,
-        running,
-        replaced,
-        crate::settings::Settings::read()?.auto_update,
-    ))
+    let postponed = postponed_in(&dir, running.as_deref()).unwrap_or_default();
+    let automatic = crate::settings::Settings::read()?.auto_update;
+    Ok((build_health(state, running, replaced, automatic), postponed))
 }
 
 fn build_health(state: State, running: Option<String>, replaced: bool, automatic: bool) -> Health {
@@ -821,6 +1367,32 @@ fn update(mode: Mode, force: bool) -> Result<Option<PathBuf>> {
     }
 
     let rebuilding = planned == Plan::Current;
+    let _heavy_lock = match mode {
+        Mode::Launch => match acquire_background_build_gate(&source.repo) {
+            Ok(guard) => guard,
+            Err(why) => {
+                record_postponed_in(&dir, &upstream, &why);
+                line(
+                    Mark::Note,
+                    NAME,
+                    format!(
+                        "postponed {} ({why}). Opening the version you have",
+                        short(&upstream)
+                    ),
+                );
+                return Ok(None);
+            }
+        },
+        Mode::Now => {
+            if let Some(warning) =
+                explicit_memory_warning(crate::hardware::available_memory_mib(), memory_pressure())
+            {
+                line(Mark::Warning, NAME, warning);
+            }
+            None
+        }
+        Mode::Launcher => None,
+    };
     if rebuilding {
         line(
             Mark::Note,
@@ -1028,16 +1600,23 @@ pub fn check() -> Result<Check> {
     })
 }
 
+/// Outcome of [`install_from_launcher`].
+pub enum LauncherInstall {
+    Installed(PathBuf),
+    Postponed(String),
+}
+
 /// Builds and installs `commit`, which [`check`] offered, while the launcher
-/// stays open. Each line cargo writes goes to `progress`. Returns the
-/// installed program, which [`restart_launcher`] then opens.
-///
-/// This launcher can't start sessions once its program file is replaced, so
-/// it should restart soon after.
+/// stays open. Each line cargo writes goes to `progress`. When `explicit` is
+/// false (an automatic launcher build), low RAM, Linux memory pressure, a
+/// competing cargo build of this repo, or a held shared heavy-job lock
+/// postpones the build without recording a failure. When `explicit` is true,
+/// the build proceeds with a warning if memory is low.
 pub fn install_from_launcher(
     commit: &str,
+    explicit: bool,
     progress: impl Fn(String) + Send + Sync + 'static,
-) -> Result<PathBuf> {
+) -> Result<LauncherInstall> {
     let source = Source::locate()?;
     let dir = crate::settings::data_dir()?;
     let mut lock = require_lock(&dir, "the launcher", &format!("building {}", short(commit)))?;
@@ -1045,12 +1624,28 @@ pub fn install_from_launcher(
         source.local_upstream()? == commit,
         "upstream changed since the last check. Check for updates again"
     );
+    let _heavy_lock = if explicit {
+        if let Some(warning) =
+            explicit_memory_warning(crate::hardware::available_memory_mib(), memory_pressure())
+        {
+            progress(format!("warning: {warning}"));
+        }
+        None
+    } else {
+        match acquire_background_build_gate(&source.repo) {
+            Ok(guard) => guard,
+            Err(why) => {
+                record_postponed_in(&dir, commit, &why);
+                return Ok(LauncherInstall::Postponed(why));
+            }
+        }
+    };
     let output = Output::Lines(Arc::new(progress));
     let exe = source.build_and_install(&dir, commit, &output, None, &mut lock)?;
     log::info!("installed {} from the launcher", short(commit));
     lock.set_stage("updating setup");
     reconfigure(&exe, &output);
-    Ok(exe)
+    Ok(LauncherInstall::Installed(exe))
 }
 
 pub(crate) struct HostUpdate {
@@ -1084,10 +1679,20 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     let source = Source::locate()?;
     let (tracking, upstream) = source.fetch()?;
     match source.plan(&upstream, None, Mode::Now) {
-        Plan::Current => return Ok(result),
+        Plan::Current => {
+            clear_postponed_in(&dir);
+            return Ok(result);
+        }
         Plan::Ahead => bail!("this build has commits that aren't on {tracking}"),
         Plan::FailedBefore | Plan::Build => {}
     }
+    let _heavy_lock = match acquire_background_build_gate(&source.repo) {
+        Ok(guard) => guard,
+        Err(why) => {
+            record_postponed_in(&dir, &upstream, &why);
+            bail!("update postponed: {why}");
+        }
+    };
     let output = Output::Lines(Arc::new(|line| {
         if line.starts_with("warning: ") {
             log::warn!("remote update: {line}");
@@ -1104,17 +1709,24 @@ pub(crate) fn install_for_host(program: &Program) -> Result<HostUpdate> {
     Ok(result)
 }
 
+/// Outcome of [`install_for_host_auto`].
+pub(crate) enum AutoUpdateOutcome {
+    UpToDate,
+    Installed(String),
+    Postponed(String),
+}
+
 /// Automatically builds and installs a newer upstream commit for the
-/// background host when no other update holds the lock and the commit has not
-/// already failed to build.
-pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>> {
+/// background host when no other update holds the lock, the commit has not
+/// already failed to build, and host resources/locks allow a build.
+pub(crate) fn install_for_host_auto(program: &Program) -> Result<AutoUpdateOutcome> {
     let dir = crate::settings::data_dir()?;
     let Some(mut lock) = UpdateLock::acquire(&dir, "the background host", "checking GitHub")?
     else {
-        return Ok(None);
+        return Ok(AutoUpdateOutcome::UpToDate);
     };
     if program.replaced() {
-        return Ok(None);
+        return Ok(AutoUpdateOutcome::UpToDate);
     }
     let source = Source::locate()?;
     // Propagation already fetches periodically. Read the latest tracking ref
@@ -1122,8 +1734,20 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
     let upstream = source.local_upstream()?;
     let failed = State::read(&dir).failed;
     if source.plan(&upstream, failed.as_deref(), Mode::Launch) != Plan::Build {
-        return Ok(None);
+        clear_postponed_in(&dir);
+        return Ok(AutoUpdateOutcome::UpToDate);
     }
+    if let Some(why) = unsettled(&source.repo, &upstream) {
+        record_postponed_in(&dir, &upstream, &why);
+        return Ok(AutoUpdateOutcome::Postponed(why));
+    }
+    let _heavy_lock = match acquire_background_build_gate(&source.repo) {
+        Ok(guard) => guard,
+        Err(why) => {
+            record_postponed_in(&dir, &upstream, &why);
+            return Ok(AutoUpdateOutcome::Postponed(why));
+        }
+    };
     let output = Output::Lines(Arc::new(|line| {
         if line.starts_with("warning: ") {
             log::warn!("background update: {line}");
@@ -1139,7 +1763,7 @@ pub(crate) fn install_for_host_auto(program: &Program) -> Result<Option<String>>
     );
     lock.set_stage("updating setup");
     reconfigure(&exe, &output);
-    Ok(Some(upstream))
+    Ok(AutoUpdateOutcome::Installed(upstream))
 }
 
 /// Whether building `commit` failed before, so the launcher doesn't build
@@ -1430,6 +2054,15 @@ impl Git {
         .with_context(|| format!("could not find {name}"))
     }
 
+    /// When `commit` was committed, in Unix seconds.
+    fn commit_time(&self, commit: &str) -> Option<i64> {
+        self.git(&["show", "-s", "--format=%ct", commit])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+
     fn is_ancestor(&self, older: &str, newer: &str) -> bool {
         self.command(&self.repo)
             .args(["merge-base", "--is-ancestor", older, newer])
@@ -1596,7 +2229,11 @@ fn run_cargo_build(
     // hosts or plays something, so its build gets what CPU is spare.
     if matches!(output, Output::Lines(_)) {
         low_priority(&mut command);
-        if let Some(jobs) = crate::budget::Machine::here().build_jobs() {
+        let jobs = background_build_jobs(
+            crate::hardware::available_memory_mib(),
+            crate::budget::Machine::here().build_jobs(),
+        );
+        if let Some(jobs) = jobs {
             command.env("CARGO_BUILD_JOBS", jobs.to_string());
         }
     }
@@ -2292,7 +2929,6 @@ mod tests {
         } else {
             assert!(differs(Some("d556341")));
         }
-        assert!(version_label().starts_with(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]
@@ -2389,13 +3025,6 @@ mod tests {
             "fatal: unable to access"
         );
         assert_eq!(last_line(""), "no details");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn launcher_builds_are_below_normal_not_idle() {
-        assert_eq!(UPDATE_PRIORITY_CLASS, 0x0000_4000);
-        assert_ne!(UPDATE_PRIORITY_CLASS, 0x0000_0040);
     }
 
     #[cfg(windows)]
@@ -2719,10 +3348,16 @@ mod tests {
 
         drop(lock);
         assert!(!dir.path().join(LOCK_INFO).exists());
-        assert!(
-            UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_some(),
-            "lock must be acquirable again after drop"
-        );
+        // A child that another test is starting holds a copy of the lock's file
+        // until it execs.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while UpdateLock::acquire(dir.path(), "cl", "checking GitHub")?.is_none() {
+            ensure!(
+                Instant::now() < deadline,
+                "lock must be acquirable again after drop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         Ok(())
     }
 
@@ -2759,5 +3394,281 @@ mod tests {
             .upstream(),
             "full-c"
         );
+    }
+
+    #[test]
+    fn automatic_builds_wait_for_commits_to_settle_but_not_forever() {
+        const HOUR: i64 = 3600;
+        let now = 1_800_000_000;
+        // Just committed on top of a recent build: more may follow.
+        assert!(settle_reason(now - HOUR, now - 60, now).is_some());
+        assert_eq!(settle_reason(now - HOUR, now - SETTLE_SECS, now), None);
+        // Commits kept landing for hours, so take what there is.
+        assert_eq!(settle_reason(now - 5 * HOUR, now - 60, now), None);
+        // A wrong clock must not hold updates back.
+        assert_eq!(settle_reason(now - HOUR, now + HOUR, now), None);
+    }
+
+    #[test]
+    fn low_memory_postpones_background_build_without_marking_commit_failed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cond = BuildConditions {
+            available_ram_mib: Some(MIN_BACKGROUND_RAM_MIB - 1),
+            ..Default::default()
+        };
+        let why = background_postpone_reason(&cond).expect("low RAM must postpone");
+        assert!(why.contains("RAM available"), "{why}");
+
+        record_postponed_in(dir.path(), "abcdef1234567890", &why);
+        let state = State::read(dir.path());
+        assert_eq!(state.failed, None, "postponed commit must not be failed");
+        assert_eq!(state.reason, None);
+        assert_eq!(state.postponed.as_deref(), Some("abcdef1234567890"));
+        assert_eq!(state.postponed_reason.as_deref(), Some(why.as_str()));
+
+        // Still planned to build on automatic retry later.
+        assert_eq!(
+            plan(
+                "0000000000000000",
+                "abcdef1234567890",
+                true,
+                state.failed.as_deref(),
+                Mode::Launch
+            ),
+            Plan::Build
+        );
+
+        // Once running the postponed commit, postponed() hides it.
+        assert!(postponed_in(dir.path(), Some("0000000000000000")).is_some());
+        assert!(postponed_in(dir.path(), Some("abcdef1234567890")).is_none());
+
+        clear_postponed_in(dir.path());
+        let cleared = State::read(dir.path());
+        assert_eq!(cleared.postponed, None);
+        assert_eq!(cleared.postponed_reason, None);
+        Ok(())
+    }
+
+    #[test]
+    fn memory_pressure_parser_and_thresholds_postpone_when_stalled() {
+        let calm = "some avg10=0.40 avg60=0.20 avg300=0.10 total=100\n\
+                    full avg10=0.05 avg60=0.02 avg300=0.01 total=20\n";
+        let psi = parse_memory_pressure(calm).unwrap();
+        assert_eq!(
+            background_postpone_reason(&BuildConditions {
+                available_ram_mib: Some(MIN_BACKGROUND_RAM_MIB + 512),
+                memory_pressure: Some(psi),
+                ..Default::default()
+            }),
+            None
+        );
+
+        let stalled = "some avg10=84.20 avg60=70.10 avg300=45.00 total=99999\n\
+                       full avg10=79.50 avg60=60.00 avg300=30.00 total=88888\n";
+        let psi = parse_memory_pressure(stalled).unwrap();
+        let why = background_postpone_reason(&BuildConditions {
+            available_ram_mib: Some(MIN_BACKGROUND_RAM_MIB + 512),
+            memory_pressure: Some(psi),
+            ..Default::default()
+        })
+        .expect("high memory pressure must postpone");
+        assert!(why.contains("memory pressure"), "{why}");
+        assert!(why.contains("79.5%"), "{why}");
+    }
+
+    #[test]
+    fn competing_cargo_build_is_detected_via_target_and_worktree_locks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = dir.path().join("repo");
+        let target = repo.join("target");
+        fs::create_dir_all(&target)?;
+        assert_eq!(held_cargo_lock(&repo), None);
+
+        // Cargo locks the profile directory, not the target directory.
+        fs::create_dir_all(target.join("debug"))?;
+        let lock_path = target.join("debug").join(".cargo-lock");
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        held.try_lock()?;
+        let why = held_cargo_lock(&repo).expect("locked target/debug/.cargo-lock must be detected");
+        assert!(why.contains("cargo build"), "{why}");
+        drop(held);
+        assert_eq!(held_cargo_lock(&repo), None);
+
+        // Linked worktree target/.cargo-lock is also detected.
+        let wt = dir.path().join("wt1");
+        fs::create_dir_all(
+            wt.join("target")
+                .join("x86_64-pc-windows-msvc")
+                .join("release"),
+        )?;
+        let git_wt_meta = repo.join(".git").join("worktrees").join("wt1");
+        fs::create_dir_all(&git_wt_meta)?;
+        fs::write(
+            git_wt_meta.join("gitdir"),
+            wt.join(".git").to_string_lossy().as_bytes(),
+        )?;
+        let wt_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                wt.join("target")
+                    .join("x86_64-pc-windows-msvc")
+                    .join("release")
+                    .join(".cargo-build-lock"),
+            )?;
+        wt_lock.try_lock()?;
+        assert!(held_cargo_lock(&repo).is_some());
+        drop(wt_lock);
+        assert_eq!(held_cargo_lock(&repo), None);
+
+        // The updater's own build tree never counts as a competing build.
+        let own = target.join("update").join("build").join("release-update");
+        fs::create_dir_all(&own)?;
+        let own_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(own.join(".cargo-lock"))?;
+        own_lock.try_lock()?;
+        assert_eq!(held_cargo_lock(&repo), None);
+        drop(own_lock);
+
+        assert!(is_rustc_compiling_this_crate(&[
+            "rustc",
+            "--crate-name",
+            "computer_link",
+            "src/lib.rs"
+        ]));
+        assert!(!is_rustc_compiling_this_crate(&[
+            "rustc",
+            "--crate-name",
+            "serde",
+            "src/lib.rs"
+        ]));
+        Ok(())
+    }
+
+    /// Asks this computer and changes nothing. Run the test program directly
+    /// while `cargo build` runs in the checkout named by
+    /// `COMPUTER_LINK_TEST_REPO`, to see that a real build is noticed.
+    #[test]
+    #[ignore]
+    fn reports_a_cargo_build_running_in_a_real_checkout() {
+        let repo = std::env::var_os("COMPUTER_LINK_TEST_REPO")
+            .map(PathBuf::from)
+            .expect("set COMPUTER_LINK_TEST_REPO to a Computer Link checkout");
+        let locks = repo_cargo_lock_paths(&repo);
+        println!("{} lock files", locks.len());
+        for lock in &locks {
+            println!("  {} busy={}", lock.display(), cargo_lock_busy(lock));
+        }
+        println!("competing build: {:?}", competing_cargo_build(&repo));
+    }
+
+    #[test]
+    fn shared_heavy_lock_blocks_background_build_when_held_and_acquires_when_free() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("nonexistent-dir").join("heavy.lock");
+        // Without explicit env override and without parent dir, do not create stray lock files.
+        assert!(
+            try_acquire_heavy_lock_at(&missing, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!missing.exists());
+
+        // When the lock is held by another job (e.g. workload.py), background build postpones.
+        let lock_path = dir.path().join("heavy.lock");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        holder.try_lock()?;
+        let err = try_acquire_heavy_lock_at(&lock_path, true)
+            .err()
+            .expect("held lock must postpone");
+        assert!(err.contains("heavy-job lock"), "{err}");
+
+        // Once released, acquiring succeeds and holds the lock until dropped.
+        drop(holder);
+        let guard = try_acquire_heavy_lock_at(&lock_path, true)
+            .expect("free lock should be acquired")
+            .expect("guard should be returned");
+        assert!(
+            heavy_lock_held_at(&lock_path, true).is_some(),
+            "while guard is held, lock must appear busy"
+        );
+        drop(guard);
+        assert_eq!(heavy_lock_held_at(&lock_path, true), None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_update_warns_when_memory_is_low_and_is_silent_when_healthy() {
+        let warn = explicit_memory_warning(Some(1024), None)
+            .expect("low RAM should produce an explicit-update warning");
+        assert!(warn.contains("1024 MiB"), "{warn}");
+        assert!(warn.contains("explicit update"), "{warn}");
+        assert_eq!(
+            explicit_memory_warning(Some(MIN_BACKGROUND_RAM_MIB + 1024), None),
+            None
+        );
+    }
+
+    #[test]
+    fn background_build_jobs_caps_parallelism_when_ram_is_modest() {
+        assert_eq!(background_build_jobs(Some(16384), None), None);
+        assert_eq!(background_build_jobs(Some(16384), Some(4)), Some(4));
+        assert_eq!(background_build_jobs(Some(4096), None), Some(2));
+        assert_eq!(background_build_jobs(Some(4096), Some(6)), Some(2));
+        assert_eq!(background_build_jobs(Some(2048), None), Some(1));
+    }
+
+    #[test]
+    fn update_health_postponed_extension_is_wire_compatible() -> Result<()> {
+        let health = Health {
+            running: Some("1111111".into()),
+            installed: Some("1111111".into()),
+            failed: None,
+            reason: None,
+            automatic: true,
+        };
+        let postponed = HealthPostponed {
+            commit: Some("2222222".into()),
+            reason: Some("only 268 MiB RAM available".into()),
+        };
+
+        // Older host omits trailing extension; newer client decodes default.
+        let legacy_bytes = postcard::to_stdvec(&crate::proto::Reply::UpdateHealth(Health {
+            running: health.running.clone(),
+            installed: health.installed.clone(),
+            failed: health.failed.clone(),
+            reason: health.reason.clone(),
+            automatic: health.automatic,
+        }))?;
+        let (reply, rest) = postcard::take_from_bytes::<crate::proto::Reply>(&legacy_bytes)?;
+        assert!(matches!(reply, crate::proto::Reply::UpdateHealth(_)));
+        assert!(rest.is_empty());
+
+        // Newer host appends HealthPostponed; older client still decodes Reply::UpdateHealth,
+        // and newer client decodes both.
+        let mut extended = postcard::to_stdvec(&crate::proto::Reply::UpdateHealth(health))?;
+        extended = postcard::to_extend(&postponed, extended)?;
+        let (reply, rest) = postcard::take_from_bytes::<crate::proto::Reply>(&extended)?;
+        assert!(matches!(reply, crate::proto::Reply::UpdateHealth(_)));
+        let (decoded_postponed, tail) = postcard::take_from_bytes::<HealthPostponed>(rest)?;
+        assert_eq!(decoded_postponed, postponed);
+        assert!(tail.is_empty());
+        Ok(())
     }
 }

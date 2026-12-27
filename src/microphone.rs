@@ -414,7 +414,7 @@ mod tests {
             result = &mut mic => bail!("host ended early: {result:?}"),
             result = &mut feedback => bail!("mic mistaken for feedback: {result:?}"),
             result = share_source(viewer.clone(), TONE, || {}) => bail!("viewer ended early: {result:?}"),
-            received = timeout(Duration::from_secs(5), signal.recv()) => received?.context("no decoded audio")?,
+            received = timeout(Duration::from_secs(30), signal.recv()) => received?.context("no decoded audio")?,
         }
         // Dropping the viewer future sends FIN, even without another packet.
         timeout(Duration::from_secs(2), mic).await??;

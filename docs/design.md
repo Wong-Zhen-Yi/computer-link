@@ -1122,7 +1122,9 @@ and compares it with the manifest. A manifest is never a list of write targets.
 
 The appended `UpdateHealth` request and reply carry running, installed,
 automatic update and last failure information over the authenticated Tailscale
-control path. Older hosts fall back to a regular probe. The updater keeps a
+control path, with a trailing `HealthPostponed` extension carrying any
+postponed background update commit and reason (omitted by older hosts and
+ignored by older clients). Older hosts fall back to a regular probe. The updater keeps a
 `.previous` copy next to each executable under the update lock. After replacement
 it runs a bounded startup check for the expected full commit, settings, media
 initialisation and QUIC endpoint creation. A failed check restores every changed
@@ -1139,6 +1141,10 @@ It reads `CARGO_MANIFEST_DIR` at runtime (not `env!`), so a
 build-script binary cargo reused from another package path still records the
 checkout being built. It reruns when `HEAD`, the branch ref, or the updater's
 `.computer-link-commit` stamp changes, so local edits don't trigger a rebuild.
+Debug builds (`cargo test`, `cargo clippy`, `cargo build` without `--release`)
+skip all of this and call themselves `(debug build)`: rerunning the script
+recompiles the whole crate, which would make every commit cost a full rebuild.
+They can't update themselves, and other computers show no commit for them.
 A build without `COMPUTER_LINK_COMMIT` can never update itself, so when `git`
 can't run it reads `HEAD`, the loose ref or `packed-refs` from `.git` itself
 (following a worktree's `gitdir:` and `commondir`). If that fails too it prints
@@ -1197,7 +1203,41 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
-   `release-update` inherits `release`, enables incremental compilation, and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   `release` is incremental, so a small edit doesn't recompile the whole crate. `release-update` inherits it and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   Before starting any automatic or background update build (background host
+   self-update, remote `Request::Update`, automatic launcher build, or plain
+   `cl`), the updater checks host headroom and competing work:
+   - Available RAM must be at least 4,096 MiB (4 GiB), chosen from a measured
+     `cargo build --profile release-update --locked --bin computer-link` peak
+     of 2,355 MiB single-process `rustc` working set (4,954 MiB working set /
+     5,747 MiB private across the full dependency tree) so a no-swap host keeps
+     ~1.7 GiB of OS/SSH headroom. On Windows this is the smaller of free RAM
+     and free commit, since allocations fail there once commit runs out even
+     with RAM to spare. Background builds also cap `CARGO_BUILD_JOBS`
+     when available RAM is below 8 GiB.
+   - On Linux, `/proc/pressure/memory` must stay below `full avg10 >= 10%` and
+     `some avg10 >= 25%`.
+   - No competing Cargo build of this repository may be active (checked via
+     non-blocking shared locks on existing `.cargo-lock` files in the main
+     checkout, `target/t3-worktrees`, and linked worktrees, plus `/proc`
+     inspection for `rustc --crate-name computer_link` or `cargo` in the repo
+     on Linux).
+   - The shared heavy-job lock (`ASSET_GALLERY_LOCK`, or
+     `~/.local/share/Alterra/heavy.lock` when present) must not be held; when
+     present, background builds hold that same lock for the build duration
+     without creating a second lock file.
+   - An automatic build by the background host or the launcher also waits until
+     the newest commit is 30 minutes old, because commits land in bursts and
+     every build but the last is thrown away. It stops waiting once the newest
+     commit is 4 hours ahead of the running build. The host holds back its
+     update requests to other computers for as long, unless it already runs
+     that commit. `cl`, `cl update` and the launcher's button never wait for this.
+   If any check fails, the build is postponed and retried later; `update.json`
+   records `postponed` and `postponed_reason` without marking `failed`, and
+   `cl health` / `Reply::UpdateHealth` and the launcher header control display
+   the postponed state and reason. Explicit updates (`cl update` or clicking
+   the launcher update button) still run, printing or logging a clear warning
+   when memory is low.
 4. Replace the running program and, on Linux, the per-user copy, then run
    `cl config` from it (below). A launcher that opened during the build
    starts its sessions from its own program path, so it notices the new file
@@ -1414,8 +1454,9 @@ travel in one of two ways:
   `UploadMultipath::Primary { transfer_id }` control stream and one
   `UploadMultipath::Lane { transfer_id }` worker stream per connection; lanes
   pull 1 MB blocks from a shared work queue so faster links naturally carry
-  more data, and any block from a dropped lane is requeued for the surviving
-  lane. Once all lanes confirm their writes, the primary commits, the host
+  more data. A written block has only reached QUIC, so when a lane drops, every
+  block it never confirmed goes to the surviving connection again, on a new lane
+  if its first one is already finished. Once all blocks are confirmed, the primary commits, the host
   hashes the assembled part file on disk for SHA-256 verification, and
   persists it. Smaller files in folder pushes round-robin across the open
   connections. Setting a speed limit keeps transfers on a single connection.
@@ -1914,6 +1955,13 @@ installs as `~/.local/bin/render-worker.py` there.
   and `pool jobs` list result files with absolute paths. Local detached runs
   keep their state in `~/.cache/computer-link/pool-runs/`; a `queued` or
   `waiting` run whose supervisor process is gone is reported `lost`.
+- **Finding queued runs.** The worker looks for queued runs several times per
+  job and every 250 ms while it waits for a lane, and finished records stay in
+  `_runs/` until `prune` removes them. `_runs/settled-runs.index` remembers the
+  name, modified time and size of records that were read and are not queued, so
+  only new or changed records are opened. The records decide: one that changes,
+  such as a run queued again under the same id, is read again. The index can be
+  deleted at any time, and older worker scripts ignore it.
 - **Time limits.** `timeout_secs` in the spec is enforced by the worker itself
   (Job Object on Windows, process group on Unix), so the job ends even when
   the client is gone. `wait_lock` is the queue wait: 300 s for `run`, 86400 s

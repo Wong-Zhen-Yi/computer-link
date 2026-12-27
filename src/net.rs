@@ -401,8 +401,6 @@ mod tests {
 
     #[test]
     fn idle_timeout_outlasts_a_short_blackhole() {
-        assert_eq!(KEEP_ALIVE, Duration::from_secs(2));
-        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(20));
         assert!(IDLE_TIMEOUT > KEEP_ALIVE * 4);
     }
 

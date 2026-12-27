@@ -1459,6 +1459,17 @@ fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     }
 }
 
+/// Memory a new program can still use on this computer in MiB, when readable.
+/// Windows refuses allocations once commit runs out, often with physical RAM
+/// to spare, so there it is the smaller of the two.
+pub(crate) fn available_memory_mib() -> Option<u64> {
+    let (total, used, _, _) = memory();
+    let free = total?.saturating_sub(used?);
+    #[cfg(windows)]
+    let free = windows::available_commit().map_or(free, |commit| free.min(commit));
+    Some(free / (1024 * 1024))
+}
+
 fn drives() -> Vec<Drive> {
     #[cfg(target_os = "linux")]
     {
@@ -1997,15 +2008,25 @@ mod windows {
 
     use super::{Drive, MIN_DRIVE, finish_drives, windows_virtual};
 
-    pub(super) fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    fn memory_status() -> Option<MEMORYSTATUSEX> {
         let mut status = MEMORYSTATUSEX {
             dwLength: size_of::<MEMORYSTATUSEX>() as u32,
             ..MEMORYSTATUSEX::default()
         };
         // SAFETY: `status.dwLength` is set and the struct lives through the call.
-        if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 || status.ullTotalPhys == 0 {
+        let read = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+        (read && status.ullTotalPhys != 0).then_some(status)
+    }
+
+    /// Bytes this process could still commit, limited by RAM and page files.
+    pub(super) fn available_commit() -> Option<u64> {
+        memory_status().map(|status| status.ullAvailPageFile)
+    }
+
+    pub(super) fn memory() -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+        let Some(status) = memory_status() else {
             return (None, None, None, None);
-        }
+        };
         let total = status.ullTotalPhys;
         let used = total.saturating_sub(status.ullAvailPhys.min(total));
         (Some(total), Some(used), None, None)
@@ -2618,6 +2639,23 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
             "nvidia-smi reported no GPU utilization"
         );
         assert!(snap.power_watts.is_some());
+    }
+
+    #[test]
+    fn available_memory_never_exceeds_free_ram_or_commit() {
+        let total = memory().0.expect("this computer reports its RAM") / (1024 * 1024);
+        let available = available_memory_mib().expect("this computer reports free memory");
+        assert!(available <= total, "{available} of {total} MiB");
+        #[cfg(windows)]
+        {
+            // Other programs allocate between the two reads.
+            const DRIFT_MIB: u64 = 1024;
+            let commit = windows::available_commit().unwrap() / (1024 * 1024);
+            assert!(
+                available <= commit + DRIFT_MIB,
+                "{available} of {commit} MiB"
+            );
+        }
     }
 
     #[test]

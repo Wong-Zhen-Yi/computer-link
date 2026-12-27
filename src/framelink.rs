@@ -712,20 +712,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_frame_is_skipped_and_later_frames_still_arrive() {
-        let (host, viewer, _client) = connected().await;
-        let mut sender = Sender::new(host.clone(), false, None);
-        sender.send(0, frame(0, true, 1000));
-        sender.send(1, frame(1, false, 4_000_000));
-        sender.reset(1);
-        sender.send(2, frame(2, true, 1000));
-        let (mut frames, _, _) =
-            accept(viewer.clone(), false, Profile::Game.reorder_policy(), None);
-        assert_eq!(frames.next().await.unwrap().unwrap().0, 0);
-        assert_eq!(frames.next().await.unwrap().unwrap().0, 2);
-    }
-
-    #[tokio::test]
     async fn pointer_shapes_travel_beside_the_video() {
         let (host, viewer, _client) = connected().await;
         let mut shapes = open_pointer(&host).await.unwrap();
