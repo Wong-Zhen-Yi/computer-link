@@ -1723,8 +1723,9 @@ fn write_guard_state(snapshot: &GuardSnapshot) {
         return;
     };
     let _ = crate::settings::atomic_write(&path, |file| {
-        serde_json::to_writer_pretty(file, snapshot)?;
-        Ok(())
+        // One write: `to_writer_pretty` on a raw file writes every token separately.
+        let bytes = serde_json::to_vec_pretty(snapshot)?;
+        Ok(file.write_all(&bytes)?)
     });
 }
 
