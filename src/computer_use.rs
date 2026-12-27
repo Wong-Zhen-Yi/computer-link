@@ -485,7 +485,7 @@ const NAMES: [&str; 3] = [
 /// would otherwise wait for the QUIC idle timeout). A call still running keeps
 /// the lock and is left to that.
 pub async fn end() {
-    let Ok(mut agent) = AGENT.try_lock() else {
+    let Ok(mut agent) = tokio::time::timeout(Duration::from_millis(500), AGENT.lock()).await else {
         return;
     };
     let _ = agent.here.stop().await;
@@ -1034,14 +1034,25 @@ impl Output {
     }
 
     async fn collect(self, from: impl AsyncRead + Unpin, to: mpsc::UnboundedSender<String>) {
-        let mut lines = BufReader::new(from).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let _ = to.send(line.clone());
-            let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            if all.len() == 200 {
-                all.remove(0);
+        let mut reader = BufReader::new(from);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                        buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&buf).into_owned();
+                    let _ = to.send(line.clone());
+                    let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if all.len() == 200 {
+                        all.remove(0);
+                    }
+                    all.push(line);
+                }
             }
-            all.push(line);
         }
     }
 
@@ -1304,6 +1315,19 @@ mod tests {
             "c_2 ok=false stale_target\nerror: no visible window of an app named \"x\"; start it \
              first. "
         );
+    }
+
+    #[tokio::test]
+    async fn output_collect_continues_past_non_utf8_bytes() {
+        let output = Output::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let raw: &[u8] = b"before \xff\xfe invalid\r\ncomputer-link: brain ready\n";
+        output.clone().collect(raw, tx).await;
+        let first = rx.recv().await.unwrap();
+        let second = rx.recv().await.unwrap();
+        assert!(first.starts_with("before ") && first.ends_with(" invalid"));
+        assert_eq!(second, BRAIN_READY);
+        assert!(output.all().contains(BRAIN_READY));
     }
 
     #[tokio::test]

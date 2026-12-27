@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn CFDictionaryGetTypeID() -> usize;
     fn CFArrayGetCount(array: CFRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFRef, index: isize) -> CFRef;
+    fn CFArrayGetTypeID() -> usize;
     fn CFGetTypeID(object: CFRef) -> usize;
     fn CFRelease(object: CFRef);
 }
@@ -50,7 +51,7 @@ unsafe extern "C" {
 #[link(name = "IOKit", kind = "framework")]
 unsafe extern "C" {
     fn IOHIDEventSystemClientCreate(alloc: CFRef) -> CFRef;
-    fn IOHIDEventSystemClientSetMatching(client: CFRef, matching: CFRef) -> i32;
+    fn IOHIDEventSystemClientSetMatching(client: CFRef, matching: CFRef);
     fn IOHIDEventSystemClientCopyServices(client: CFRef) -> CFRef;
     fn IOHIDServiceClientCopyProperty(service: CFRef, key: CFRef) -> CFRef;
     fn IOHIDServiceClientCopyEvent(service: CFRef, kind: i64, options: i32, time: i64) -> CFRef;
@@ -125,13 +126,17 @@ impl Drop for Owned {
 }
 
 /// # Safety
-/// `text` must be null or a CFString.
+/// `text` must be null or a valid Core Foundation object.
 unsafe fn rust_string(text: CFRef) -> Option<String> {
     if text.is_null() {
         return None;
     }
+    // SAFETY: `text` is a non-null CFTypeRef; verify its type ID before reading.
+    if unsafe { CFGetTypeID(text) != CFStringGetTypeID() } {
+        return None;
+    }
     let mut buffer = [0u8; 128];
-    // SAFETY: `buffer` is writable for its length.
+    // SAFETY: `text` is a CFString and `buffer` is writable for its length.
     let ok = unsafe {
         CFStringGetCString(
             text,
@@ -455,10 +460,12 @@ impl Clock {
                 &mut subscribed,
                 0,
                 null(),
-            ))?;
+            ));
+            let subscribed = Owned::new(subscribed);
+            let (subscription, channels) = (subscription?, subscribed?);
             Some(Self {
                 subscription,
-                channels: Owned::new(subscribed)?,
+                channels,
                 last: None,
                 efficiency,
                 performance,
@@ -482,9 +489,12 @@ impl Clock {
                 .and_then(|last| Owned::new(IOReportCreateSamplesDelta(last.0, now.0, null())));
             self.last = Some(now);
             let delta = delta?;
+            if CFGetTypeID(delta.0) != CFDictionaryGetTypeID() {
+                return None;
+            }
             let key = Owned::string("IOReportChannels")?;
             let list = CFDictionaryGetValue(delta.0, key.0);
-            if list.is_null() {
+            if list.is_null() || CFGetTypeID(list) != CFArrayGetTypeID() {
                 return None;
             }
             let mut cores = Vec::new();
@@ -540,6 +550,9 @@ impl Smc {
         // consumes the dictionary, and the service is released once.
         unsafe {
             let matching = IOServiceMatching(c"AppleSMC".as_ptr());
+            if matching.is_null() {
+                return None;
+            }
             let service = IOServiceGetMatchingService(0, matching);
             if service == 0 {
                 return None;
@@ -755,7 +768,7 @@ impl Smc {
     }
 
     pub(crate) fn set_fan(&self, index: u8, target: crate::proto::FanTarget) -> anyhow::Result<()> {
-        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 8.0) as u8;
+        let count = self.value("FNum").unwrap_or(0.0).clamp(0.0, 16.0) as u8;
         if index >= count {
             anyhow::bail!("Fan {} was not found on this Mac.", index + 1);
         }

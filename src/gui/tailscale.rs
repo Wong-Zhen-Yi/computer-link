@@ -621,10 +621,13 @@ async fn run_login_direct() -> Result<Option<String>> {
     #[cfg(target_os = "macos")]
     command.env("TAILSCALE_BE_CLI", "1");
     command.arg("login");
-    collect_login_url(command).await
+    collect_login_url(command, LOGIN_WAIT).await
 }
 
-async fn collect_login_url(mut command: tokio::process::Command) -> Result<Option<String>> {
+async fn collect_login_url(
+    mut command: tokio::process::Command,
+    wait: Duration,
+) -> Result<Option<String>> {
     use tokio::io::AsyncReadExt;
 
     #[cfg(target_os = "macos")]
@@ -656,7 +659,7 @@ async fn collect_login_url(mut command: tokio::process::Command) -> Result<Optio
             let (_, _, status) = tokio::join!(read_out, read_err, status);
             (status, out, err)
         };
-        tokio::time::timeout(LOGIN_WAIT, read_all).await
+        tokio::time::timeout(wait, read_all).await
     };
     match outcome {
         Ok((Ok(status), out, err)) => {
@@ -738,7 +741,7 @@ async fn run_login_with_sudo() -> Result<Option<String>> {
         .arg("login")
         .env("SUDO_ASKPASS", &script);
     ensure_askpass_display(&mut command);
-    let result = collect_login_url(command).await;
+    let result = collect_login_url(command, Duration::from_secs(60)).await;
     drop(script);
     result
 }

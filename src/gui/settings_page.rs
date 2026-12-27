@@ -687,14 +687,21 @@ impl Gui {
                         "Connect over",
                         &[
                             (
-                                Route::Tailscale,
-                                "Tailscale",
-                                "Connect over your Tailscale network from anywhere",
+                                Route::Auto,
+                                "Auto",
+                                "Prefer local Wi-Fi/Ethernet when on the same network, otherwise \
+                                 use Tailscale",
                             ),
                             (
-                                Route::LocalWifi,
-                                "Local Wi-Fi",
-                                "Connect directly over the local network when paired",
+                                Route::Lan,
+                                "LAN only",
+                                "Connect only over local Wi-Fi/Ethernet. Fails instead of using \
+                                 Tailscale",
+                            ),
+                            (
+                                Route::Tailscale,
+                                "Tailscale only",
+                                "Connect over your Tailscale network from anywhere",
                             ),
                         ],
                     );
@@ -1087,11 +1094,11 @@ impl Gui {
                     }
                 });
 
-                if open_setup {
-                    self.open_setup(ui.ctx());
-                }
                 if uninstall {
                     self.setup_uninstall();
+                }
+                if open_setup {
+                    self.open_setup(ui.ctx());
                 }
                 if restart {
                     self.restart_app();
@@ -1100,7 +1107,7 @@ impl Gui {
         );
     }
 
-    fn has_open_modal(&self) -> bool {
+    pub(super) fn has_open_modal(&self) -> bool {
         if self.updates_dialog_open() {
             return true;
         }
@@ -1109,7 +1116,7 @@ impl Gui {
         #[cfg(not(any(target_os = "linux", windows)))]
         let internet_sharing = false;
 
-        self.setup.is_open()
+        self.show_setup
             || self.tailscale.is_open()
             || internet_sharing
             || self.power_dialog.is_some()
@@ -1342,5 +1349,12 @@ mod tests {
         );
         output.textures_delta.clear();
         assert!(!app.settings_open);
+
+        // Opening and closing Setup should not keep has_open_modal stuck true.
+        app.settings_open = true;
+        app.show_setup = true;
+        assert!(app.has_open_modal());
+        app.show_setup = false;
+        assert!(!app.has_open_modal());
     }
 }

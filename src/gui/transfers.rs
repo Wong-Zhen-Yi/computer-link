@@ -141,11 +141,39 @@ impl TransferSelection {
     /// it in the selection so it travels through the normal file-send path.
     pub(super) fn add_text(&mut self, text: &str) -> Result<PathBuf> {
         self.next_text_id += 1;
-        let dir = std::env::temp_dir().join("computer-link-send");
+        let dir = crate::settings::data_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("computer-link-send"))
+            .join("pasted-text");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .with_context(|| format!("create temp folder {}", dir.display()))?;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("create temp folder {}", dir.display()))?;
         let name = format!("pasted-text-{}.txt", self.next_text_id);
         let path = dir.join(format!("{}-{name}", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)
+                .with_context(|| format!("write pasted text to {}", path.display()))?;
+            file.write_all(text.as_bytes())
+                .with_context(|| format!("write pasted text to {}", path.display()))?;
+        }
+        #[cfg(not(unix))]
         std::fs::write(&path, text.as_bytes())
             .with_context(|| format!("write pasted text to {}", path.display()))?;
         self.items.push(SelectedItem {
@@ -1070,7 +1098,7 @@ impl Gui {
                 .unwrap()
                 .devices
                 .iter()
-                .find(|d| d.node.host_name.eq_ignore_ascii_case(&target))
+                .find(|d| d.node.matches_name(&target))
                 .cloned()
         };
         let wakeable = !reachable

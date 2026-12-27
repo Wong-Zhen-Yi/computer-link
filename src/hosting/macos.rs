@@ -257,18 +257,18 @@ pub fn stop_power_agent_blocking() -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
+    anyhow::bail!("previous phone power service did not exit in time")
 }
 
 async fn uninstall_power_agent() -> Result<()> {
     let plist = power_plist_path()?;
+    let _ = request(&socket_dir()?.join("phone-power.sock"), OP_STOP).await;
     launchctl_bootout(POWER_LABEL, &plist);
     match fs::remove_file(&plist) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let _ = request(&socket_dir()?.join("phone-power.sock"), OP_STOP).await?;
     Ok(())
 }
 
@@ -401,7 +401,16 @@ pub async fn install() -> Result<()> {
         let log = data_dir()?.join("host.log");
         let expected = launch_agent_plist(HOST_LABEL, &exe, &["background-host", "--login"], &log)?;
         if fs::read_to_string(&plist).ok().as_deref() != Some(expected.as_str()) {
-            register(&exe)?;
+            if status().await?.active() {
+                // Keep any active desktop session alive (`--keep-host`); the
+                // updated plist takes effect on the next host restart or login.
+                atomic_write(&plist, |file| {
+                    std::io::Write::write_all(file, expected.as_bytes())?;
+                    Ok(())
+                })?;
+            } else {
+                register(&exe)?;
+            }
         }
         launch(&exe, true).await?;
     }
@@ -440,11 +449,16 @@ pub async fn set_autostart(enabled: bool) -> Result<()> {
             })?;
             exe
         };
-        register(&exe)?;
         Settings::update(|settings| {
             settings.autostart = true;
             Ok(())
         })?;
+        match fs::remove_file(lock_dir()?.join("stop")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        register(&exe)?;
         start().await?;
     } else {
         Settings::update(|settings| {

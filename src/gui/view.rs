@@ -495,7 +495,26 @@ impl Gui {
             self.show_sync_dialog(&ctx, me);
         }
         self.remote_folder_picker_window(&ctx);
-        if !self.settings_open && self.two_pane.is_none() && !self.is_transfers_tab_active() {
+        let drop_target = self.selection.device.clone();
+        let drop_manual = self.manual_target && !drop_target.is_empty();
+        let drop_local = self.this_computer_selected();
+        let drop_device = net
+            .devices
+            .iter()
+            .find(|d| !drop_manual && d.node.short_name() == drop_target);
+        let drop_state = drop_device.map(|d| d.state(self.remote_port, net.probe_port));
+        let can_share_drop = !drop_target.is_empty()
+            && !drop_local
+            && (drop_manual
+                || (net.probe_port == Some(self.remote_port)
+                    && matches!(drop_state, Some(AppState::Ready | AppState::Busy))));
+        if !self.settings_open
+            && self.two_pane.is_none()
+            && !self.is_transfers_tab_active()
+            && !self.terminal.open
+            && !self.has_open_modal()
+            && can_share_drop
+        {
             self.take_dropped_files(&ctx);
             if self.two_pane.is_none() {
                 self.paint_os_drop_overlay(&ctx);
@@ -701,19 +720,9 @@ impl Gui {
                     .inner_margin(Margin::symmetric(10, 3)),
             )
             .show(ui, |ui| {
-                if self.show_log {
-                    egui::ScrollArea::vertical()
-                        .id_salt("log")
-                        .max_height(160.0)
-                        .auto_shrink([false, true])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for line in self.log.lock().unwrap().iter() {
-                                ui.label(RichText::new(line).monospace().color(theme::MUTED));
-                            }
-                        });
-                    widgets::rule(ui);
-                }
+                // Keep the toggle row above the expandable log drawer so
+                // expanding the log never clips the Activity button or Debug
+                // logs checkbox off the bottom of the window.
                 let width = ui.available_width();
                 ui.allocate_ui_with_layout(
                     vec2(width, 26.0),
@@ -776,6 +785,19 @@ impl Gui {
                         });
                     },
                 );
+                if self.show_log {
+                    widgets::rule(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt("log")
+                        .max_height(160.0)
+                        .auto_shrink([false, true])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in self.log.lock().unwrap().iter() {
+                                ui.label(RichText::new(line).monospace().color(theme::MUTED));
+                            }
+                        });
+                }
             });
     }
 
@@ -790,8 +812,13 @@ impl Gui {
         }
         let target = self.selection.device.clone();
         let dest = self.send_folder_for(&target).map(str::to_owned);
-        self.open_two_pane(ctx, target.clone());
-        self.send_paths_to_replace(ctx, target.clone(), target, paths, dest);
+        let on_transfers = self.screen_mode_for(&target) == screen::ScreenMode::Transfers;
+        if !on_transfers {
+            self.open_two_pane(ctx, target.clone());
+        }
+        // Keep existing files with numbered copies; only explicit two-pane
+        // drops replace files in a browsed remote folder.
+        self.send_paths(ctx, target.clone(), target, paths, dest);
     }
 
     fn paint_os_drop_overlay(&self, ctx: &egui::Context) {
@@ -1352,6 +1379,16 @@ impl Gui {
                 theme::regular(11.5),
                 theme::AMBER,
                 width - drawn.width(),
+            )
+        } else if node.is_self {
+            widgets::text(
+                painter,
+                detail_pos,
+                Align2::LEFT_CENTER,
+                os,
+                theme::regular(11.5),
+                theme::FAINT,
+                width,
             )
         } else if node.online {
             let drawn = widgets::text(
@@ -2307,9 +2344,6 @@ impl Gui {
                     }
                     self.picture_controls(ui);
                     let show_local_wifi = !local && !manual && !target.is_empty();
-                    keep_together(ui, if show_local_wifi { 460.0 } else { 310.0 });
-                    ui.label(RichText::new("Connect over").color(theme::MUTED))
-                        .on_hover_text("Shared with this device, which uses it to connect back");
                     let route = self.route;
                     let tailscale_ready = device.is_some_and(|d| {
                         d.node.online
@@ -2369,6 +2403,15 @@ impl Gui {
                         disabled_hint: "",
                         badge: None,
                     });
+                    let route_label_w =
+                        widgets::text_width(ui, "Connect over", theme::regular(13.0)).ceil();
+                    let route_group_w = route_label_w
+                        + widgets::segmented_options_width(ui, &route_options)
+                        + ui.spacing().item_spacing.x * 3.0
+                        + 20.0;
+                    keep_together(ui, route_group_w);
+                    ui.label(RichText::new("Connect over").color(theme::MUTED))
+                        .on_hover_text("Shared with this device, which uses it to connect back");
                     widgets::segmented_options(ui, &mut self.route, "Connect over", &route_options);
                     if self.route != route {
                         if self.route == Route::LocalWifi {
@@ -2821,7 +2864,9 @@ fn device_summary(
                             if let Some(ip) = d.node.ipv4() {
                                 ui.label(muted(ip.to_string()).monospace());
                             }
-                            if d.node.online {
+                            if d.node.is_self {
+                                ui.label(muted("This computer".to_owned()));
+                            } else if d.node.online {
                                 let (path, color) = path_label(&d.node.path());
                                 let color = if color == theme::AMBER {
                                     color
@@ -4012,6 +4057,168 @@ mod tests {
         assert!(
             wide.iter().any(|t| t == "Debug logs for new sessions"),
             "wide texts: {wide:?}"
+        );
+    }
+
+    #[test]
+    fn activity_bar_keeps_toggle_visible_when_log_expanded() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.show_log = true;
+        {
+            let mut log = app.log.lock().unwrap();
+            for i in 0..40 {
+                log.push_back(format!("line {i}: session output sample"));
+            }
+        }
+        let viewport = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200.0, 600.0));
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| app.activity_bar(ui),
+            );
+            output.textures_delta.clear();
+        }
+        let activity_pos = output.shapes.iter().find_map(|c| {
+            if let egui::Shape::Text(t) = &c.shape
+                && t.galley.job.text == "Activity"
+            {
+                Some((t.pos, c.clip_rect))
+            } else {
+                None
+            }
+        });
+        let (pos, clip) = activity_pos.expect("Activity toggle should be rendered");
+        assert!(
+            pos.y >= clip.top() - 1.0 && pos.y + 10.0 <= viewport.bottom(),
+            "Activity button pos={pos:?} clip={clip:?} fell outside viewport={viewport:?}"
+        );
+    }
+
+    #[test]
+    fn device_summary_does_not_show_relay_for_this_computer() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let device = Device {
+            node: Node {
+                host_name: "room-pc".into(),
+                online: true,
+                is_self: true,
+                relay: "sin".into(),
+                tailscale_ips: vec!["100.84.147.92".parse().unwrap()],
+                os: "windows".into(),
+                ..Node::default()
+            },
+            app: AppState::Ready,
+            lan: None,
+            commit: Some("d08c17c".into()),
+            can_update: false,
+            displays: crate::proto::HostDisplays::default(),
+            choose_monitor: true,
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 80.0))),
+                ..Default::default()
+            },
+            |ui| {
+                device_summary(
+                    ui,
+                    "room-pc",
+                    false,
+                    Some(&device),
+                    Some(&AppState::Ready),
+                    true,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("Relay")),
+            "local device should not display Relay: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "This computer"),
+            "local device summary should say This computer: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn connect_over_label_stays_beside_route_buttons() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        let peer = Node {
+            host_name: "wong2014-ms-7d14".into(),
+            online: true,
+            cur_addr: "10.77.0.1:41641".into(),
+            tailscale_ips: vec!["100.86.235.83".parse().unwrap()],
+            os: "linux".into(),
+            ..Node::default()
+        };
+        let device = Device {
+            node: peer,
+            app: AppState::Ready,
+            lan: None,
+            commit: Some("d08c17c".into()),
+            can_update: false,
+            displays: crate::proto::HostDisplays::default(),
+            choose_monitor: true,
+        };
+        app.selection.device = "wong2014-ms-7d14".into();
+        // Width matching the middle workspace column in a 1920px maximized window
+        // where "Connect over" previously stayed stranded on the first row.
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 260.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.connection_card(
+                        ui,
+                        Some(&device),
+                        Some(&AppState::Ready),
+                        None,
+                        true,
+                        true,
+                        None,
+                        false,
+                    );
+                },
+            );
+            output.textures_delta.clear();
+        }
+        let find_y = |label: &str| {
+            output.shapes.iter().find_map(|c| {
+                if let egui::Shape::Text(t) = &c.shape
+                    && t.galley.job.text == label
+                {
+                    Some(t.pos.y)
+                } else {
+                    None
+                }
+            })
+        };
+        let label_y = find_y("Connect over").expect("Connect over label");
+        let option_y = find_y("Local Wi-Fi (no Tailscale)").expect("Local Wi-Fi option");
+        assert!(
+            (label_y - option_y).abs() < 12.0,
+            "Connect over label (y={label_y}) should stay on the same row as its route buttons (y={option_y})"
         );
     }
 
