@@ -2865,7 +2865,7 @@ def add_common_sync_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--wait", type=int, default=None, help="Seconds to wait on lock (default: 300 for run, 7200 for submit)")
     p.add_argument("--timeout", type=int, default=None, help="Max execution time in seconds before terminating the process tree")
     p.add_argument("--lock", default="auto", choices=["auto", "gpu", "cpu", "none"], help="Lock lane on room-pc")
-    p.add_argument("--gpu-slots", type=int, default=1, choices=[1, 2], help="Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free (default: 1)")
+    p.add_argument("--gpu-slots", type=int, default=1, choices=[1, 2], help="A worker runs a second heavy job beside the first whenever both fit. 2 also allows that on a card whose memory cannot be measured, and sends 2 chunks of a GPU map at once (default: 1)")
     p.add_argument("--whole-gpu", action="store_true", help="Reserve the entire GPU exclusively (blocks other GPU jobs while running)")
 
 

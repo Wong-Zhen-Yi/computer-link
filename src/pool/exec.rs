@@ -778,6 +778,7 @@ pub(super) async fn admit_local_job(
     let waiting = WaitingGuard::register(&ticket)?;
 
     loop {
+        let mut retry = Duration::from_millis(200);
         participation::check(generation)?;
         if cancel_file.is_some_and(Path::exists) {
             bail!("canceled while waiting for local load guard admission");
@@ -814,7 +815,9 @@ pub(super) async fn admit_local_job(
                 Err(why) if Instant::now() >= deadline => {
                     bail!("local load guard refused `{job_id}`: {why}");
                 }
-                Err(_) => {}
+                // A slot was free but the job does not fit yet. Each try reads
+                // every process, so don't take that from the job that is running.
+                Err(_) => retry = Duration::from_secs(1),
             }
         } else if Instant::now() >= deadline {
             bail!(
@@ -822,7 +825,7 @@ pub(super) async fn admit_local_job(
                 lane.name()
             );
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(retry).await;
     }
 }
 
@@ -1028,6 +1031,8 @@ fn local_lane_busy(node: &super::NodeStatus, mode: LockMode, res: &JobResources)
     let slots = guard::GuardPolicy::for_machine(node.ram_total_mib).max_heavy_jobs;
     match LocalLane::for_job(mode, res, slots) {
         LocalLane::Cpu => node.cpu_busy,
+        // The second slot is free while nothing holds heavy-1.lock.
+        LocalLane::Gpu if !res.whole_gpu => node.busy && node.cpu_busy,
         LocalLane::Unlocked => false,
         _ => node.busy,
     }

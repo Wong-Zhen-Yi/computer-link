@@ -2036,21 +2036,39 @@ guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
 installs as `~/.local/bin/render-worker.py` there.
 
 - **Local scheduling.** Native foreground, detached and map jobs use one shared
-  `heavy.lock` on machines with at most 18 GiB RAM, unknown capacity or macOS.
-  A nonempty `ASSET_GALLERY_LOCK` also selects a shared lock. Larger Windows
-  and Linux machines have one CPU and one GPU lane. Auto selects GPU for a
-  VRAM reservation or whole-GPU request. An explicit CPU job can reserve VRAM,
-  but a whole-GPU request always takes the GPU lane when locks are enabled.
-  Native waiters in the same lane sort by descending priority, arrival time
-  and run ID. Cancellation, participation and the original deadline apply
-  throughout the wait.
-- **Shared worker slots.** A native GPU job holds both `gpu.lock` and the
-  Python worker's primary `heavy.lock`. A native CPU job holds `cpu.lock`
-  and occupies the worker's second slot, `heavy-1.lock`. A whole-GPU job
-  also claims that second slot. Only a CPU job without VRAM and an exclusive
-  native capture may share that lock with each other. Older Python workers
+  `heavy.lock` on macOS and with a nonempty `ASSET_GALLERY_LOCK`. Windows and
+  Linux machines have one CPU and one GPU lane and two heavy slots, whatever
+  their memory. The size of the machine used to decide this: a 16 GB worker
+  ran one job at a time, and on 2026-12-28 its jobs waited 4630 s in the queue
+  for 2896 s of work, and up to 23 minutes for a 47 s render, while 11 GB of
+  RAM and VRAM were free. What the jobs reserve decides now (see
+  Reservations). Auto selects GPU for a VRAM reservation or whole-GPU
+  request. An explicit CPU job can reserve VRAM, but a whole-GPU request
+  always takes the GPU lane when locks are enabled. Native waiters in the
+  same lane sort by descending priority, arrival time and run ID.
+  Cancellation, participation and the original deadline apply throughout the
+  wait.
+- **Shared worker slots.** The two slots are the Python worker's `heavy.lock`
+  and `heavy-1.lock`. A native GPU job holds `gpu.lock` and `heavy.lock`, or
+  `heavy-1.lock` alone when the first slot is taken. A native CPU job holds
+  `cpu.lock` and occupies the second slot. A whole-GPU job also claims the
+  second slot. Only a CPU job without VRAM and an exclusive native capture
+  may share that lock with each other. So two GPU jobs, or a GPU job and a
+  CPU job, run at once, and a third heavy job waits. Older Python workers
   require an exclusive lock on each slot they use. No attempt retains a
   partial set of locks while it waits.
+- **Second slot.** A second native GPU job starts only when admission finds
+  room for its reservations, and never on a card whose memory cannot be
+  measured while another job reserves VRAM. The Python worker has no
+  reservation accounting, so it asks each time the second slot looks free
+  (`second_heavy_slot_fits`, at most every 2 s): 8 GiB of RAM free, the job
+  in the first slot has published what it reserves, the card has the job's
+  `reserved_vram_mib` free (at least 4200 MiB), and the card's total minus
+  every running job's reservation still covers it. A card that cannot be
+  measured is shared only by a job that asks with `gpu_slots: 2`. A job that
+  reserves no VRAM skips the card checks. A job refused after it got a slot
+  retries once a second instead of five times, because each try reads every
+  process.
 - **Reservations.** A job queued for a lane consumes no RAM, VRAM or GPU
   exclusivity. Under `pool-launch.lock`, native admission reads current
   reservations and available RAM, honors the monitor's pressure hold, and

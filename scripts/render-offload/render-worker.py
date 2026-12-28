@@ -76,6 +76,7 @@ LOCK_PATH = Path(os.environ.get("ASSET_GALLERY_LOCK") or (ALTERRA_DIR / "heavy.l
 HEAVY_SLOT1_PATH = LOCK_PATH.with_name("heavy-1.lock")
 GPU_PARALLEL_MIN_VRAM_MIB = 4200
 GPU_PARALLEL_MIN_RAM_MIB = 8192
+SLOT_FITS_EVERY_S = 2.0
 CPU_LOCK_PATH = LOCK_PATH.with_name("cpu-light.lock")
 CPU_LIGHT_SLOTS = 2
 CPU_LIGHT_MIN_RAM_FOR_PARALLEL_MIB = 8192
@@ -406,16 +407,28 @@ def probe_lock_busy(lock_path: Path) -> bool:
                 return True
 
 
-def heavy_slot_lock_paths(*, requested_slots: int = 1, env: dict[str, str] | None = None, ram_free_mib: int | None = None) -> list[Path]:
-    if requested_slots < 2:
-        return [LOCK_PATH]
-    if ram_free_mib is not None and ram_free_mib < GPU_PARALLEL_MIN_RAM_MIB:
-        return [LOCK_PATH]
-    gpu = gpu_info(env) if env is not None else gpu_info()
-    vram_free = (gpu or {}).get("vram_free_mib")
-    if vram_free is not None and vram_free < GPU_PARALLEL_MIN_VRAM_MIB:
-        return [LOCK_PATH]
-    return [LOCK_PATH, HEAVY_SLOT1_PATH]
+def second_heavy_slot_fits(reserve_vram_mib: int, asked: bool, env: dict[str, str]) -> bool:
+    """Whether a job may start in heavy-1.lock beside the job in heavy.lock.
+
+    Asked each time the slot looks free, not once when the job is queued, so a
+    job that arrived while the computer was full still uses the slot later.
+    """
+    _, ram_free = memory_info_mib()
+    if ram_free is not None and ram_free < GPU_PARALLEL_MIN_RAM_MIB:
+        return False
+    active = read_active_jobs(clean_stale=False)
+    if probe_lock_busy(LOCK_PATH) and not any(str(j.get("lane") or "") in ("heavy", "gpu") for j in active):
+        # The other job has not said what it reserves yet, or is not a pool job.
+        return False
+    if reserve_vram_mib <= 0:
+        return True
+    gpu = gpu_info(env) or {}
+    free, total = gpu.get("vram_free_mib"), gpu.get("vram_total_mib")
+    if free is None or total is None:
+        # A card that cannot be measured is shared only by a job that asked for it.
+        return asked
+    reserved = sum(int(j.get("reserved_vram_mib") or 0) for j in active)
+    return free >= max(GPU_PARALLEL_MIN_VRAM_MIB, reserve_vram_mib) and total - reserved >= reserve_vram_mib
 
 
 def cpu_slot_lock_paths(*, ram_free_mib: int | None = None) -> list[Path]:
@@ -509,12 +522,14 @@ def acquire_any_lock(
     queued_ms: int | None = None,
     priority: int = 50,
     fifo_lane: str | None = None,
+    slot_fits: dict[Path, object] | None = None,
 ):
     for lp in lock_paths:
         lp.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0, wait_sec)
     announced = False
     free_since: dict[Path, float] = {}
+    refused_at: dict[Path, float] = {}
     while True:
         if generation is not None:
             require_pool(generation)
@@ -522,6 +537,13 @@ def acquire_any_lock(
             raise KeyboardInterrupt("Canceled while waiting for lock")
         now = time.monotonic()
         for lp in lock_paths:
+            if slot_fits and lp in slot_fits:
+                # The check starts nvidia-smi: only for a free slot, and not again for 2 s.
+                if probe_lock_busy(lp) or now - refused_at.get(lp, -SLOT_FITS_EVERY_S) < SLOT_FITS_EVERY_S:
+                    continue
+                if not slot_fits[lp]():
+                    refused_at[lp] = now
+                    continue
             if fifo_lane and run_id and queued_ms is not None:
                 if has_older_lane_waiter(fifo_lane, lp.name, run_id, priority, queued_ms):
                     if not probe_lock_busy(lp):
@@ -907,10 +929,9 @@ def inject_blender_gpu(resolved: list[str], env: dict[str, str], work_dir: Path,
 
 
 def single_heavy_slot() -> bool:
-    if sys.platform == "darwin" or os.environ.get("ASSET_GALLERY_LOCK", "").strip():
-        return True
-    total, _ = memory_info_mib()
-    return total is None or total <= 18432
+    # Not decided by the size of the computer: what the jobs reserve and what is
+    # free decide whether a second one starts (second_heavy_slot_fits).
+    return sys.platform == "darwin" or bool(os.environ.get("ASSET_GALLERY_LOCK", "").strip())
 
 
 def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
@@ -1434,7 +1455,9 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     priority = int(spec.get("priority", 50))
     owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
     whole_gpu = bool(spec.get("whole_gpu", False))
-    req_gpu_slots = 1 if whole_gpu or single_heavy_slot() else max(1, min(2, int(spec.get("gpu_slots", 1))))
+    # Any heavy job may use the second slot when it fits. `gpu_slots: 2` only
+    # still matters for a card whose memory cannot be measured.
+    req_gpu_slots = 1 if whole_gpu or single_heavy_slot() else 2
     timeout_secs_raw = spec.get("timeout_secs")
     timeout_secs = float(timeout_secs_raw) if timeout_secs_raw is not None and float(timeout_secs_raw) > 0 else None
     queued_ms = int(time.time() * 1000)
@@ -1534,12 +1557,9 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS", "RAYON_NUM_THREADS"):
                     env.setdefault(var, per_slot_threads)
         elif target_lock == LOCK_PATH:
-            _, cur_ram_free = memory_info_mib()
-            gpu_slot_paths = heavy_slot_lock_paths(
-                requested_slots=req_gpu_slots,
-                env=env,
-                ram_free_mib=cur_ram_free,
-            )
+            gpu_slot_paths = [LOCK_PATH, HEAVY_SLOT1_PATH][:req_gpu_slots]
+            reserve_vram = int(spec.get("reserved_vram_mib", 3500))
+            asked = int(spec.get("gpu_slots", 1)) >= 2
             state["lane_slots"] = [lp.name for lp in gpu_slot_paths]
             state["waiting_for_lane"] = True
             write_json_atomic(state_file, state)
@@ -1554,6 +1574,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 queued_ms=queued_ms,
                 priority=priority,
                 fifo_lane="heavy",
+                slot_fits={HEAVY_SLOT1_PATH: lambda: second_heavy_slot_fits(reserve_vram, asked, env)},
             )
             lane = acquired_lp.stem
             if whole_gpu and HEAVY_SLOT1_PATH != LOCK_PATH:

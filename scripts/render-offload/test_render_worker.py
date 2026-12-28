@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -279,8 +280,7 @@ class NativeAdmissionTest(WorkerTestCase):
         self.attempt("--lock", "gpu", "--whole-gpu")
 
     def test_native_overlap_and_worker_locks(self):
-        total, _ = self.w.memory_info_mib()
-        split = self.w.sys.platform != "darwin" and total is not None and total > 18432
+        split = self.w.sys.platform != "darwin"
         release = self.home / "release"
         body = f"""from pathlib import Path
 import time
@@ -348,15 +348,86 @@ class MacWorkerTest(WorkerTestCase):
             self.assertEqual(self.w.choose_lock_path({"lock_mode": "cpu"}, "ffmpeg"),
                              self.w.choose_lock_path({}, "blender"))
         for system in ("linux", "win32"):
+            # Also on a 16 GB computer: its size does not put every job in one lane.
             with mock.patch.object(self.w.sys, "platform", system), \
-                 mock.patch.object(self.w, "memory_info_mib", return_value=(32768, 16000)) as memory:
+                 mock.patch.object(self.w, "memory_info_mib", return_value=(16384, 12000)):
                 cpu = {"lock_mode": "cpu"}
                 self.assertNotEqual(self.w.choose_lock_path(cpu, "ffmpeg"), self.w.choose_lock_path({}, "blender"))
                 self.assertEqual(self.w.choose_lock_path(dict(cpu, whole_gpu=True), "test"), self.w.LOCK_PATH)
                 self.assertEqual(self.w.choose_lock_path(dict(cpu, reserved_vram_mib=64), "test"),
                                  self.w.HEAVY_SLOT1_PATH)
-                memory.return_value = (16384, 12000)
-                self.assertEqual(self.w.choose_lock_path(cpu, "ffmpeg"), self.w.choose_lock_path({}, "blender"))
+
+
+class SecondSlotTest(WorkerTestCase):
+    """Two heavy jobs run together when both fit. Otherwise the second one waits."""
+
+    RUNNING = {"lane": "heavy", "reserved_vram_mib": 3900}
+
+    def fits(self, reserve, *, asked=False, ram_free=11620, card=(11635, 12288), active=(RUNNING,)):
+        gpu = card and {"vram_free_mib": card[0], "vram_total_mib": card[1]}
+        with mock.patch.object(self.w, "memory_info_mib", return_value=(15908, ram_free)), \
+             mock.patch.object(self.w, "gpu_info", return_value=gpu), \
+             mock.patch.object(self.w, "read_active_jobs", return_value=list(active)):
+            return self.w.second_heavy_slot_fits(reserve, asked, {})
+
+    def test_second_job_starts_only_when_it_fits_beside_the_first(self):
+        first = self.w.acquire_lock(self.w.LOCK_PATH, 0)
+        self.addCleanup(self.w.release_lock, first)
+        # The 16 GB worker with a 12 GB card, then an 8 GB card.
+        self.assertTrue(self.fits(3900))
+        self.assertTrue(self.fits(3900, card=(4300, 8151)))
+        self.assertFalse(self.fits(4500, card=(4300, 8151)))
+        self.assertFalse(self.fits(3900, card=(3000, 12288)))
+        self.assertFalse(self.fits(3900, ram_free=6000))
+        # A card that cannot be measured is shared only on request.
+        self.assertFalse(self.fits(3900, card=None))
+        self.assertTrue(self.fits(3900, card=None, asked=True))
+        # A build needs no card, but must know what the other job reserves.
+        self.assertTrue(self.fits(0, card=None))
+        self.assertFalse(self.fits(0, active=()))
+
+    def test_waiter_takes_the_second_slot_when_allowed_and_keeps_waiting_when_not(self):
+        first = self.w.acquire_lock(self.w.LOCK_PATH, 0)
+        self.addCleanup(self.w.release_lock, first)
+        slots = [self.w.LOCK_PATH, self.w.HEAVY_SLOT1_PATH]
+        with self.assertRaisesRegex(SystemExit, "Worker busy"):
+            self.w.acquire_any_lock(slots, 0, slot_fits={self.w.HEAVY_SLOT1_PATH: lambda: False})
+        held, slot = self.w.acquire_any_lock(slots, 0, slot_fits={self.w.HEAVY_SLOT1_PATH: lambda: True})
+        self.addCleanup(self.w.release_lock, held)
+        self.assertEqual(slot, self.w.HEAVY_SLOT1_PATH)
+
+    def test_two_renders_overlap_on_a_small_computer(self):
+        specs = []
+        for name in ("one", "two"):
+            path = self.home / "cl-renders" / name / "spec.json"
+            self.w.write_json_atomic(path, {
+                "argv": [self.w.sys.executable, "-c", """from pathlib import Path
+import time
+Path('started').touch()
+other = Path('..') / ('two' if Path.cwd().name == 'one' else 'one') / 'started'
+for _ in range(200):
+    if other.exists(): break
+    time.sleep(0.05)
+else:
+    raise SystemExit('the other render never ran beside this one')
+"""],
+                "run_id": name, "out_subdir": f"runs/{name}/out", "kind": "render", "lock_mode": "gpu",
+                "min_free_mib": 0, "min_disk_mib": 0, "reserved_vram_mib": 3900, "wait_lock": 20,
+            })
+            specs.append(path)
+        results = {}
+        with mock.patch.object(self.w.sys, "platform", "linux" if os.name != "nt" else "win32"), \
+             mock.patch.object(self.w, "memory_info_mib", return_value=(15908, 11620)), \
+             mock.patch.object(self.w, "gpu_info", return_value={"vram_free_mib": 11635, "vram_total_mib": 12288}):
+            threads = [threading.Thread(target=lambda p=p: results.update({p.parent.name: self.w.cmd_exec(p, quiet_stdout=True)}))
+                       for p in specs]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+        self.assertEqual(results, {"one": 0, "two": 0})
+        lanes = {json.loads((self.runs / f"{n}.json").read_text())["lane"] for n in ("one", "two")}
+        self.assertEqual(lanes, {"heavy", "heavy-1"})
 
 
 class SettledIndexTest(WorkerTestCase):

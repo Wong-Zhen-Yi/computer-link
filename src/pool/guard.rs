@@ -59,10 +59,14 @@ pub struct GuardPolicy {
 
 impl GuardPolicy {
     /// Picks defaults appropriate for this machine's total RAM:
-    /// - Up to 18 GiB (e.g. 16 GB no-swap Ubuntu): warn < 3 GB, act < 1.5 GB,
-    ///   keep 6 GB free for Unreal, max 1 heavy job.
-    /// - Over 18 GiB (e.g. 32 GB Room-PC): warn < 4 GB, act < 2.5 GB,
-    ///   max 2 heavy jobs (or 1 exclusive whole-GPU job like Unreal).
+    /// - Up to 18 GiB (e.g. 16 GB Ubuntu): warn < 3 GB, act < 1.5 GB,
+    ///   keep 6 GB free for Unreal.
+    /// - Over 18 GiB (e.g. 32 GB Room-PC): warn < 4 GB, act < 2.5 GB.
+    ///
+    /// Both sizes have two heavy slots (or 1 exclusive whole-GPU job like
+    /// Unreal). What a job reserves decides whether the second one may start,
+    /// not the size of the machine: a small render must not wait for another
+    /// small render while most of the memory is free.
     pub fn for_machine(ram_total_mib: Option<u64>) -> Self {
         let mut policy = if ram_total_mib.unwrap_or(16_384) <= 18_432 {
             Self {
@@ -72,7 +76,7 @@ impl GuardPolicy {
                 resume_mib: 3584,
                 unreal_min_free_mib: 6144,
                 external_warn_mib: 2500,
-                max_heavy_jobs: 1,
+                max_heavy_jobs: 2,
             }
         } else {
             Self {
@@ -501,12 +505,14 @@ impl LocalLane {
     }
 
     /// Never wait with a partial set. render-worker.py owns heavy.lock and
-    /// optionally heavy-1.lock. Use those same slots even with older workers.
+    /// heavy-1.lock. Use those same slots even with older workers.
     /// A whole-GPU job and a CPU job without VRAM can share the *second*
-    /// lock with each other, but both exclude an exclusive Python render there.
+    /// lock with each other, but both exclude an exclusive render there.
+    /// A GPU job that finds the first slot taken runs in the second one, as
+    /// a Python render does. Admission decides whether both fit the card.
     pub(super) fn try_acquire(self, heavy: &Path, res: &JobResources) -> Result<Option<Vec<File>>> {
         let mut locks = Vec::new();
-        let mut take = |path: &Path, shared| -> Result<bool> {
+        let take = |locks: &mut Vec<File>, path: &Path, shared| -> Result<bool> {
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -533,16 +539,21 @@ impl LocalLane {
         let acquired = match self {
             Self::Unlocked => true,
             Self::Cpu => {
-                take(&heavy.with_file_name("cpu.lock"), false)?
-                    && take(&second, res.reserve_vram_mib == 0)?
+                take(&mut locks, &heavy.with_file_name("cpu.lock"), false)?
+                    && take(&mut locks, &second, res.reserve_vram_mib == 0)?
             }
             Self::Gpu => {
-                take(heavy, false)?
-                    && take(&heavy.with_file_name("gpu.lock"), false)?
-                    && (!res.whole_gpu || take(&second, true)?)
+                let first = take(&mut locks, heavy, false)?
+                    && take(&mut locks, &heavy.with_file_name("gpu.lock"), false)?
+                    && (!res.whole_gpu || take(&mut locks, &second, true)?);
+                first || {
+                    locks.clear();
+                    !res.whole_gpu && take(&mut locks, &second, false)?
+                }
             }
             Self::Heavy => {
-                take(heavy, false)? && (!res.whole_gpu || heavy == second || take(&second, false)?)
+                take(&mut locks, heavy, false)?
+                    && (!res.whole_gpu || heavy == second || take(&mut locks, &second, false)?)
             }
         };
         Ok(acquired.then_some(locks))
@@ -2053,13 +2064,21 @@ pub fn can_admit(snap: &GuardSnapshot, req: &JobResources, is_unreal: bool) -> R
                 snap.node
             ));
         }
-        if let Some(eff_vram) = snap.effective_vram_free_mib
-            && eff_vram < req.reserve_vram_mib
-        {
-            return Err(format!(
-                "{} effective free VRAM {} MiB < requested {} MiB",
-                snap.node, eff_vram, req.reserve_vram_mib
-            ));
+        match snap.effective_vram_free_mib {
+            Some(eff_vram) if eff_vram < req.reserve_vram_mib => {
+                return Err(format!(
+                    "{} effective free VRAM {} MiB < requested {} MiB",
+                    snap.node, eff_vram, req.reserve_vram_mib
+                ));
+            }
+            // Two jobs may share a card only when its memory can be measured.
+            None if snap.reserved_vram_mib > 0 => {
+                return Err(format!(
+                    "{} cannot measure VRAM, so GPU jobs run one at a time there",
+                    snap.node
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -2334,16 +2353,34 @@ mod tests {
         let acquire = |mode, res: &JobResources, split| {
             LocalLane::resolve(mode, res, split).try_acquire(&heavy, res)
         };
-        // Ubuntu, macOS and an explicit shared path serialize both types.
+        // A child that another test starts holds a copy of every open lock
+        // until it execs, so a lock released a moment ago can still look taken.
+        fn eventually<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<T> {
+            for _ in 0..400 {
+                if let Some(got) = attempt()? {
+                    return Ok(got);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            anyhow::bail!("the lock stayed taken")
+        }
+        let heavy_is_free = || Ok((!super::super::is_lock_file_busy(&heavy)).then_some(()));
+        // macOS and an explicit shared path serialize both types.
         let single = acquire(LockMode::Auto, &gpu, false)?.unwrap();
         assert!(acquire(LockMode::Cpu, &cpu, false)?.is_none());
         assert!(acquire(LockMode::None, &cpu, false)?.is_some());
         drop(single);
+        eventually(heavy_is_free)?;
 
         let capture = acquire(LockMode::Auto, &gpu, true)?.unwrap();
+        // A second render takes the other slot. A third job of either type waits.
+        let render = acquire(LockMode::Gpu, &gpu, true)?.unwrap();
         assert!(acquire(LockMode::Gpu, &gpu, true)?.is_none());
-        let build = acquire(LockMode::Auto, &cpu, true)?.unwrap();
+        assert!(acquire(LockMode::Auto, &cpu, true)?.is_none());
+        drop(render);
+        let build = eventually(|| acquire(LockMode::Auto, &cpu, true))?;
         assert!(acquire(LockMode::Cpu, &cpu, true)?.is_none());
+        assert!(acquire(LockMode::Gpu, &gpu, true)?.is_none());
         let second = File::options()
             .read(true)
             .write(true)
@@ -2354,19 +2391,19 @@ mod tests {
         ));
         drop(build);
         // A Python render in slot 1 stops a third job and a whole-GPU job.
-        second.try_lock()?;
+        eventually(|| Ok(second.try_lock().ok()))?;
         assert!(acquire(LockMode::Cpu, &cpu, true)?.is_none());
         drop(capture);
         gpu.whole_gpu = true;
         assert!(acquire(LockMode::Gpu, &gpu, true)?.is_none());
-        assert!(!super::super::is_lock_file_busy(&heavy));
+        eventually(heavy_is_free)?;
         drop(second);
 
         cpu.reserve_vram_mib = 64;
-        let import = acquire(LockMode::Cpu, &cpu, true)?.unwrap();
+        let import = eventually(|| acquire(LockMode::Cpu, &cpu, true))?;
         assert!(acquire(LockMode::Cpu, &gpu, true)?.is_none());
         gpu.whole_gpu = false;
-        assert!(acquire(LockMode::Gpu, &gpu, true)?.is_some());
+        eventually(|| acquire(LockMode::Gpu, &gpu, true))?;
         drop(import);
         Ok(())
     }
@@ -2462,6 +2499,60 @@ mod tests {
         assert!(can_admit(&snap, &req, false).unwrap_err().contains("VRAM"));
         req.reserve_vram_mib = 3900;
         assert!(can_admit(&snap, &req, false).is_ok());
+    }
+
+    #[test]
+    fn a_small_machine_runs_two_renders_when_both_fit_and_the_card_is_measured() {
+        // The 16 GB Ubuntu worker with one render running: 11.6 GB available.
+        let policy = GuardPolicy::for_machine(Some(15908));
+        let mut running = sample_job("first", "stills", "trailer", 5, 587, 4600, true);
+        running.reserved_vram_mib = 3900;
+        let req = JobResources::defaults_for(
+            "render",
+            &[],
+            Some(15908),
+            Some(4600),
+            Some(3900),
+            None,
+            None,
+            None,
+            false,
+        );
+        let snapshot = |free, gpu| {
+            let mut snap = GuardMonitor::with_policy("ubuntu", policy.clone()).evaluate_tick(
+                Some(15908),
+                Some(free),
+                None,
+                gpu,
+                true,
+                vec![running.clone()],
+                vec![],
+                vec![],
+                false,
+                |_| Ok(()),
+                |_| Ok(()),
+            );
+            // A Mac keeps more memory back, whichever computer runs this test.
+            snap.os = "linux".into();
+            snap
+        };
+        let card = GpuSample {
+            name: None,
+            vram_free_mib: Some(11635),
+            vram_total_mib: Some(12288),
+        };
+        assert!(can_admit(&snapshot(11620, card.clone()), &req, false).is_ok());
+        // The first render has not grown into its reservation yet.
+        assert!(
+            can_admit(&snapshot(9000, card), &req, false)
+                .unwrap_err()
+                .contains("effective free RAM")
+        );
+        assert!(
+            can_admit(&snapshot(11620, GpuSample::default()), &req, false)
+                .unwrap_err()
+                .contains("cannot measure VRAM")
+        );
     }
 
     #[test]

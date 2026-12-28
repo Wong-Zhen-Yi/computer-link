@@ -1131,7 +1131,8 @@ pub struct PoolRunArgs {
     /// Concurrency lock lane on local and remote workers.
     #[arg(long, value_enum, default_value_t = LockMode::Auto)]
     pub lock: LockMode,
-    /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
+    /// A worker runs a second heavy job beside the first whenever both fit.
+    /// 2 also allows that on a card whose memory cannot be measured.
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
     /// Workload kind tag (compute, build, test, media, render, encode, bake, unreal).
@@ -1211,7 +1212,7 @@ pub struct PoolMapArgs {
     /// Max concurrent CPU workers per remote peer.
     #[arg(long = "room-workers", default_value_t = 2)]
     pub room_workers: usize,
-    /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
+    /// GPU chunks to send to one remote worker at once. They still have to fit there.
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
     /// Concurrency lock lane on local and remote workers.
