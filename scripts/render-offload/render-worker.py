@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Remote compute & render worker executed on Windows (room-pc) over Computer Link.
+"""Remote compute & render worker executed on Windows, Linux or macOS over Computer Link.
 
 Provides:
   - `status`: JSON host telemetry (CPU, RAM, disk, GPU/VRAM, locks, active jobs, toolchains)
   - `exec <job.json> [--run-id ID]`: acquires lock lane BEFORE clearing out/, sets up
-    per-job OptiX GPU hook / Python env, tracks active-job metadata for mobile GUI &
+    per-job Cycles GPU hook / Python env, tracks active-job metadata for mobile GUI &
     cancellation, wraps child in a Windows Job Object (zero orphans), streams output
     to stdout + job.log, and records state.
   - `submit <job.json> [--run-id ID]`: launches `exec` completely detached so long jobs
@@ -20,6 +20,7 @@ Provides:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import fnmatch
 import json
@@ -97,6 +98,7 @@ DEFAULT_SCI_PACKAGES = [
 AUTO_OPTIX_CODE = r"""
 import os
 import bpy
+import sys
 from bpy.app.handlers import persistent
 
 
@@ -107,7 +109,8 @@ def _configure_cycles_prefs():
     if prefs is None:
         return None
     cprefs = prefs.preferences
-    for backend in ("OPTIX", "CUDA"):
+    backends = ("METAL",) if sys.platform == "darwin" else ("OPTIX", "CUDA")
+    for backend in backends:
         try:
             cprefs.compute_device_type = backend
             cprefs.get_devices()
@@ -133,7 +136,7 @@ def _enable_cycles_gpu(scene=None):
             continue
         # Set GPU device even if the scene hasn't switched to CYCLES yet so
         # subsequent scripts that switch engine and call bpy.ops.object.bake()
-        # immediately inherit OptiX GPU without needing render_pre.
+        # immediately inherit the GPU without needing render_pre.
         try:
             sc.cycles.device = "GPU"
         except Exception:
@@ -207,6 +210,11 @@ def extra_bin_dirs() -> list[Path]:
     if npm_bin.is_dir():
         dirs.append(npm_bin)
 
+    if sys.platform == "darwin":
+        # Non-interactive SSH sessions do not source the user's shell profile.
+        for d in ("/Applications/Blender.app/Contents/MacOS", "/opt/homebrew/bin", "/usr/local/bin"):
+            if Path(d).is_dir():
+                dirs.append(Path(d))
     return dirs
 
 
@@ -253,7 +261,7 @@ def is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         k32.OpenProcess.restype = ctypes.c_void_p
         k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
@@ -262,19 +270,40 @@ def is_pid_alive(pid: int) -> bool:
         k32.CloseHandle.restype = ctypes.c_int
         handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if not handle:
-            return False
+            # SSH workers in another logon session may deny access. Only
+            # ERROR_INVALID_PARAMETER means this PID no longer exists.
+            return ctypes.get_last_error() != 87
         try:
             code = ctypes.c_uint32(0)
             if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return code.value == STILL_ACTIVE
-            return False
+            return True
         finally:
             k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
+    except PermissionError:
+        return True
     except OSError:
         return False
+
+
+def mac_memory_mib() -> tuple[int | None, int | None]:
+    # Match src/hardware.rs: exclude reclaimable file cache and purgeable pages.
+    try:
+        total = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"], timeout=3))
+        stats = subprocess.check_output(["/usr/bin/vm_stat"], text=True, timeout=3)
+        pages = {}
+        for line in stats.splitlines():
+            key, sep, value = line.partition(":")
+            if sep and value.strip().rstrip(".").isdigit():
+                pages[key] = int(value.strip().rstrip("."))
+        used = (max(0, pages["Anonymous pages"] - pages["Pages purgeable"])
+                + pages["Pages wired down"] + pages["Pages occupied by compressor"])
+        return total // MIB, max(0, total - used * os.sysconf("SC_PAGE_SIZE")) // MIB
+    except (OSError, subprocess.SubprocessError, KeyError, ValueError):
+        return None, None
 
 
 def memory_info_mib() -> tuple[int | None, int | None]:
@@ -297,6 +326,8 @@ def memory_info_mib() -> tuple[int | None, int | None]:
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
             return int(stat.ullTotalPhys // MIB), int(stat.ullAvailPhys // MIB)
         return None, None
+    if sys.platform == "darwin":
+        return mac_memory_mib()
     try:
         total = avail = None
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -310,6 +341,13 @@ def memory_info_mib() -> tuple[int | None, int | None]:
 
 
 def gpu_info(env: dict[str, str]) -> dict[str, object] | None:
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        # Apple silicon uses unified memory. Do not report it twice as VRAM.
+        try:
+            chip = subprocess.check_output(["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=3)
+            return {"name": chip.strip() + " (Metal)"}
+        except (OSError, subprocess.SubprocessError):
+            return None
     smi = shutil.which("nvidia-smi", path=env.get("PATH"))
     if not smi:
         return None
@@ -381,7 +419,7 @@ def heavy_slot_lock_paths(*, requested_slots: int = 1, env: dict[str, str] | Non
 
 
 def cpu_slot_lock_paths(*, ram_free_mib: int | None = None) -> list[Path]:
-    slots = CPU_LIGHT_SLOTS
+    slots = 1 if sys.platform == "darwin" else CPU_LIGHT_SLOTS
     if ram_free_mib is not None and ram_free_mib < CPU_LIGHT_MIN_RAM_FOR_PARALLEL_MIB:
         slots = 1
     return [LOCK_PATH.with_name(f"cpu-light-{i}.lock") for i in range(slots)]
@@ -406,13 +444,14 @@ def describe_active_holders(lane_prefix: str | None = None) -> str:
     return ", ".join(parts) or "another job"
 
 
-def acquire_lock(lock_path: Path, wait_sec: int, *, cancel_file: Path | None = None, on_wait=None):
+def acquire_lock(lock_path: Path, wait_sec: int, *, cancel_file: Path | None = None, on_wait=None, generation=None):
     return acquire_any_lock(
         [lock_path],
         wait_sec,
         cancel_file=cancel_file,
         on_wait=on_wait,
         lane_label=lock_path.name,
+        generation=generation,
     )[0]
 
 
@@ -463,6 +502,7 @@ def acquire_any_lock(
     wait_sec: int,
     *,
     cancel_file: Path | None = None,
+    generation: int | None = None,
     on_wait=None,
     lane_label: str = "lock",
     run_id: str | None = None,
@@ -476,6 +516,8 @@ def acquire_any_lock(
     announced = False
     free_since: dict[Path, float] = {}
     while True:
+        if generation is not None:
+            require_pool(generation)
         if cancel_file is not None and cancel_file.exists():
             raise KeyboardInterrupt("Canceled while waiting for lock")
         now = time.monotonic()
@@ -546,7 +588,7 @@ def read_active_jobs(*, clean_stale: bool = True) -> list[dict]:
                 f.unlink(missing_ok=True)
             continue
         wpid = int(data.get("worker_pid") or data.get("pid") or 0)
-        if not is_pid_alive(wpid):
+        if not is_pid_alive(wpid) and not is_pid_alive(int(data.get("pid") or 0)):
             if clean_stale:
                 f.unlink(missing_ok=True)
                 cancel = data.get("cancel_file")
@@ -665,6 +707,42 @@ def read_queued_jobs() -> list[dict]:
     return queued
 
 
+POOL_PARTICIPATION_VERSION = 1
+
+
+def pool_generation() -> int | None:
+    """Missing means an existing installation. Invalid or unreadable means closed."""
+    try:
+        state = json.loads((ALTERRA_DIR / "pool-participation.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    if isinstance(state, dict) and state.get("enabled") is True:
+        generation = state.get("generation")
+        if type(generation) is int and 0 <= generation < 2**64:
+            return generation
+    return None
+
+
+def require_pool(expected: int | None = None) -> int:
+    generation = pool_generation()
+    if generation is None or (expected is not None and expected != generation):
+        raise SystemExit("Compute pool is off or was switched off while this job was waiting")
+    return generation
+
+
+@contextlib.contextmanager
+def launch_gate():
+    # Same byte as std::fs::File::lock on Windows, flock on Unix. Never wait
+    # for a job, RAM, lane, or output while holding this short lock.
+    gate = acquire_lock(ALTERRA_DIR / "pool-launch.lock", 30)
+    try:
+        yield
+    finally:
+        release_lock(gate)
+
+
 def cmd_status() -> int:
     env = build_env()
     STAGING_ROOT.mkdir(parents=True, exist_ok=True)
@@ -677,6 +755,7 @@ def cmd_status() -> int:
     heavy0_busy = probe_lock_busy(LOCK_PATH)
     heavy1_busy = probe_lock_busy(HEAVY_SLOT1_PATH)
     info = {
+        "pool_enabled": pool_generation() is not None,
         "hostname": socket.gethostname(),
         "os": platform.system().lower(),
         "home": str(HOME),
@@ -715,7 +794,7 @@ def resolve_executable(cmd0: str, env: dict[str, str], *, py_env: str | None = N
             sci = py_sci_python()
             if sci is not None:
                 return str(sci)
-        if os.name == "nt":
+        if os.name == "nt" or sys.platform == "darwin":
             return sys.executable
     found = shutil.which(cmd0, path=env.get("PATH"))
     return found or cmd0
@@ -775,7 +854,7 @@ BLENDER_SETUP_VALUE_FLAGS = {
 
 
 def inject_blender_gpu(resolved: list[str], env: dict[str, str], work_dir: Path, run_id: str | None = None) -> tuple[list[str], Path | None]:
-    """Ensure Blender Cycles jobs on room-pc automatically use OPTIX/CUDA GPU.
+    """Ensure Blender Cycles jobs automatically use Metal on macOS or OptiX/CUDA elsewhere.
 
     Places `-P <work_dir>/_auto_optix.<run_id>.py` AFTER `-b`, `--factory-startup`,
     `-t N`, and `<file.blend>`, and BEFORE user `-P` scripts, `-f`/`-a`, and `--`.
@@ -827,12 +906,23 @@ def inject_blender_gpu(resolved: list[str], env: dict[str, str], work_dir: Path,
     return resolved[:insert_at] + ["-P", str(script_path)] + resolved[insert_at:], script_path
 
 
+def single_heavy_slot() -> bool:
+    if sys.platform == "darwin" or os.environ.get("ASSET_GALLERY_LOCK", "").strip():
+        return True
+    total, _ = memory_info_mib()
+    return total is None or total <= 18432
+
+
 def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
     mode = str(spec.get("lock_mode") or "auto").lower()
     if mode == "none":
         return None
-    if mode in ("gpu", "heavy"):
+    if single_heavy_slot() or spec.get("whole_gpu") or mode in ("gpu", "heavy"):
         return LOCK_PATH
+    if int(spec.get("reserved_vram_mib") or 0) > 0:
+        # CPU imports with VRAM share the native CPU slot, which a whole-GPU
+        # capture also claims. They cannot use an independent cpu-light slot.
+        return HEAVY_SLOT1_PATH if mode in ("cpu", "light") else LOCK_PATH
     if mode in ("cpu", "light"):
         return CPU_LOCK_PATH
     stem = Path(resolved_cmd0).stem.lower() if resolved_cmd0 else ""
@@ -1063,6 +1153,7 @@ def acquire_job_lock(
     run_id: str,
     queued_ms: int,
     cancel_file: Path | None = None,
+    generation: int | None = None,
     on_wait=None,
 ):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1070,6 +1161,8 @@ def acquire_job_lock(
     announced = False
     free_since: float | None = None
     while True:
+        if generation is not None:
+            require_pool(generation)
         if cancel_file is not None and cancel_file.exists():
             raise KeyboardInterrupt("Canceled while waiting for job lock")
         now = time.monotonic()
@@ -1161,6 +1254,7 @@ def cmd_prepare_stage(
     worker moves those files into `in/` once it holds the job lock. Output always goes
     to `runs/<run_id>/out`, so two runs never share results.
     """
+    require_pool()
     job_dir = STAGING_ROOT / job_name
     in_dir = job_dir / "in"
     out_rel_local = f"runs/{run_id}/out"
@@ -1209,7 +1303,42 @@ def cmd_prepare_stage(
     return 0
 
 
-def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = False) -> int:
+MAC_HEADROOM_MIB = 3072
+
+
+def mac_job_budget(spec: dict, min_free_mib: int, deadline: float, cancel_file: Path, generation: int | None = None) -> int:
+    """Wait for the requested working set plus interactive headroom, under the lane lock."""
+    reserve = max(0, int(spec.get("reserved_ram_mib", 2560)))
+    needed = max(min_free_mib, reserve + MAC_HEADROOM_MIB)
+    while True:
+        require_pool(generation)
+        if cancel_file.exists():
+            raise KeyboardInterrupt("Canceled while waiting for memory")
+        total, free = memory_info_mib()
+        if free is None or total is None:
+            raise SystemExit("Cannot measure available macOS memory")
+        if free >= needed and free > MAC_HEADROOM_MIB:
+            budget = free - MAC_HEADROOM_MIB
+            return min(budget, int(spec.get("memory_limit_mib") or budget))
+        if needed > total or time.monotonic() >= deadline:
+            raise SystemExit(f"Insufficient macOS RAM: {free} MiB free, need {needed} MiB including desktop headroom")
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+
+
+def mac_background_command(command, use_shell: bool, budget_mib: int) -> list[str]:
+    # taskpolicy execs the program, preserving the process group for cancel/timeout.
+    args = ["/bin/sh", "-c", command] if use_shell else list(command)
+    if Path(args[0]).stem.lower() == "blender":
+        flags = args[1:args.index("--") if "--" in args else len(args)]
+        if not any(f in ("-t", "--threads") or f.startswith("--threads=") for f in flags):
+            args[1:1] = ["--threads", str(max(1, (os.cpu_count() or 2) // 2))]
+    return ["/usr/sbin/taskpolicy", "-b", "-c", "utility", "-m", str(budget_mib), *args]
+
+
+def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = False,
+             generation: int | None = None) -> int:
+    if generation is None:
+        generation = require_pool()
     spec = json.loads(job_file.read_text(encoding="utf-8"))
     job_dir = job_file.resolve().parent
     in_dir = Path(spec.get("in_dir") or (job_dir / "in"))
@@ -1305,7 +1434,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     priority = int(spec.get("priority", 50))
     owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
     whole_gpu = bool(spec.get("whole_gpu", False))
-    req_gpu_slots = 1 if whole_gpu else max(1, min(2, int(spec.get("gpu_slots", 1))))
+    req_gpu_slots = 1 if whole_gpu or single_heavy_slot() else max(1, min(2, int(spec.get("gpu_slots", 1))))
     timeout_secs_raw = spec.get("timeout_secs")
     timeout_secs = float(timeout_secs_raw) if timeout_secs_raw is not None and float(timeout_secs_raw) > 0 else None
     queued_ms = int(time.time() * 1000)
@@ -1336,7 +1465,9 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
         "log_file": str(log_path),
         "cancel_file": str(cancel_file),
     }
-    write_json_atomic(state_file, state)
+    # Serialize with the detached submitter's initial queued record.
+    with launch_gate():
+        write_json_atomic(state_file, state)
 
     # Acquire per-job lock + global lane lock BEFORE touching out/ or _auto_optix.py!
     job_lock_path = job_dir / ".job.lock"
@@ -1364,6 +1495,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 f"[render-worker:{socket.gethostname()}] Queued `{job_label}` on {lane} behind {holders}{extra}...\n",
             )
 
+        require_pool(generation)
         skip_job_lock = bool(spec.get("skip_job_lock", False))
         if not skip_job_lock:
             job_lock_fh = acquire_job_lock(
@@ -1374,6 +1506,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 queued_ms=queued_ms,
                 cancel_file=cancel_file,
                 on_wait=announce_wait,
+                generation=generation,
             )
         state["waiting_for_job_lock"] = False
         if is_cpu_lane:
@@ -1387,6 +1520,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 wait_sec,
                 cancel_file=cancel_file,
                 on_wait=announce_wait,
+                generation=generation,
                 lane_label="cpu-light",
                 run_id=run_id,
                 queued_ms=queued_ms,
@@ -1414,6 +1548,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 wait_sec,
                 cancel_file=cancel_file,
                 on_wait=announce_wait,
+                generation=generation,
                 lane_label="heavy",
                 run_id=run_id,
                 queued_ms=queued_ms,
@@ -1421,7 +1556,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 fifo_lane="heavy",
             )
             lane = acquired_lp.stem
-            if whole_gpu:
+            if whole_gpu and HEAVY_SLOT1_PATH != LOCK_PATH:
                 # Whole-GPU jobs (e.g. Unreal on Room-PC's 8 GB card) also claim
                 # heavy-1.lock so no Blender render can share the GPU alongside it.
                 extra_lane_lock_fh = acquire_lock(
@@ -1429,13 +1564,15 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                     wait_sec,
                     cancel_file=cancel_file,
                     on_wait=announce_wait,
+                    generation=generation,
                 )
         elif target_lock is not None:
             state["lane_slots"] = [target_lock.name]
             state["waiting_for_lane"] = True
             write_json_atomic(state_file, state)
-            lane_lock_fh = acquire_lock(target_lock, wait_sec, cancel_file=cancel_file, on_wait=announce_wait)
+            lane_lock_fh = acquire_lock(target_lock, wait_sec, cancel_file=cancel_file, on_wait=announce_wait, generation=generation)
         state["waiting_for_lane"] = False
+        require_pool(generation)
         lock_acquired = True
         lock_wait_s = round(time.monotonic() - lock_t0, 2)
         if lock_wait_s >= 1.0 and not quiet_stdout:
@@ -1444,6 +1581,8 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 f"[render-worker:{socket.gethostname()}] Acquired {lane} for `{job_label}` after {lock_wait_s:.1f}s\n",
             )
 
+        if sys.platform == "darwin":
+            memory_limit_mib = mac_job_budget(spec, min_free_mib, lock_t0 + wait_sec, cancel_file, generation)
         in_dir.mkdir(parents=True, exist_ok=True)
         staged_in_rel = spec.get("staged_in_rel")
         if staged_in_rel:
@@ -1454,9 +1593,6 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 excludes=list(spec.get("staged_in_excludes") or []),
             )
         work_dir.mkdir(parents=True, exist_ok=True)
-        if spec.get("clear_out", True) and out_dir.exists():
-            shutil.rmtree(out_dir, ignore_errors=True)
-        out_dir.mkdir(parents=True, exist_ok=True)
 
         if not use_shell:
             resolved, auto_optix_script = inject_blender_gpu(resolved, env, work_dir, run_id)
@@ -1475,6 +1611,10 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 f"Insufficient disk on {socket.gethostname()}: {disk_free} MiB < {min_disk_mib} MiB"
             )
 
+        if sys.platform == "darwin":
+            resolved = mac_background_command(resolved, use_shell, memory_limit_mib)
+            use_shell = False
+            cmd_display = " ".join(resolved)
         started_ms = int(time.time() * 1000)
         popen_kwargs: dict = {
             "cwd": cwd,
@@ -1495,54 +1635,64 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
             header = f"[render-worker:{socket.gethostname()}:{lane}:{job_label}] cwd={cwd} cmd={cmd_display}\n"
             logf.write(header)
             logf.flush()
-            try:
-                proc = subprocess.Popen(resolved, **popen_kwargs)
-            except OSError as exc:
-                err_msg = f"Could not start `{resolved[0] if not use_shell else cmd_display}`: {exc}"
-                logf.write(f"[render-worker:{socket.gethostname()}] ERROR: {err_msg}\n")
-                logf.flush()
-                if not quiet_stdout:
-                    _safe_write(sys.stderr, f"[render-worker:{socket.gethostname()}] ERROR: {err_msg}\n")
-                finished_ms = int(time.time() * 1000)
-                code = 127 if isinstance(exc, FileNotFoundError) else 1
-                state.update(
-                    {
-                        "status": "failed",
-                        "started_ms": started_ms,
-                        "finished_ms": finished_ms,
-                        "lock_wait_s": lock_wait_s,
-                        "exec_s": 0.0,
-                        "exit_code": code,
-                        "error": err_msg,
-                    }
-                )
-                write_json_atomic(state_file, state)
+            with launch_gate():
+                require_pool(generation)
+                if cancel_file.exists():
+                    raise KeyboardInterrupt("Canceled before launch")
+                # Even old specs may share out/ with a previous finished run.
+                # Never clear it for a waiter that lost admission.
+                if spec.get("clear_out", True) and out_dir.exists():
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                out_dir.mkdir(parents=True, exist_ok=True)
                 try:
-                    shutil.copy2(log_path, latest_log)
-                except OSError:
-                    pass
-                return code
-            job_obj.assign(proc)
+                    proc = subprocess.Popen(resolved, **popen_kwargs)
+                except OSError as exc:
+                    err_msg = f"Could not start `{resolved[0] if not use_shell else cmd_display}`: {exc}"
+                    logf.write(f"[render-worker:{socket.gethostname()}] ERROR: {err_msg}\n")
+                    logf.flush()
+                    if not quiet_stdout:
+                        _safe_write(sys.stderr, f"[render-worker:{socket.gethostname()}] ERROR: {err_msg}\n")
+                    finished_ms = int(time.time() * 1000)
+                    code = 127 if isinstance(exc, FileNotFoundError) else 1
+                    state.update(
+                        {
+                            "status": "failed",
+                            "started_ms": started_ms,
+                            "finished_ms": finished_ms,
+                            "lock_wait_s": lock_wait_s,
+                            "exec_s": 0.0,
+                            "exit_code": code,
+                            "error": err_msg,
+                        }
+                    )
+                    write_json_atomic(state_file, state)
+                    try:
+                        shutil.copy2(log_path, latest_log)
+                    except OSError:
+                        pass
+                    return code
+                job_obj.assign(proc)
 
-            active_payload = {
-                "run_id": run_id,
-                "job": job_label,
-                "owner": owner,
-                "priority": int(spec.get("priority", 50)),
-                "kind": kind,
-                "lane": lane.replace(".lock", ""),
-                "pid": proc.pid,
-                "worker_pid": os.getpid(),
-                "reserved_ram_mib": int(spec.get("reserved_ram_mib", 2560)),
-                "reserved_vram_mib": int(spec.get("reserved_vram_mib", 3500 if target_lock == LOCK_PATH else 0)),
-                "memory_limit_mib": int(memory_limit_mib) if memory_limit_mib else None,
-                "managed_by_pool": bool(spec.get("managed_by_pool", True)),
-                "whole_gpu": whole_gpu,
-                "started_ms": started_ms,
-                "cmd": cmd_display[:200],
-                "cancel_file": str(cancel_file),
-            }
-            write_json_atomic(active_file, active_payload)
+                active_payload = {
+                    "run_id": run_id,
+                    "job": job_label,
+                    "owner": owner,
+                    "priority": int(spec.get("priority", 50)),
+                    "kind": kind,
+                    "lane": lane.replace(".lock", ""),
+                    "pid": proc.pid,
+                    "worker_pid": os.getpid(),
+                    "reserved_ram_mib": int(spec.get("reserved_ram_mib", 2560)),
+                    "reserved_vram_mib": int(spec.get("reserved_vram_mib", 3500 if target_lock == LOCK_PATH else 0)),
+                    "memory_limit_mib": int(memory_limit_mib) if memory_limit_mib else None,
+                    "pool_worker": True,
+                    "managed_by_pool": bool(spec.get("managed_by_pool", True)),
+                    "whole_gpu": whole_gpu,
+                    "started_ms": started_ms,
+                    "cmd": cmd_display[:200],
+                    "cancel_file": str(cancel_file),
+                }
+                write_json_atomic(active_file, active_payload)
             state.update(
                 {
                     "status": "running",
@@ -1719,6 +1869,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
 
 
 def cmd_submit(job_file: Path, run_id: str | None) -> int:
+    generation = require_pool()
     spec = json.loads(job_file.read_text(encoding="utf-8"))
     job_dir = job_file.resolve().parent
     job_label = str(spec.get("job_name") or job_dir.name)
@@ -1726,7 +1877,7 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
 
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
     worker_script = Path(__file__).resolve()
-    cmd = [sys.executable, str(worker_script), "exec", str(job_file.resolve()), "--run-id", run_id, "--quiet"]
+    cmd = [sys.executable, str(worker_script), "exec", str(job_file.resolve()), "--run-id", run_id, "--quiet", "--generation", str(generation)]
 
     kwargs: dict = {
         "cwd": str(job_dir),
@@ -1740,34 +1891,36 @@ def cmd_submit(job_file: Path, run_id: str | None) -> int:
     else:
         kwargs["start_new_session"] = True
 
-    proc = subprocess.Popen(cmd, **kwargs)
-    state_file = STATE_ROOT / f"{run_id}.json"
-    out_rel_str = (
-        str(spec["out_subdir"]).replace("\\", "/").strip("/")
-        if spec.get("out_subdir")
-        else "out"
-    )
-    owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
-    if not state_file.exists():
-        write_json_atomic(
-            state_file,
-            {
-                "run_id": run_id,
-                "job": job_label,
-                "owner": owner,
-                "kind": infer_job_kind(spec, (spec.get("argv") or [None])[0]),
-                "status": "queued",
-                "worker_pid": proc.pid,
-                "pid": None,
-                "queued_ms": int(time.time() * 1000),
-                "job_dir": str(job_dir),
-                "out_dir": str((job_dir / out_rel_str).resolve()),
-                "out_rel": out_rel_str,
-                "cmd": (" ".join(str(a) for a in (spec.get("argv") or [])) or str(spec.get("shell_command") or ""))[:300],
-                "log_file": str(job_dir / f"job.{run_id}.log"),
-                "cancel_file": str(ACTIVE_JOBS_DIR / f"{run_id}.cancel"),
-            },
+    with launch_gate():
+        require_pool(generation)
+        proc = subprocess.Popen(cmd, **kwargs)
+        state_file = STATE_ROOT / f"{run_id}.json"
+        out_rel_str = (
+            str(spec["out_subdir"]).replace("\\", "/").strip("/")
+            if spec.get("out_subdir")
+            else "out"
         )
+        owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
+        if not state_file.exists():
+            write_json_atomic(
+                state_file,
+                {
+                    "run_id": run_id,
+                    "job": job_label,
+                    "owner": owner,
+                    "kind": infer_job_kind(spec, (spec.get("argv") or [None])[0]),
+                    "status": "queued",
+                    "worker_pid": proc.pid,
+                    "pid": None,
+                    "queued_ms": int(time.time() * 1000),
+                    "job_dir": str(job_dir),
+                    "out_dir": str((job_dir / out_rel_str).resolve()),
+                    "out_rel": out_rel_str,
+                    "cmd": (" ".join(str(a) for a in (spec.get("argv") or [])) or str(spec.get("shell_command") or ""))[:300],
+                    "log_file": str(job_dir / f"job.{run_id}.log"),
+                    "cancel_file": str(ACTIVE_JOBS_DIR / f"{run_id}.cancel"),
+                },
+            )
     print(
         json.dumps(
             {
@@ -2088,6 +2241,7 @@ def main() -> int:
     ex.add_argument("job_file", type=Path)
     ex.add_argument("--run-id", default=None)
     ex.add_argument("--quiet", action="store_true")
+    ex.add_argument("--generation", type=int, help=argparse.SUPPRESS)
 
     sm = sub.add_parser("submit")
     sm.add_argument("job_file", type=Path)
@@ -2129,7 +2283,7 @@ def main() -> int:
     if args.action == "status":
         return cmd_status()
     if args.action == "exec":
-        return cmd_exec(args.job_file, run_id=args.run_id, quiet_stdout=args.quiet)
+        return cmd_exec(args.job_file, run_id=args.run_id, quiet_stdout=args.quiet, generation=args.generation)
     if args.action == "submit":
         return cmd_submit(args.job_file, args.run_id)
     if args.action == "jobs":

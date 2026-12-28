@@ -344,6 +344,7 @@ impl Gui {
                         || (net.probe_port == Some(self.remote_port)
                             && matches!(state, Some(AppState::Ready | AppState::Busy)));
                     let show_hardware = wide && width >= DASHBOARD_SPLIT_FROM;
+                    let on_activity = self.screen_mode_for(&target) == screen::ScreenMode::Activity;
                     let (minimized, unfocused) = ui.ctx().input(|i| {
                         (
                             i.viewport().minimized.unwrap_or(false),
@@ -354,7 +355,7 @@ impl Gui {
                         .sessions
                         .iter_mut()
                         .any(|s| s.is_desktop() && s.proc.running());
-                    let watched = show_hardware
+                    let watched = (show_hardware || on_activity)
                         && !minimized
                         && !(unfocused && streaming_now)
                         && watch_hardware(can_share, &target);
@@ -382,27 +383,18 @@ impl Gui {
                             }))
                             .show(ui, |ui| {
                                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                                let controls = self.activity_stop.controls(&target);
                                 let mut fan_controls = self.fan_control.controls(&target);
-                                if let Some(event) = hardware::show_snapshot(
+                                if let Some(hardware::HardwareEvent::Fan {
+                                    ids,
+                                    target: fan_target,
+                                }) = hardware::show_snapshot(
                                     ui,
                                     &target,
                                     snapshot.as_deref(),
                                     expecting_hardware,
-                                    &controls,
                                     &mut fan_controls,
                                 ) {
-                                    match event {
-                                        hardware::HardwareEvent::Activity(ev) => {
-                                            self.on_activity(&ctx, &target, ev);
-                                        }
-                                        hardware::HardwareEvent::Fan {
-                                            ids,
-                                            target: fan_target,
-                                        } => {
-                                            self.on_fan_control(&ctx, &target, ids, fan_target);
-                                        }
-                                    }
+                                    self.on_fan_control(&ctx, &target, ids, fan_target);
                                 }
                             });
                     }
@@ -1717,6 +1709,7 @@ impl Gui {
                     self.phone_panel = Some(Default::default());
                 }
             });
+            self.pool_control.show(ui, !host_transfers.is_empty());
         });
     }
 
@@ -1796,13 +1789,16 @@ impl Gui {
         let mode = self.screen_mode_for(&target);
         let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
         // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, Transfers, and Agents, which need
-        // the full well whether or not the computer is hosting.
+        // Choose Monitor on this computer, Transfers, Agents, Renders, and
+        // Activity, which need the full well whether or not the computer is hosting.
         let height = if can_share
             || choose_local
             || matches!(
                 mode,
-                screen::ScreenMode::Transfers | screen::ScreenMode::Agents
+                screen::ScreenMode::Transfers
+                    | screen::ScreenMode::Agents
+                    | screen::ScreenMode::Renders
+                    | screen::ScreenMode::Activity
             ) {
             (ui.available_height() - backups).max(240.0)
         } else {
@@ -4815,12 +4811,14 @@ mod tests {
                 last_output
             };
 
-            // 1. Main workspace across all 4 Screen tabs.
+            // 1. Main workspace across all 6 Screen tabs.
             for (tab_name, tab_mode) in [
                 ("preview", screen::ScreenMode::Preview),
                 ("transfers", screen::ScreenMode::Transfers),
                 ("choose_monitor", screen::ScreenMode::ChooseMonitor),
                 ("agents", screen::ScreenMode::Agents),
+                ("renders", screen::ScreenMode::Renders),
+                ("activity", screen::ScreenMode::Activity),
             ] {
                 app.set_screen_mode_for("wong2014-ms-7d14", tab_mode);
                 let output = run_screen(&mut app, tab_name, 4);
@@ -4849,6 +4847,8 @@ mod tests {
                                         | "Transfers"
                                         | "Choose Monitor"
                                         | "Agents"
+                                        | "Renders"
+                                        | "Activity"
                                 )
                             {
                                 let visible_right =

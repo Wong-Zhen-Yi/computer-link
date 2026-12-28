@@ -40,7 +40,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/client/fullscreen_bar.rs` | The floating **Exit fullscreen** / **Send Alt+Tab** bar for uncaptured fullscreen sessions |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor** and **Agents** (`screen.rs`, `choose_monitor.rs`, `agents.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination bar with **Choose folder…** remote folder picker modal, **Default** reset, inline progress with Retry on failed sends, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor**, **Agents**, and **Renders** (`screen.rs`, `choose_monitor.rs`, `agents.rs`, `renders.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination bar with **Choose folder…** remote folder picker modal, **Default** reset, inline progress with Retry on failed sends, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the native RandR layout writer in `src/randr/change.rs` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
@@ -80,12 +80,13 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
 | `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering). On Windows, `transfer::list_dir` takes the size and date of ordinary non-empty files from the folder listing instead of opening each one, so a file that is open and growing can show its earlier size |
 | `src/gui/agents.rs` | The Screen card's **Agents** view: coding agents running `cl mcp` on the selected computer, whether Claude Code and Codex are registered (this computer only), and the tool calls that come from or go to it. See [Agent activity](#agent-activity) |
+| `src/gui/renders.rs` | The Screen card's **Renders** view: compute pool jobs (running, queued, recent, lazy logs, cancel), pool-wide load-guard overview (`Request::PoolGuard`), detected non-pool render/encode/build/compute processes, and a bounded-memory browser for rendered images, 3D objects, and videos (at most 12 lazily decoded 160×100 thumbnails released whenever leaving the tab) |
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/stopping.rs` | Session processes told to stop: a background thread gives a viewer two seconds to say goodbye, then forces it, so the window never waits; closing the launcher waits for all of them together |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
-| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on a Windows worker. See "Compute pool jobs" |
+| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on remote workers. See "Compute pool jobs" |
 | `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -1067,8 +1068,9 @@ for the screen. The header no longer shows the compact CPU/GPU meters or the
 Ethernet/Wi-Fi Computer Link rate chips.
 
 **Terminal**, beside **Files**, opens an interactive shell across the workspace
-and leaves the hardware column in place. It is available for the local computer,
-manual addresses, and any online, hosting, or LAN-paired peer. **Close**
+and leaves the hardware column in place. The shell takes keyboard focus when
+opened, including when returning to an existing session. It is available for the
+local computer, manual addresses, and any online, hosting, or LAN-paired peer. **Close**
 returns to the computers. The choice is saved as `terminal_shown` and starts
 closed; the older `terminal_open` sidebar flag is not read. When the terminal
 is open:
@@ -2033,6 +2035,70 @@ guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
 `scripts/render-offload/render-worker.py`, which `render-offload deploy-worker`
 installs as `~/.local/bin/render-worker.py` there.
 
+- **Local scheduling.** Native foreground, detached and map jobs use one shared
+  `heavy.lock` on machines with at most 18 GiB RAM, unknown capacity or macOS.
+  A nonempty `ASSET_GALLERY_LOCK` also selects a shared lock. Larger Windows
+  and Linux machines have one CPU and one GPU lane. Auto selects GPU for a
+  VRAM reservation or whole-GPU request. An explicit CPU job can reserve VRAM,
+  but a whole-GPU request always takes the GPU lane when locks are enabled.
+  Native waiters in the same lane sort by descending priority, arrival time
+  and run ID. Cancellation, participation and the original deadline apply
+  throughout the wait.
+- **Shared worker slots.** A native GPU job holds both `gpu.lock` and the
+  Python worker's primary `heavy.lock`. A native CPU job holds `cpu.lock`
+  and occupies the worker's second slot, `heavy-1.lock`. A whole-GPU job
+  also claims that second slot. Only a CPU job without VRAM and an exclusive
+  native capture may share that lock with each other. Older Python workers
+  require an exclusive lock on each slot they use. No attempt retains a
+  partial set of locks while it waits.
+- **Reservations.** A job queued for a lane consumes no RAM, VRAM or GPU
+  exclusivity. Under `pool-launch.lock`, native admission reads current
+  reservations and available RAM, honors the monitor's pressure hold, and
+  publishes a starting reservation only if the job fits. Failed attempts
+  release all locks before sleeping. The starter publishes its active record
+  before retiring its reservation. The next admission reads waiting records
+  before active records and counts each run once, even between monitor ticks.
+- **Participation** is per account on the executing computer. The launcher and
+  `cl pool participation [off|on]` use `src/pool/participation.rs`. They atomically
+  replace `~/.local/share/Alterra/pool-participation.json` with an `enabled`
+  boolean and an increasing `generation`. Missing means enabled at generation 0
+  for compatibility. Unreadable or malformed records close admission. Neither
+  hosting nor the submitting computer's `pool.json` owns this setting.
+- **Drain on disable.** Queued jobs keep the generation they joined, including
+  across the detached supervisor handoff. Lock and memory waits check it.
+  Immediately before spawn, the worker checks it again under `pool-launch.lock`
+  (flock on Unix, overlapping byte locks on Windows). Changing participation
+  takes the same lock. A queued job that misses an off/on cycle fails without
+  running. A command that already started keeps its normal supervision.
+  The switch never signals processes or changes memory-pressure enforcement.
+  Native jobs hold a shared `pool-running.lock` through finalization. Python
+  publishes its active record under the launch lock and removes it after
+  saving the log and terminal state. The launcher checks these directly,
+  including the live supervisor while output is finalized. It withholds
+  the pack-up message for an outdated worker or an active host transfer.
+  Result collection remains possible while off and can happen later.
+- **Routing.** The host overlays fresh `pool_enabled` on cached guard JSON,
+  also setting `holding_new_jobs` for older clients. Worker status supplies
+  the same flag when the guard is old or unavailable. Off nodes stay online
+  for status, logs and results. Explicit dispatch, auto selection (including
+  busy fallbacks) and split maps exclude them. For known direct commands,
+  auto and map also consult the Python worker's tool inventory. Staged scripts
+  and arbitrary commands can still run. Updated Unix peers without Python
+  use `cl pool worker-exec` to supervise the staged command. An older bare
+  shell fallback is allowed only in the absence of a participation file.
+- **Remote macOS workers.** The Python worker reads `vm_stat` and `hw.memsize`
+  using the same accounting as `src/hardware.rs`. Apple silicon reports the
+  chip name without a second VRAM budget. CPU and GPU jobs share `heavy.lock`
+  unless the caller requests `--lock none`. Under the lock the worker waits
+  for the larger of the job minimum and reserved RAM plus 3072 MiB. A canceled
+  or expired wait never starts the command. It passes the smaller of the requested
+  limit (when set) and available RAM minus 3072 MiB to `taskpolicy -m` at launch.
+  `taskpolicy -b -c utility` applies background scheduling to the command and
+  children. This is a launch-time budget, not a GPU utilization limit.
+  Direct Blender commands default to half the logical CPUs, respect an explicit
+  thread count and select Metal through the Cycles hook unless
+  `RENDER_OFFLOAD_CPU=1`. Native Mac jobs use the same background priority,
+  desktop headroom and Blender thread default. The Cycles hook is Python-only.
 - **Folders of a job on the worker** (`~/cl-renders/<job>/`):
   `in/` is kept between runs, so syncs and builds stay incremental;
   `runs/<run_id>/out` is that run's `{out}`, and nothing else writes to it;

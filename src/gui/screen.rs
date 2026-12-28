@@ -46,6 +46,11 @@ pub(super) enum ScreenMode {
     /// Coding agents using Computer Link on the selected computer, and the
     /// calls that involve it.
     Agents,
+    /// Compute pool render/build jobs, load guard, detected host render
+    /// processes, and rendered objects across all pool computers.
+    Renders,
+    /// Running processes on the selected computer (CPU, memory, and Stop).
+    Activity,
 }
 
 /// The preview of one host's screen and the picture shown from it.
@@ -60,9 +65,9 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
-/// Minimum Screen card width to keep the 4 mode tabs inline in the header beside
+/// Minimum Screen card width to keep the 6 mode tabs inline in the header beside
 /// the status indicator without colliding.
-const INLINE_TABS_FROM: f32 = 740.0;
+const INLINE_TABS_FROM: f32 = 900.0;
 
 /// The Screen card's height when it only shows why there is no picture.
 pub(super) fn compact_height(card_width: f32) -> f32 {
@@ -135,9 +140,15 @@ impl Gui {
         let mut transfers = mode == ScreenMode::Transfers;
         let mut choose = mode == ScreenMode::ChooseMonitor;
         let mut agents = mode == ScreenMode::Agents;
+        let mut renders = mode == ScreenMode::Renders;
+        let mut activity = mode == ScreenMode::Activity;
         let shown = available && !target.is_empty() && !local;
+        // Release GPU thumbnail textures as soon as the Renders tab isn't open.
+        if !renders {
+            self.renders.release_idle_resources();
+        }
         // Pause the JPEG preview while another tab owns the well.
-        if transfers || choose || agents {
+        if transfers || choose || agents || renders || activity {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -162,6 +173,8 @@ impl Gui {
         let active_transfers =
             self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
         let active_count = (active_transfers > 0).then(|| active_transfers.to_string());
+        let active_renders = self.renders.active_badge_count();
+        let active_renders_count = (active_renders > 0).then(|| active_renders.to_string());
 
         widgets::card(ui, Some(height), |ui| {
             let inline_tabs = ui.available_width() >= INLINE_TABS_FROM;
@@ -200,6 +213,24 @@ impl Gui {
                     disabled_hint: "",
                     badge: None,
                 },
+                widgets::Segment {
+                    value: ScreenMode::Renders,
+                    label: "Renders",
+                    hint: "Compute pool jobs, load guard, detected render processes, and rendered objects",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: active_renders_count
+                        .as_deref()
+                        .map(|count| (count, theme::ACCENT, theme::ACCENT_SOFT)),
+                },
+                widgets::Segment {
+                    value: ScreenMode::Activity,
+                    label: "Activity",
+                    hint: "Processes using CPU or memory on the selected computer",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: None,
+                },
             ];
             widgets::card_header(
                 ui,
@@ -209,6 +240,8 @@ impl Gui {
                     if !transfers
                         && !choose
                         && !agents
+                        && !renders
+                        && !activity
                         && let (Some((status, _)), Some(p)) = (&status, &self.preview)
                     {
                         status_label(ui, status, p.screen);
@@ -251,6 +284,8 @@ impl Gui {
             transfers = mode == ScreenMode::Transfers;
             choose = mode == ScreenMode::ChooseMonitor;
             agents = mode == ScreenMode::Agents;
+            renders = mode == ScreenMode::Renders;
+            activity = mode == ScreenMode::Activity;
             if transfers {
                 let picture = ui.available_height().max(120.0);
                 let (rect, _) =
@@ -263,6 +298,36 @@ impl Gui {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
                 self.agents_well(ui, rect, &target, local);
+                return;
+            }
+            if renders {
+                let picture = ui.available_height().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.renders_well(ui, rect);
+                return;
+            }
+            if activity {
+                let picture = ui.available_height().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                let snapshot = self
+                    .load
+                    .as_ref()
+                    .filter(|l| l.device == target)
+                    .and_then(|l| l.watcher.latest_snapshot());
+                let expecting = available || self.load.as_ref().is_some_and(|l| l.device == target);
+                let controls = self.activity_stop.controls(&target);
+                if let Some(ev) = super::hardware::show_activity_well(
+                    ui,
+                    rect,
+                    &target,
+                    snapshot.as_deref(),
+                    expecting,
+                    &controls,
+                ) {
+                    self.on_activity(&ctx, &target, ev);
+                }
                 return;
             }
             let (displays, os, topology_capable) = self.screen_host_info(&target, local);
@@ -610,10 +675,18 @@ mod tests {
             serde_json::to_string(&ScreenMode::ChooseMonitor).unwrap(),
             "\"choose-monitor\""
         );
+        assert_eq!(
+            serde_json::to_string(&ScreenMode::Renders).unwrap(),
+            "\"renders\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ScreenMode::Activity).unwrap(),
+            "\"activity\""
+        );
     }
 
     #[test]
-    fn screen_card_offers_preview_transfers_choose_monitor_and_agents() {
+    fn screen_card_offers_preview_transfers_choose_monitor_agents_renders_and_activity() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -647,10 +720,17 @@ mod tests {
         let transfers_x = pos_of("Transfers");
         let choose_x = pos_of("Choose Monitor");
         let agents_x = pos_of("Agents");
+        let renders_x = pos_of("Renders");
+        let activity_x = pos_of("Activity");
         assert!(
-            preview_x < transfers_x && transfers_x < choose_x && choose_x < agents_x,
-            "expected Preview < Transfers < Choose Monitor < Agents, got \
-             preview={preview_x}, transfers={transfers_x}, choose={choose_x}, agents={agents_x}"
+            preview_x < transfers_x
+                && transfers_x < choose_x
+                && choose_x < agents_x
+                && agents_x < renders_x
+                && renders_x < activity_x,
+            "expected Preview < Transfers < Choose Monitor < Agents < Renders < Activity, got \
+             preview={preview_x}, transfers={transfers_x}, choose={choose_x}, \
+             agents={agents_x}, renders={renders_x}, activity={activity_x}"
         );
     }
 
