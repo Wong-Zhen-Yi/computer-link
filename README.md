@@ -158,7 +158,14 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 
 `cl pool` runs one heavy command (a render, bake, Unreal build, encode, test run or sweep) on the best of your computers, behind the shared locks and memory guard, and brings the results back. Coding agents use the same thing through the `pool_*` MCP tools.
 
+**Before packing up a laptop**, switch off **This computer → Compute pool** beside **Start hosting**. Leave the laptop open while it says **Finishing pool work**. When it says **Out of pool. Safe to pack up.**, the current jobs have finished writing their results. Wait for any separate transfers you need. You can collect saved results later with `cl pool wait` when the computer is reachable.
+
+Switching off immediately blocks new jobs and rejects waiting jobs here, including explicit targets. Running jobs keep their normal time limits. Hosting, transfers, remote access and manual Blender sessions stay independent. The setting works offline and survives restarts. Switch it on again to accept new work. Existing installations default to on. If you see **Update pool worker**, update it when idle before relying on the switch. See [worker upgrades](scripts/render-offload/README.md#participation-and-upgrades).
+
 ```sh
+cl pool participation off                        # finish current work, refuse new work here
+cl pool participation                            # local state, including finishing and worker_update_required
+cl pool participation on                         # accept new work again
 cl pool status                                   # machines, memory, GPU, running and waiting jobs
 cl pool submit --target room-pc --job my-scene --owner "my thread" \
   --sync-in ./scene --out ./renders --timeout 3600 -- \
@@ -173,14 +180,16 @@ cl pool cancel <run_id>
 - **To be told when a job ends,** run `cl pool wait <run_id> --json` as a background command. It exits with the job's exit code. In T3 Code and Claude Code the end of a background command wakes the agent.
 - **Time limits.** `--timeout SECONDS` ends the command's whole process tree (exit code 124, status `timed_out`). `--wait SECONDS` is how long a job may queue for a busy lock or for memory: 300 for `run`, 86400 for `submit`.
 - **Changed inputs.** `--sync-in` compares size and modified time; add `--checksum` to compare SHA-256 as well. A file that is sent gets the current time on the worker, so a build there (Unreal, Cargo, Make) sees it as newer than its last output even when you edited it long ago or in another checkout.
-- **Heavy work never lands on a small PC by accident.** With `--target auto`, render, bake and Unreal jobs (`--kind render|bake|unreal`, Blender commands, `.blend` and `.uproject` arguments) wait for a remote worker or fail with a clear message when the local computer has 18 GB of memory or less. `--target local` still runs them here.
+- **Heavy work never lands on a small PC by accident.** With `--target auto`, render, bake and Unreal jobs (`--kind render|bake|unreal`, Blender commands, `.blend` and `.uproject` arguments) wait for a remote worker or fail with a clear message when the local computer has 18 GB of memory or less. `--target local` runs them here when participation is on.
 - **Unreal and the GPU.** `--kind unreal` no longer keeps every other GPU job off the card. Pass `--whole-gpu` when a job needs the card to itself.
 - **Failures say why.** `wait`, `jobs` and `pool_run` return the worker's reason (`error`): a missing program, a timeout, not enough memory. "unknown run_id" means the run really doesn't exist; an unreachable worker is reported as such.
 - **Cancel by run id.** A job name works only when one live run has it. With several, nothing is cancelled and they are listed with their owners (exit code 2).
 
 - **Desktop GUI Renders tab.** Open **Renders** in the launcher's Screen card to see every computer in the compute pool together: live load-guard RAM/VRAM status, running/queued/recent pool jobs with on-demand logs and cancel, detected host render/encode/build processes, and a lightweight grid of rendered images, 3D objects, and videos (small lazy thumbnails capped in memory and released when leaving the tab).
 
-The worker that runs jobs on Windows, `render-worker.py`, and the `render-offload` command live in [`scripts/render-offload/`](scripts/render-offload/README.md).
+- **Mac workers.** Pool jobs on a Mac run at background priority. Locked jobs run one at a time and wait for their RAM reservation plus 3 GiB for interactive use. Direct Blender commands default to half the CPU threads and the Python worker selects Metal when available. Choose a specific worker for jobs that depend on a particular operating system, installed program or GPU backend. Automatic scheduling also checks for common programs such as Blender on Python workers. It cannot infer every script’s dependencies or cap GPU utilization.
+
+The worker that runs jobs on Windows, Linux and macOS, `render-worker.py`, and the `render-offload` command live in [`scripts/render-offload/`](scripts/render-offload/README.md).
 
 ## FAQ & Troubleshooting
 

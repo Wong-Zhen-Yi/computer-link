@@ -297,6 +297,9 @@ pub struct GuardEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardSnapshot {
+    /// Absent on older hosts. Always refreshed when serving a cached snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_enabled: Option<bool>,
     pub node: String,
     pub os: String,
     #[serde(default)]
@@ -462,13 +465,18 @@ pub struct HeavyLockGuard {
 }
 
 impl HeavyLockGuard {
-    pub async fn acquire(wait: Duration, cancel_file: Option<&Path>) -> Result<Self> {
+    pub async fn acquire(
+        wait: Duration,
+        cancel_file: Option<&Path>,
+        generation: u64,
+    ) -> Result<Self> {
         let path = heavy_lock_path().context("could not locate heavy.lock path")?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
         let deadline = Instant::now() + wait;
         loop {
+            super::participation::check(generation)?;
             if cancel_file.is_some_and(Path::exists) {
                 anyhow::bail!("canceled while waiting for {}", path.display());
             }
@@ -1173,8 +1181,7 @@ fn windows_suspend_or_resume_tree(root_pid: u32, suspend: bool) -> Result<()> {
 
 /// Returns `(program, args)` wrapped with `systemd-run --user --scope` on Linux
 /// when a per-job `memory_limit_mib` is requested and the user systemd bus is
-/// reachable. Returns the original command untouched on other OSes or when
-/// systemd user scopes are unavailable.
+/// reachable. macOS uses the same background policy as render-worker.py.
 pub fn wrap_memory_limited_command(
     argv: &[String],
     memory_limit_mib: Option<u64>,
@@ -1215,6 +1222,30 @@ pub fn wrap_memory_limited_command(
         return ("systemd-run".to_owned(), args);
     }
     let _ = (memory_limit_mib, scope_tag);
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = vec!["-b".to_owned(), "-c".to_owned(), "utility".to_owned()];
+        if let Some(free) = local_memory_mib().1 {
+            let budget = free.saturating_sub(3072).max(1);
+            let limit = memory_limit_mib.unwrap_or(budget).min(budget);
+            args.extend(["-m".to_owned(), limit.to_string()]);
+        }
+        args.push(first.clone());
+        if Path::new(first)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("blender"))
+            && !argv
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "-t" || arg == "--threads" || arg.starts_with("--threads="))
+        {
+            let cores = std::thread::available_parallelism().map_or(2, usize::from);
+            args.extend(["--threads".to_owned(), (cores / 2).max(1).to_string()]);
+        }
+        args.extend_from_slice(&argv[1..]);
+        ("/usr/sbin/taskpolicy".to_owned(), args)
+    }
+    #[cfg(not(target_os = "macos"))]
     (first.clone(), argv[1..].to_vec())
 }
 
@@ -1610,6 +1641,7 @@ impl GuardMonitor {
             .map(|f| f.saturating_sub(reserved_vram_mib));
 
         GuardSnapshot {
+            pool_enabled: None,
             node: self.node.clone(),
             os: std::env::consts::OS.to_owned(),
             cpu_count: std::thread::available_parallelism()
@@ -1794,6 +1826,16 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
 /// `guard-state.json` maintained by `host --managed` when recent (< 15 s) or
 /// sampling live on demand when the host isn't running.
 pub fn local_snapshot() -> GuardSnapshot {
+    let mut snapshot = load_snapshot();
+    let enabled = super::participation::enabled();
+    snapshot.pool_enabled = Some(enabled);
+    // Also signal a hold to clients predating pool_enabled. Never feed this
+    // preference back into the memory monitor's pause/resume decisions.
+    snapshot.holding_new_jobs |= !enabled;
+    snapshot
+}
+
+fn load_snapshot() -> GuardSnapshot {
     if env_u64("CL_GUARD_FAKE_FREE_MIB").is_none()
         && let Some(path) = guard_state_path()
         && let Ok(bytes) = fs::read(&path)
@@ -1856,6 +1898,9 @@ pub async fn fetch_remote_snapshot(device: &str, port: u16) -> Result<GuardSnaps
 /// (accounting for running + waiting reservations and whole-GPU exclusivity)
 /// to admit a job with `req`.
 pub fn can_admit(snap: &GuardSnapshot, req: &JobResources, is_unreal: bool) -> Result<(), String> {
+    if snap.pool_enabled == Some(false) {
+        return Err(format!("{} is out of the compute pool", snap.node));
+    }
     if snap.holding_new_jobs {
         return Err(format!(
             "{} load guard is {} ({} MiB free < {} MiB warn)",
@@ -1869,12 +1914,17 @@ pub fn can_admit(snap: &GuardSnapshot, req: &JobResources, is_unreal: bool) -> R
         .effective_ram_free_mib
         .or(snap.ram_free_mib)
         .unwrap_or(0);
+    let headroom = if matches!(snap.os.as_str(), "macos" | "darwin") {
+        snap.policy.act_mib.max(3072)
+    } else {
+        snap.policy.act_mib
+    };
     let needed_ram = if is_unreal {
         snap.policy
             .unreal_min_free_mib
-            .max(snap.policy.act_mib.saturating_add(req.reserve_ram_mib))
+            .max(headroom.saturating_add(req.reserve_ram_mib))
     } else {
-        snap.policy.act_mib.saturating_add(req.reserve_ram_mib)
+        headroom.saturating_add(req.reserve_ram_mib)
     };
     if eff_ram < needed_ram {
         return Err(format!(

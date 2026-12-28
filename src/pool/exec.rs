@@ -15,8 +15,8 @@ use tokio::task::JoinSet;
 
 use super::guard::{self, HeavyLockGuard, JobResources, WaitingGuard, WaitingReservation};
 use super::{
-    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_status, hide_window, home_dir,
-    local_memory_mib, probe_local_node,
+    LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_for, hide_window, home_dir,
+    local_memory_mib, participation,
 };
 use crate::lan::Route;
 
@@ -731,6 +731,7 @@ pub(super) fn job_resources_for(
 /// when `lock != LockMode::None`.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn admit_local_job(
+    generation: u64,
     run_id: &str,
     job_id: &str,
     kind: &str,
@@ -741,6 +742,7 @@ pub(super) async fn admit_local_job(
     res: &JobResources,
     cancel_file: Option<&Path>,
 ) -> Result<Option<HeavyLockGuard>> {
+    participation::check(generation)?;
     let is_unreal = is_unreal_job(kind, argv);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let _waiting = WaitingGuard::register(&WaitingReservation {
@@ -762,12 +764,13 @@ pub(super) async fn admit_local_job(
 
     let heavy_guard = if lock != LockMode::None {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        Some(HeavyLockGuard::acquire(remaining, cancel_file).await?)
+        Some(HeavyLockGuard::acquire(remaining, cancel_file, generation).await?)
     } else {
         None
     };
 
     loop {
+        participation::check(generation)?;
         if cancel_file.is_some_and(Path::exists) {
             bail!("canceled while waiting for local load guard admission");
         }
@@ -862,6 +865,28 @@ pub(super) struct StagePlan {
     pub(super) staged_in_rel: Option<String>,
 }
 
+// Only ask for programs that the Python worker actually inventories.
+// Staged paths, wrappers and arbitrary commands remain eligible.
+fn required_tool(argv: &[String]) -> Option<&'static str> {
+    let name = argv.first()?.trim_matches(['{', '}']).to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    [
+        "blender",
+        "bob",
+        "magick",
+        "ffmpeg",
+        "ffprobe",
+        "gltfpack",
+        "gltf-transform",
+        "g++",
+        "cargo",
+        "node",
+        "uv",
+    ]
+    .into_iter()
+    .find(|tool| *tool == name)
+}
+
 pub(super) async fn pick_target_worker(
     cfg: &PoolConfig,
     opts: &RunOptions,
@@ -870,6 +895,7 @@ pub(super) async fn pick_target_worker(
     if req.eq_ignore_ascii_case("local")
         || req.eq_ignore_ascii_case("ubuntu") && cfg!(target_os = "linux")
     {
+        participation::generation()?;
         return Ok(None);
     }
     if cfg.is_excluded(req) {
@@ -879,6 +905,13 @@ pub(super) async fn pick_target_worker(
         let w = cfg
             .find_worker(req)
             .with_context(|| format!("unknown or disabled pool worker `{req}`"))?;
+        let node = super::probe_remote_node(&w, None, opts.via).await;
+        ensure!(
+            node.online && node.error.is_none(),
+            "cannot check {req}: {}",
+            node.error.as_deref().unwrap_or("offline")
+        );
+        ensure!(node.pool_enabled, "{req} is out of the compute pool");
         return Ok(Some(w));
     }
 
@@ -886,7 +919,7 @@ pub(super) async fn pick_target_worker(
     // exclusivity, and guard hold state across both PCs. Prefer an online
     // remote peer with headroom; spill to local only when local has headroom
     // and is not busy or holding.
-    let status = gather_status(cfg).await;
+    let status = gather_for(cfg, required_tool(&opts.command), opts.via).await;
     let kind = infer_kind(&opts.command, opts.kind.as_deref());
     let is_unreal = is_unreal_job(&kind, &opts.command);
     let remote_only_auto = is_remote_only_in_auto(opts.kind.as_deref(), &kind, &opts.command)
@@ -895,10 +928,7 @@ pub(super) async fn pick_target_worker(
     let mut fallback_remote: Option<WorkerConfig> = None;
     let mut best_admitted: Option<(u64, WorkerConfig)> = None;
     for node in &status.remotes {
-        if !node.online || node.error.is_some() {
-            continue;
-        }
-        let Some(w) = cfg.find_worker(&node.name) else {
+        let Some(w) = cfg.eligible_worker(node) else {
             continue;
         };
         if fallback_remote.is_none() {
@@ -960,12 +990,20 @@ pub(super) async fn pick_target_worker(
         .guard
         .as_ref()
         .is_none_or(|g| guard::can_admit(g, &local_res, is_unreal).is_ok());
-    if !status.local.busy && local_admitted && local_eff_free >= opts.local_min_free_mib {
+    if status.local.pool_enabled
+        && !status.local.busy
+        && local_admitted
+        && local_eff_free >= opts.local_min_free_mib
+    {
         return Ok(None);
     }
     if let Some(w) = fallback_remote {
         return Ok(Some(w));
     }
+    ensure!(
+        status.local.pool_enabled,
+        "No eligible worker. This computer is out of the compute pool"
+    );
     Ok(None)
 }
 
@@ -979,7 +1017,9 @@ async fn run_local_task(
     let (ram_total_mib, _) = local_memory_mib();
     let kind = infer_kind(&opts.command, opts.kind.as_deref());
     let res = job_resources_for(opts, ram_total_mib);
+    let generation = participation::generation()?;
     let _heavy_lock = admit_local_job(
+        generation,
         run_id,
         job_id,
         &kind,
@@ -1094,9 +1134,10 @@ async fn run_local_task(
     }
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("could not start local command `{prog}`"))?;
+    let (mut child, _running) = participation::launch(generation, || {
+        cmd.spawn()
+            .with_context(|| format!("could not start local command `{prog}`"))
+    })?;
     #[cfg(windows)]
     let win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
         .ok()
@@ -1307,10 +1348,15 @@ pub(super) async fn stage_remote_inputs(
                 .output(),
         )
         .await
-            && out.status.success()
         {
+            if !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("Compute pool is off")
+            {
+                bail!("{} is out of the compute pool", worker.name);
+            }
             let raw = String::from_utf8_lossy(&out.stdout);
-            if let Some(start) = raw.find('{')
+            if out.status.success()
+                && let Some(start) = raw.find('{')
                 && let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw[start..])
             {
                 if let Some(v) = doc.get("in_rel").and_then(serde_json::Value::as_str) {
@@ -1822,13 +1868,10 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     }
 
     let started = Instant::now();
-    let status = gather_status(cfg).await;
+    let status = gather_for(cfg, required_tool(&opts.command), opts.via).await;
     let mut remote_workers: Vec<(WorkerConfig, usize)> = Vec::new();
     for node in &status.remotes {
-        if !node.online || node.error.is_some() {
-            continue;
-        }
-        if let Some(w) = cfg.find_worker(&node.name) {
+        if let Some(w) = cfg.eligible_worker(node) {
             let slots = if matches!(opts.lock, LockMode::Cpu | LockMode::None) {
                 opts.room_workers.max(1).min(total_chunks)
             } else {
@@ -1838,8 +1881,9 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         }
     }
 
-    let local_node = probe_local_node(cfg);
-    let mut use_local = opts.split && (total_chunks > 1 || remote_workers.is_empty());
+    let local_node = &status.local;
+    let mut use_local =
+        local_node.pool_enabled && opts.split && (total_chunks > 1 || remote_workers.is_empty());
     if use_local && !remote_workers.is_empty() && opts.lock != LockMode::None && local_node.busy {
         eprintln!(
             "[cl map] Skipping local worker (busy / heavy.lock held); remote peers will handle all chunks."
@@ -2020,6 +2064,7 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
                 if abort.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
+                if !participation::enabled() { return; }
                 if let (_, Some(avail)) = local_memory_mib()
                     && avail < min_ram
                 {
@@ -2113,7 +2158,17 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     }
 
     let comp_map = completed.lock().await.clone();
-    let fail_vec = failures.lock().await.clone();
+    let mut fail_vec = failures.lock().await.clone();
+    // If every worker left, unclaimed chunks must not be reported as successes.
+    for (chunk, items) in queue.lock().await.drain(..) {
+        fail_vec.push(ChunkFailure {
+            chunk,
+            items,
+            node: "unassigned".into(),
+            exit_code: 1,
+            error: Some("No remaining worker to run this chunk".into()),
+        });
+    }
     let elapsed_s = round2(started.elapsed().as_secs_f64());
     let ok = fail_vec.is_empty();
     eprintln!(
@@ -2170,7 +2225,11 @@ fn build_fallback_unix_command(
          RENDER_WORK=\"$HOME/{remote_job_rel}\" RENDER_SHARED=\"$HOME/{shared_rel}\" \
          RENDER_MOUNT=\"$HOME/{root}/_shared\" && \
          export RENDER_IN RENDER_OUT RENDER_WORK RENDER_SHARED RENDER_MOUNT && \
-         mkdir -p \"$RENDER_OUT\" && cd \"$RENDER_WORK\" && {joined}"
+         mkdir -p \"$RENDER_OUT\" && cd \"$RENDER_WORK\" && \
+         if [ -x \"$HOME/.local/bin/cl\" ] && \"$HOME/.local/bin/cl\" pool participation --help >/dev/null 2>&1; then \
+             \"$HOME/.local/bin/cl\" pool worker-exec -- {joined}; \
+         elif [ ! -e \"$HOME/.local/share/Alterra/pool-participation.json\" ]; then {joined}; \
+         else echo 'Update cl on this worker to run pool jobs' >&2; exit 1; fi"
     )
 }
 

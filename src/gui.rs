@@ -19,6 +19,7 @@ mod hardware;
 #[cfg(any(target_os = "linux", windows))]
 mod internet_sharing;
 mod phone;
+mod pool_control;
 mod power;
 mod renders;
 mod screen;
@@ -1109,6 +1110,7 @@ struct Gui {
     agents: agents::AgentsView,
     /// The Screen card's Renders view (compute pool jobs, load guard, outputs).
     renders: renders::RendersView,
+    pool_control: pool_control::PoolControl,
     display_topology_error: Option<String>,
     /// Last Mode command submitted; suppresses combo re-fire until the job finishes.
     display_mode_inflight: Option<(String, u32, u32, u32, bool)>,
@@ -1280,6 +1282,7 @@ impl Gui {
             display_topology_job: task::BgTask::default(),
             agents: agents::AgentsView::default(),
             renders: renders::RendersView::default(),
+            pool_control: Default::default(),
             display_topology_error: None,
             display_mode_inflight: None,
             display_topology_at: None,

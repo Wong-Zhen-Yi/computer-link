@@ -1092,7 +1092,14 @@ impl Gui {
                             _ => "RAM ?".to_owned(),
                         };
                         let mut parts = vec![
-                            format!("{name}: {}", snap.state.as_str().to_uppercase()),
+                            format!(
+                                "{name}: {}",
+                                if snap.pool_enabled == Some(false) {
+                                    "POOL OFF".to_owned()
+                                } else {
+                                    snap.state.as_str().to_uppercase()
+                                }
+                            ),
                             ram,
                         ];
                         if let (Some(vfree), Some(vtot)) = (snap.vram_free_mib, snap.vram_total_mib)
@@ -2569,6 +2576,7 @@ mod tests {
 
     fn sample_guard(node: &str) -> GuardSnapshot {
         GuardSnapshot {
+            pool_enabled: Some(true),
             node: node.into(),
             os: "windows".into(),
             cpu_count: 16,

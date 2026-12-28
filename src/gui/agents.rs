@@ -412,8 +412,14 @@ impl Gui {
                             (_, Some(raw)) => format!("{:.1}G free", raw as f64 / 1024.0),
                             _ => "RAM ?".to_owned(),
                         };
-                        let mut label =
-                            format!("{name}: {} · {ram}", snap.state.as_str().to_uppercase());
+                        let mut label = format!(
+                            "{name}: {} · {ram}",
+                            if snap.pool_enabled == Some(false) {
+                                "POOL OFF".to_owned()
+                            } else {
+                                snap.state.as_str().to_uppercase()
+                            }
+                        );
                         if !snap.running.is_empty() || !snap.waiting.is_empty() {
                             label.push_str(&format!(
                                 " · {} run / {} wait",

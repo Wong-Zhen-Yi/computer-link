@@ -86,7 +86,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
-| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on a Windows worker. See "Compute pool jobs" |
+| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on remote workers. See "Compute pool jobs" |
 | `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -2035,6 +2035,47 @@ guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
 `scripts/render-offload/render-worker.py`, which `render-offload deploy-worker`
 installs as `~/.local/bin/render-worker.py` there.
 
+- **Participation** is per account on the executing computer. The launcher and
+  `cl pool participation [off|on]` use `src/pool/participation.rs`. They atomically
+  replace `~/.local/share/Alterra/pool-participation.json` with an `enabled`
+  boolean and an increasing `generation`. Missing means enabled at generation 0
+  for compatibility. Unreadable or malformed records close admission. Neither
+  hosting nor the submitting computer's `pool.json` owns this setting.
+- **Drain on disable.** Queued jobs keep the generation they joined, including
+  across the detached supervisor handoff. Lock and memory waits check it.
+  Immediately before spawn, the worker checks it again under `pool-launch.lock`
+  (flock on Unix, overlapping byte locks on Windows). Changing participation
+  takes the same lock. A queued job that misses an off/on cycle fails without
+  running. A command that already started keeps its normal supervision.
+  The switch never signals processes or changes memory-pressure enforcement.
+  Native jobs hold a shared `pool-running.lock` through finalization. Python
+  publishes its active record under the launch lock and removes it after
+  saving the log and terminal state. The launcher checks these directly,
+  including the live supervisor while output is finalized. It withholds
+  the pack-up message for an outdated worker or an active host transfer.
+  Result collection remains possible while off and can happen later.
+- **Routing.** The host overlays fresh `pool_enabled` on cached guard JSON,
+  also setting `holding_new_jobs` for older clients. Worker status supplies
+  the same flag when the guard is old or unavailable. Off nodes stay online
+  for status, logs and results. Explicit dispatch, auto selection (including
+  busy fallbacks) and split maps exclude them. For known direct commands,
+  auto and map also consult the Python worker's tool inventory. Staged scripts
+  and arbitrary commands can still run. Updated Unix peers without Python
+  use `cl pool worker-exec` to supervise the staged command. An older bare
+  shell fallback is allowed only in the absence of a participation file.
+- **Remote macOS workers.** The Python worker reads `vm_stat` and `hw.memsize`
+  using the same accounting as `src/hardware.rs`. Apple silicon reports the
+  chip name without a second VRAM budget. CPU and GPU jobs share `heavy.lock`
+  unless the caller requests `--lock none`. Under the lock the worker waits
+  for the larger of the job minimum and reserved RAM plus 3072 MiB. A canceled
+  or expired wait never starts the command. It passes the smaller of the requested
+  limit (when set) and available RAM minus 3072 MiB to `taskpolicy -m` at launch.
+  `taskpolicy -b -c utility` applies background scheduling to the command and
+  children. This is a launch-time budget, not a GPU utilization limit.
+  Direct Blender commands default to half the logical CPUs, respect an explicit
+  thread count and select Metal through the Cycles hook unless
+  `RENDER_OFFLOAD_CPU=1`. Native Mac jobs use the same background priority,
+  desktop headroom and Blender thread default. The Cycles hook is Python-only.
 - **Folders of a job on the worker** (`~/cl-renders/<job>/`):
   `in/` is kept between runs, so syncs and builds stay incremental;
   `runs/<run_id>/out` is that run's `{out}`, and nothing else writes to it;

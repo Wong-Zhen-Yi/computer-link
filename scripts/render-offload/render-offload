@@ -380,6 +380,25 @@ def read_local_active_jobs() -> list[dict]:
     return live
 
 
+def local_generation() -> int | None:
+    # Same per-user admission record as cl pool and render-worker.py.
+    try:
+        state = json.loads((ACTIVE_JOBS_DIR.parent / "pool-participation.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    if isinstance(state, dict) and state.get("enabled") is True:
+        generation = state.get("generation")
+        if type(generation) is int and 0 <= generation < 2**64:
+            return generation
+    return None
+
+
+def room_available(st: dict) -> bool:
+    return bool(st.get("online") and st.get("hosting") and not st.get("error") and st.get("pool_enabled", True))
+
+
 def probe_local(cfg: dict) -> dict:
     w = cfg["workers"]["ubuntu"]
     lock_path = Path(os.path.expanduser(w["lock_path"]))
@@ -445,6 +464,7 @@ def probe_local(cfg: dict) -> dict:
     }
     return {
         "name": "ubuntu",
+        "pool_enabled": local_generation() is not None,
         "device": w["device"],
         "os": "linux",
         "online": True,
@@ -565,6 +585,8 @@ def pick_worker(
 ) -> str:
     if requested != "auto":
         st = statuses[requested]
+        if not st.get("pool_enabled", True):
+            raise SystemExit(f"Target `{requested}` is out of the compute pool.")
         if not st.get("online"):
             raise SystemExit(f"Target `{requested}` is offline.")
         if requested != "ubuntu" and not st.get("hosting"):
@@ -574,6 +596,8 @@ def pick_worker(
         return requested
 
     def eligible(st: dict) -> tuple[bool, str]:
+        if not st.get("pool_enabled", True):
+            return False, "out of pool"
         if not st.get("online"):
             return False, "offline"
         if st["name"] != "ubuntu" and not st.get("hosting"):
@@ -598,7 +622,7 @@ def pick_worker(
     ubu_ok, _ = eligible(ubu)
 
     if is_remote_only_in_auto(argv=argv, kind=kind, required_renderer=required_renderer):
-        if room.get("online") and room.get("hosting") and not room.get("error"):
+        if room_available(room) and (not required_renderer or (room.get("renderers") or {}).get(required_renderer)):
             return "room-pc"
         raise SystemExit(
             f"Remote worker `room-pc` is unavailable ({room_why}). "
@@ -611,6 +635,8 @@ def pick_worker(
     if ubu_ok and not room_ok:
         return "ubuntu"
     if not room_ok and not ubu_ok:
+        if not ubu.get("pool_enabled", True):
+            raise SystemExit("No eligible pool worker")
         return "ubuntu"
 
     room_busy = bool(room.get("busy")) or int(room.get("queued_jobs") or 0) > 0
@@ -643,7 +669,9 @@ def resolve_target(
     kind: str | None = None,
 ) -> str:
     check_target_allowed(cfg, requested)
-    if requested != "auto":
+    if requested == "ubuntu":
+        if local_generation() is None:
+            raise SystemExit("This computer is out of the compute pool")
         return requested
     statuses = gather_status(cfg)
     return pick_worker(
@@ -792,6 +820,9 @@ def run_on_ubuntu(
     shared_dir: str | None = None,
     timeout_sec: int | None = None,
 ) -> int:
+    generation = local_generation()
+    if generation is None:
+        raise SystemExit("This computer is out of the compute pool")
     w = cfg["workers"]["ubuntu"]
     lock_path = Path(os.path.expanduser(w["lock_path"]))
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -861,6 +892,8 @@ def run_on_ubuntu(
         with lock_path.open("a+b") as fh:
             deadline = time.monotonic() + max(0, wait_sec)
             while True:
+                if local_generation() != generation:
+                    raise SystemExit("This computer left the compute pool while waiting")
                 try:
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
@@ -879,24 +912,29 @@ def run_on_ubuntu(
                         f"Insufficient disk on ubuntu: {st['disk_free_mib']} MiB < {min_disk_mib} MiB"
                     )
                 print(f"[render-offload] Running locally on ubuntu: {' '.join(resolved_argv)}", flush=True)
-                proc = subprocess.Popen(resolved_argv, cwd=resolved_cwd, env=env, start_new_session=True)
-                active_file.write_text(
-                    json.dumps(
-                        {
-                            "run_id": run_id,
-                            "job": job_label,
-                            "kind": infer_kind_from_argv(resolved_argv, kind),
-                            "lane": "heavy",
-                            "pid": proc.pid,
-                            "worker_pid": os.getpid(),
-                            "started_ms": int(time.time() * 1000),
-                            "cmd": " ".join(resolved_argv)[:200],
-                            "cancel_file": str(cancel_file),
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
+                with (ACTIVE_JOBS_DIR.parent / "pool-launch.lock").open("a+b") as gate:
+                    fcntl.flock(gate, fcntl.LOCK_EX)
+                    if local_generation() != generation:
+                        raise SystemExit("This computer left the compute pool while waiting")
+                    proc = subprocess.Popen(resolved_argv, cwd=resolved_cwd, env=env, start_new_session=True)
+                    active_file.write_text(
+                        json.dumps(
+                            {
+                                "run_id": run_id,
+                                "job": job_label,
+                                "kind": infer_kind_from_argv(resolved_argv, kind),
+                                "lane": "heavy",
+                                "pid": proc.pid,
+                                "pool_worker": True,
+                                "worker_pid": os.getpid(),
+                                "started_ms": int(time.time() * 1000),
+                                "cmd": " ".join(resolved_argv)[:200],
+                                "cancel_file": str(cancel_file),
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
                 canceled = False
                 timed_out = False
                 exec_deadline = (time.monotonic() + timeout_sec) if timeout_sec and timeout_sec > 0 else None
@@ -1013,8 +1051,9 @@ def stage_on_room_pc(
             if not ephemeral:
                 add_remote_job_cache(cache_key)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            if "Compute pool is off" in str(exc):
+                raise SystemExit(str(exc)) from exc
         parts = [
             rf'(if not exist "{remote_job_win}\in" mkdir "{remote_job_win}\in")',
             rf'(if not exist "{remote_job_win}\runs\{run_id}\out" mkdir "{remote_job_win}\runs\{run_id}\out")',
@@ -1392,6 +1431,8 @@ def cmd_status(args: argparse.Namespace, cfg: dict) -> int:
                 state = f"BUSY (heavy + cpu {cpu_used}/{cpu_tot})"
         elif st.get("cpu_busy") and not st.get("busy"):
             state = "READY (cpu-light busy)"
+        if not st.get("pool_enabled", True):
+            state = "POOL OFF"
         print(f"  {name:<8} [{state}]  device={st['device']} ({st['os']}, path={st.get('path')})")
         if st.get("error"):
             print(f"           error: {st['error']}")
@@ -1764,7 +1805,16 @@ def cmd_blender(args: argparse.Namespace, cfg: dict) -> int:
                 raise SystemExit("--split requires --start S --end E with E > S")
             statuses = gather_status(cfg)
             total_frames = args.end - args.start + 1
-            room_ok = statuses["room-pc"].get("online") and statuses["room-pc"].get("hosting")
+            room_ok = room_available(statuses["room-pc"])
+            if not statuses["ubuntu"]["pool_enabled"]:
+                if not room_ok:
+                    raise SystemExit("No eligible pool worker")
+                return run_on_room_pc(
+                    cfg, argv=build_blender_argv(None, args.start, args.end, for_local_ubuntu=False),
+                    sync_ins=sync_ins, files=files, out_dir=args.out, job_name=args.job, via=args.via,
+                    cwd=None, env_extra=env_remote, wait_sec=args.wait, min_free_mib=args.min_free_mib,
+                    min_disk_mib=1024, keep_remote=args.keep_remote, excludes=excludes, kind="render",
+                )
             if not room_ok:
                 print("[render-offload] room-pc unavailable; running full range on ubuntu.", flush=True)
                 return run_on_ubuntu(
@@ -2330,7 +2380,7 @@ def cmd_map(args: argparse.Namespace, cfg: dict) -> int:
     env_extra = parse_env_pairs(args.env)
 
     statuses = gather_status(cfg)
-    room_ready = bool(statuses["room-pc"].get("online") and statuses["room-pc"].get("hosting") and not statuses["room-pc"].get("error"))
+    room_ready = room_available(statuses["room-pc"])
     if not room_ready and not args.split:
         raise SystemExit("room-pc is unavailable; pass --split to allow Ubuntu execution.")
 
@@ -2341,7 +2391,7 @@ def cmd_map(args: argparse.Namespace, cfg: dict) -> int:
             room_workers = min(len(chunks), max(1, int(args.room_workers or 2)))
         else:
             room_workers = min(len(chunks), max(1, min(2, int(args.gpu_slots))))
-    use_ubuntu = bool(args.split) and (len(chunks) > 1 or not room_ready)
+    use_ubuntu = statuses["ubuntu"]["pool_enabled"] and bool(args.split) and (len(chunks) > 1 or not room_ready)
     if use_ubuntu and _local_mem_available_mib() < args.ubuntu_min_free_mib:
         print(
             f"[render-offload] Skipping Ubuntu worker (free RAM {_local_mem_available_mib()} MiB < {args.ubuntu_min_free_mib} MiB)",
@@ -2513,8 +2563,10 @@ def cmd_batch(args: argparse.Namespace, cfg: dict) -> int:
         raise SystemExit("Batch input must be a non-empty JSON list of job objects")
 
     statuses = gather_status(cfg)
-    room_ready = bool(statuses["room-pc"].get("online") and statuses["room-pc"].get("hosting"))
-    available = (["room-pc", "ubuntu"] if room_ready else ["ubuntu"])
+    room_ready = room_available(statuses["room-pc"])
+    available = (["room-pc"] if room_ready else []) + (["ubuntu"] if statuses["ubuntu"]["pool_enabled"] else [])
+    if not available:
+        raise SystemExit("No eligible pool worker")
     print(f"[render-offload] Batch of {len(jobs)} job(s) across: {', '.join(available)}", flush=True)
 
     # Separate per-node queues + shared auto queue: zero busy-wait spinning!
@@ -2533,7 +2585,10 @@ def cmd_batch(args: argparse.Namespace, cfg: dict) -> int:
         min_vram = int(job.get("min_vram_mib", 0))
         lock_mode = str(job.get("lock") or job.get("lock_mode") or "auto").lower()
         if forced == "ubuntu" or (min_vram > 0 and min_vram > room_vram):
-            q_ubu.put((idx, job))
+            if "ubuntu" in available:
+                q_ubu.put((idx, job))
+            else:
+                results.append((idx, "ubuntu", 1))
         elif forced == "room-pc":
             if not room_ready:
                 results.append((idx, "room-pc", 1))
@@ -2607,7 +2662,7 @@ def cmd_batch(args: argparse.Namespace, cfg: dict) -> int:
             execute_one(node_name, idx, job)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        futs = [pool.submit(drain, "ubuntu", q_ubu, q_auto)]
+        futs = [pool.submit(drain, "ubuntu", q_ubu, q_auto)] if "ubuntu" in available else []
         if room_ready:
             futs.append(pool.submit(drain, "room-pc", q_room, q_auto))
             if not q_room_cpu.empty():
@@ -2740,7 +2795,7 @@ def cmd_should_offload(args: argparse.Namespace, cfg: dict) -> int:
     statuses = gather_status(cfg)
     ubu = statuses["ubuntu"]
     room = statuses["room-pc"]
-    room_ready = bool(room.get("online") and room.get("hosting") and not room.get("error"))
+    room_ready = room_available(room)
     ubu_ram = ubu.get("ram_free_mib") or 0
     room_ram = room.get("ram_free_mib") or 0
     ubu_busy = bool(ubu.get("busy"))
@@ -2749,7 +2804,12 @@ def cmd_should_offload(args: argparse.Namespace, cfg: dict) -> int:
     target = "ubuntu"
     reason = "Ubuntu is idle with ample RAM for light local work."
 
-    if not room_ready:
+    if not ubu["pool_enabled"]:
+        if not room_ready:
+            raise SystemExit("No eligible pool worker")
+        target = "room-pc"
+        reason = "Ubuntu is out of the compute pool."
+    elif not room_ready:
         target = "ubuntu"
         reason = "room-pc is offline or not hosting."
     elif args.min_vram_mib > 8151:

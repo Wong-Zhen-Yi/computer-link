@@ -1709,6 +1709,7 @@ impl Gui {
                     self.phone_panel = Some(Default::default());
                 }
             });
+            self.pool_control.show(ui, !host_transfers.is_empty());
         });
     }
 

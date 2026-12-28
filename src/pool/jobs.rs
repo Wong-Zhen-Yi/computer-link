@@ -243,6 +243,8 @@ fn is_finished_status(status: &str) -> bool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LocalDetachedSpec {
+    #[serde(default)]
+    generation: u64,
     run_id: String,
     job: String,
     kind: String,
@@ -344,7 +346,7 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     })
 }
 
-fn is_local_pid_alive(pid: u32) -> bool {
+pub(super) fn is_local_pid_alive(pid: u32) -> bool {
     if pid <= 1 {
         return false;
     }
@@ -644,6 +646,7 @@ fn submit_local(
     run_id: &str,
 ) -> Result<SubmitReport> {
     let t0 = Instant::now();
+    let generation = super::participation::generation()?;
     let (_, avail_mib) = local_memory_mib();
     if let Some(avail) = avail_mib {
         ensure!(
@@ -687,6 +690,7 @@ fn submit_local(
     let (ram_total_mib, _) = local_memory_mib();
     let resources = job_resources_for(opts, ram_total_mib);
     let spec = LocalDetachedSpec {
+        generation,
         run_id: run_id.to_owned(),
         job: job_id.to_owned(),
         kind: kind.clone(),
@@ -867,6 +871,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
     }
 
     let _heavy_lock = match admit_local_job(
+        spec.generation,
         &spec.run_id,
         &spec.job,
         &spec.kind,
@@ -942,24 +947,28 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         });
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let code = if e.kind() == std::io::ErrorKind::NotFound {
-                127
-            } else {
-                1
-            };
-            let msg = format!("could not start `{prog}`: {e}");
-            let _ = writeln!(log_fh, "[cl-pool:local:{}] ERROR: {msg}", spec.job);
-            state.status = "failed".to_owned();
-            state.exit_code = Some(code);
-            state.finished_ms = Some(now_ms());
-            state.error = Some(msg);
-            let _ = write_json_atomic(&spec.state_file, &state);
-            return Ok(code);
-        }
-    };
+    let (mut child, _running) =
+        match super::participation::launch(spec.generation, || Ok(cmd.spawn()?)) {
+            Ok(c) => c,
+            Err(e) => {
+                let code = if e
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    127
+                } else {
+                    1
+                };
+                let msg = format!("could not start `{prog}`: {e}");
+                let _ = writeln!(log_fh, "[cl-pool:local:{}] ERROR: {msg}", spec.job);
+                state.status = "failed".to_owned();
+                state.exit_code = Some(code);
+                state.finished_ms = Some(now_ms());
+                state.error = Some(msg);
+                let _ = write_json_atomic(&spec.state_file, &state);
+                return Ok(code);
+            }
+        };
     #[cfg(windows)]
     let win_job = guard::WindowsMemoryJob::new(res.memory_limit_mib)
         .ok()
@@ -1828,6 +1837,10 @@ struct LocalLive {
     status: String,
     owner: Option<String>,
     cancel_file: PathBuf,
+}
+
+pub(super) fn has_live_local_jobs() -> bool {
+    !local_live_jobs("cl-renders").is_empty()
 }
 
 /// Every local job that can still be cancelled: detached runs that are queued,

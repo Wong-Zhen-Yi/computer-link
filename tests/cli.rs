@@ -32,6 +32,8 @@ fn render_worker_script_passes_its_own_tests() {
     let output = match Command::new(python)
         .args(args)
         .args(["-B", script])
+        .env("CL_TEST_POOL_BINARY", env!("CARGO_BIN_EXE_computer-link"))
+        .env("COMPUTER_LINK_NO_HISTORY", "1")
         .output()
     {
         Ok(output) => output,

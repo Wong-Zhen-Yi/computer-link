@@ -8,6 +8,7 @@ pub mod dag;
 pub mod exec;
 pub mod guard;
 pub mod jobs;
+pub mod participation;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -224,6 +225,15 @@ impl PoolConfig {
             .any(|e| e.eq_ignore_ascii_case(name.trim()))
     }
 
+    // Filter before choosing even a busy fallback. Result collection and
+    // cancellation deliberately use the configured worker list instead.
+    fn eligible_worker(&self, node: &NodeStatus) -> Option<WorkerConfig> {
+        if !node.online || !node.pool_enabled || node.error.is_some() {
+            return None;
+        }
+        self.find_worker(&node.name)
+    }
+
     pub fn find_worker(&self, query: &str) -> Option<WorkerConfig> {
         let q = query.trim();
         if self.is_excluded(q) {
@@ -327,8 +337,14 @@ fn detect_local_mount() -> Option<String> {
 }
 
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+    // Match Path.home() used by the worker, including Windows shells that set HOME.
+    let (first, second) = if cfg!(windows) {
+        ("USERPROFILE", "HOME")
+    } else {
+        ("HOME", "USERPROFILE")
+    };
+    std::env::var_os(first)
+        .or_else(|| std::env::var_os(second))
         .map(PathBuf::from)
 }
 
@@ -347,6 +363,7 @@ pub(super) fn hide_window(cmd: &mut Command) {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeStatus {
+    pub pool_enabled: bool,
     pub name: String,
     pub device: String,
     pub os: String,
@@ -494,6 +511,7 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
     let host = snap.node.clone();
 
     NodeStatus {
+        pool_enabled: snap.pool_enabled != Some(false),
         name: "local".to_owned(),
         device: host,
         os: std::env::consts::OS.to_owned(),
@@ -530,7 +548,7 @@ struct DeviceSurveyHint {
 
 /// Asks `worker` for its readings. The survey fields (`hosting`, `commit`,
 /// `route_path`, `can_wake`) are left for `node_with_final_hint` to fill in.
-async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
+async fn probe_remote_node(worker: &WorkerConfig, tool: Option<&str>, via: Route) -> NodeStatus {
     let port = crate::settings::Settings::read_cached()
         .map(|s| s.port)
         .unwrap_or(crate::proto::DEFAULT_PORT);
@@ -543,6 +561,7 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
     // status` (which can stall for 12+ seconds on a busy Windows machine).
     if let Some(gs) = remote_guard.as_ref()
         && gs.cpu_count > 0
+        && (gs.pool_enabled == Some(false) || (gs.pool_enabled.is_some() && tool.is_none()))
     {
         return node_from_guard(worker, gs.clone());
     }
@@ -553,19 +572,19 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
     } else if worker.uses_worker_script {
         "python3 ~/.local/bin/render-worker.py status".to_owned()
     } else {
-        "echo __ONLINE__".to_owned()
+        r#"if [ -e "$HOME/.local/share/Alterra/pool-participation.json" ]; then cat "$HOME/.local/share/Alterra/pool-participation.json"; else echo __ONLINE__; fi"#.to_owned()
     };
 
     let mut probe = Command::new(&cl);
     hide_window(&mut probe);
     probe
-        .args(["run", "--via", "auto", &worker.device, &probe_cmd])
+        .args(["run", "--via", via.as_arg(), &worker.device, &probe_cmd])
         .stdin(Stdio::null())
         // A probe is dropped when the survey says the device is offline.
         .kill_on_drop(true);
     // When the guard snapshot already arrived (older host without cpu_count),
     // cap the fallback SSH wait so busy workers never stall pool_status for 12 s.
-    let timeout = if remote_guard.is_some() {
+    let timeout = if remote_guard.is_some() && tool.is_none() {
         std::time::Duration::from_secs(3)
     } else {
         std::time::Duration::from_secs(12)
@@ -573,14 +592,20 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
     let res = tokio::time::timeout(timeout, probe.output()).await;
 
     let Ok(Ok(output)) = res else {
-        if let Some(gs) = remote_guard {
+        if let Some(gs) = remote_guard
+            && gs.pool_enabled.is_some()
+            && tool.is_none()
+        {
             return node_from_guard(worker, gs);
         }
         return node_without_readings(worker, false, Some("probe timed out or failed".to_owned()));
     };
 
     if !output.status.success() {
-        if let Some(gs) = remote_guard {
+        if let Some(gs) = remote_guard
+            && gs.pool_enabled.is_some()
+            && tool.is_none()
+        {
             return node_from_guard(worker, gs);
         }
         return node_without_readings(
@@ -613,7 +638,25 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
             .as_ref()
             .map(|g| queued.max(g.waiting.len()))
             .unwrap_or(queued);
+        let pool_enabled = remote_guard
+            .as_ref()
+            .is_none_or(|gs| gs.pool_enabled != Some(false))
+            && doc
+                .get(if worker.uses_worker_script {
+                    "pool_enabled"
+                } else {
+                    "enabled"
+                })
+                .is_none_or(|value| value.as_bool() == Some(true));
+        let error = tool
+            .filter(|name| {
+                worker.uses_worker_script
+                    && doc["renderers"].is_object()
+                    && doc["renderers"][*name].as_str().is_none()
+            })
+            .map(|name| format!("worker is missing {name}"));
         return NodeStatus {
+            pool_enabled,
             name: worker.name.clone(),
             device: worker.device.clone(),
             os: doc
@@ -664,19 +707,19 @@ async fn probe_remote_node(worker: &WorkerConfig) -> NodeStatus {
                 .and_then(|v| v.as_u64())
                 .or_else(|| remote_guard.as_ref().and_then(|g| g.vram_total_mib)),
             guard: remote_guard,
-            error: None,
+            error,
         };
     }
 
-    if let Some(gs) = remote_guard {
-        return node_from_guard(worker, gs);
+    if !worker.uses_worker_script && output.stdout.starts_with(b"__ONLINE__") {
+        return node_without_readings(worker, true, None);
     }
-
-    node_without_readings(worker, true, None)
+    node_without_readings(worker, true, Some("invalid worker status".into()))
 }
 
 fn node_without_readings(worker: &WorkerConfig, online: bool, error: Option<String>) -> NodeStatus {
     NodeStatus {
+        pool_enabled: online && error.is_none(),
         name: worker.name.clone(),
         device: worker.device.clone(),
         os: worker.os.clone(),
@@ -714,6 +757,7 @@ fn node_from_guard(worker: &WorkerConfig, gs: guard::GuardSnapshot) -> NodeStatu
     let cpu_busy = cpu_slots_used >= cpu_slots_total;
     let busy = gs.heavy_lock_held || gs.running.iter().any(|j| !is_cpu_lane(&j.lane));
     NodeStatus {
+        pool_enabled: gs.pool_enabled != Some(false),
         name: worker.name.clone(),
         device: worker.device.clone(),
         os: gs.os.clone(),
@@ -831,7 +875,20 @@ fn hint_for(hints: &HashMap<String, DeviceSurveyHint>, worker: &WorkerConfig) ->
 }
 
 pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
+    gather_for(cfg, None, Route::Auto).await
+}
+
+async fn gather_for(cfg: &PoolConfig, tool: Option<&'static str>, via: Route) -> PoolStatus {
     let local = probe_local_node(cfg);
+    let workers = status_workers(cfg);
+    if workers.is_empty() {
+        return PoolStatus {
+            local,
+            remotes: Vec::new(),
+            excluded: cfg.excluded.clone(),
+            mount_local: cfg.mount_local.clone(),
+        };
+    }
     let mut hints: HashMap<String, DeviceSurveyHint> = HashMap::new();
     let ts_ids: HashMap<String, String> = match tailnet::status().await {
         Ok(st) => {
@@ -857,7 +914,6 @@ pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
         Err(_) => HashMap::new(),
     };
 
-    let workers = status_workers(cfg);
     let mut set = tokio::task::JoinSet::new();
     let mut waiting = Vec::new();
     for worker in &workers {
@@ -868,17 +924,22 @@ pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
         set.spawn(async move {
             // The sender is dropped only when the whole call is.
             let final_hint = async { rx.await.unwrap_or_default() };
-            node_with_final_hint(&w, start_early, final_hint, probe_remote_node(&w)).await
+            node_with_final_hint(
+                &w,
+                start_early,
+                final_hint,
+                probe_remote_node(&w, tool, via),
+            )
+            .await
         });
     }
 
     // Only the workers' devices: one that is online but not hosting takes the
     // survey's full timeout to answer.
-    if !workers.is_empty()
-        && let Ok(devices) = crate::client::survey_matching(crate::proto::DEFAULT_PORT, |name| {
-            is_worker_device(&workers, name)
-        })
-        .await
+    if let Ok(devices) = crate::client::survey_matching(crate::proto::DEFAULT_PORT, |name| {
+        is_worker_device(&workers, name)
+    })
+    .await
     {
         merge_survey(&mut hints, devices, |key, name| {
             let id = ts_ids.get(key).map(String::as_str).unwrap_or("");
@@ -909,6 +970,17 @@ pub async fn gather_status(cfg: &PoolConfig) -> PoolStatus {
 
 #[derive(Subcommand)]
 pub enum PoolCommand {
+    /// Read or change this computer's participation, even when offline.
+    Participation {
+        #[arg(value_parser = ["on", "off"])]
+        state: Option<String>,
+    },
+    /// Supervise a staged command on a Unix peer without the Python worker.
+    #[command(hide = true)]
+    WorkerExec {
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Show all machines in the compute pool (CPU, RAM, GPU/VRAM, slots, mount, active jobs).
     Status {
         /// Output machine-readable JSON.
@@ -1223,6 +1295,21 @@ fn parse_env_pairs(pairs: &[String]) -> Result<HashMap<String, String>> {
 
 pub async fn main(command: PoolCommand) -> Result<i32> {
     match command {
+        PoolCommand::Participation { state } => {
+            if let Some(value) = state {
+                participation::set(value == "on")?;
+            }
+            println!("{}", serde_json::to_string(&participation::status()?)?);
+            Ok(0)
+        }
+        PoolCommand::WorkerExec { command } => {
+            let generation = participation::generation()?;
+            let (program, args) = guard::wrap_memory_limited_command(&command, None, "worker");
+            let (mut child, _running) = participation::launch(generation, || {
+                Ok(Command::new(program).args(args).spawn()?)
+            })?;
+            Ok(child.wait().await?.code().unwrap_or(1))
+        }
         PoolCommand::Status { json } => cmd_status(json).await,
         PoolCommand::Run(args) => cmd_run(args).await,
         PoolCommand::Submit(args) => cmd_submit(args).await,
@@ -1288,6 +1375,10 @@ pub async fn cmd_status(as_json: bool) -> Result<i32> {
     for node in std::iter::once(&st.local).chain(st.remotes.iter()) {
         let state = if !node.online {
             "OFFLINE".to_owned()
+        } else if node.error.is_some() {
+            "UNAVAILABLE".to_owned()
+        } else if !node.pool_enabled {
+            "POOL OFF".to_owned()
         } else if node.busy {
             format!(
                 "BUSY (cpu {}/{})",
@@ -1770,6 +1861,27 @@ mod tests {
         assert_eq!(node.commit.as_deref(), Some("abc"));
         assert_eq!(node.route_path.as_deref(), Some("direct"));
         assert!(node.can_wake);
+    }
+
+    #[test]
+    fn disabled_guard_stays_visible_but_never_becomes_a_busy_fallback() {
+        let worker = worker("mac", "macbook");
+        let cfg = PoolConfig {
+            workers: vec![worker.clone()],
+            ..serde_json::from_str("{}").unwrap()
+        };
+        let mut snap = guard::local_snapshot();
+        snap.heavy_lock_held = true;
+        snap.pool_enabled = Some(false);
+        let node = node_from_guard(&worker, snap.clone());
+        assert!(node.online && node.busy);
+        assert!(cfg.eligible_worker(&node).is_none());
+        assert!(cfg.find_worker("mac").is_some());
+        snap.pool_enabled = Some(true);
+        assert!(
+            cfg.eligible_worker(&node_from_guard(&worker, snap))
+                .is_some()
+        );
     }
 
     #[test]
