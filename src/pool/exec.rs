@@ -664,6 +664,52 @@ pub(super) fn is_unreal_job(kind: &str, argv: &[String]) -> bool {
         })
 }
 
+pub const BLENDER_POOLING_DISABLED_MSG: &str = "Blender jobs cannot be pooled or fanned out across machines; \
+delegate a single Blender job with `cl pool run` / `cl pool submit` (or MCP `pool_run` / `pool_submit`) instead.";
+
+fn is_blender_token(raw: &str) -> bool {
+    let trimmed =
+        raw.trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '}' | ';' | ',' | '(' | ')'));
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some((_, rhs)) = trimmed.split_once('=')
+        && is_blender_token(rhs)
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with(".blend") || lower.contains("bpy.ops.") {
+        return true;
+    }
+    let name = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let stem = name.strip_suffix(".exe").unwrap_or(name);
+    stem == "blender"
+        || stem == "blender-launcher"
+        || stem
+            .strip_prefix("blender-")
+            .is_some_and(|rest| rest.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Returns true when a command, explicit kind, or staged file list invokes Blender.
+pub(crate) fn is_blender_job(
+    explicit_kind: Option<&str>,
+    argv: &[String],
+    files: &[PathBuf],
+) -> bool {
+    if explicit_kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("blender")) {
+        return true;
+    }
+    if files.iter().any(|p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("blend"))
+    }) {
+        return true;
+    }
+    argv.iter()
+        .any(|arg| is_blender_token(arg) || arg.split_whitespace().any(is_blender_token))
+}
+
 /// Returns true for rendering, baking, and Unreal workloads that must never
 /// silently fall back to a low-RAM local machine (e.g. 16 GB swapless Ubuntu)
 /// when `target == "auto"`. Explicit `--target local` still overrides this.
@@ -672,7 +718,7 @@ pub(crate) fn is_remote_only_in_auto(
     inferred_kind: &str,
     argv: &[String],
 ) -> bool {
-    if is_unreal_job(inferred_kind, argv) {
+    if is_unreal_job(inferred_kind, argv) || is_blender_job(explicit_kind, argv, &[]) {
         return true;
     }
     if let Some(k) = explicit_kind {
@@ -681,20 +727,10 @@ pub(crate) fn is_remote_only_in_auto(
             return true;
         }
     }
-    if matches!(
+    matches!(
         inferred_kind.to_ascii_lowercase().as_str(),
         "blender" | "bake" | "unreal"
-    ) {
-        return true;
-    }
-    argv.iter().any(|arg| {
-        let lower = arg.to_ascii_lowercase();
-        let stem = Path::new(arg)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        stem == "blender" || lower.ends_with(".blend") || lower.contains("bpy.ops.object.bake")
-    })
+    )
 }
 
 pub(super) fn job_resources_for(
@@ -1863,11 +1899,15 @@ async fn run_cl_remote_command(
 
 /// Dynamic work-stealing parallel fan-out across remote pool peer(s) and local machine.
 pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
-    ensure!(!opts.items.is_empty(), "map requires at least one item");
     ensure!(
         !opts.command.is_empty(),
         "supply a command template after `--`"
     );
+    ensure!(
+        !is_blender_job(opts.kind.as_deref(), &opts.command, &opts.files),
+        "{BLENDER_POOLING_DISABLED_MSG}"
+    );
+    ensure!(!opts.items.is_empty(), "map requires at least one item");
     if let Some(job) = &opts.job {
         validate_job_name(job)?;
     }
@@ -2405,6 +2445,153 @@ mod tests {
                 "2"
             ]
         );
+    }
+
+    #[test]
+    fn blender_job_detection_handles_paths_placeholders_files_and_non_blender_tools() {
+        let argv = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(is_blender_job(
+            None,
+            &argv(&["blender", "-b", "scene.blend", "-f", "1"]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            None,
+            &argv(&[
+                r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe",
+                "-b"
+            ]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            None,
+            &argv(&[
+                "/Applications/Blender.app/Contents/MacOS/Blender",
+                "-f",
+                "1"
+            ]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            None,
+            &argv(&["/opt/blender-5.0.1/blender-5.0.1", "-b"]),
+            &[]
+        ));
+        assert!(is_blender_job(None, &argv(&["{blender}", "-b"]), &[]));
+        assert!(is_blender_job(
+            None,
+            &argv(&["sh", "-c", r#"blender -b "{in}/hero.blend" -f 1"#]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            None,
+            &argv(&["python", "-c", "import bpy; bpy.ops.render.render()"]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            Some("blender"),
+            &argv(&["python", "render.py"]),
+            &[]
+        ));
+        assert!(is_blender_job(
+            None,
+            &argv(&["python", "render.py"]),
+            &[PathBuf::from("assets/scene.blend")]
+        ));
+
+        assert!(!is_blender_job(
+            Some("render"),
+            &argv(&["bob", "codex", "a.pipe"]),
+            &[]
+        ));
+        assert!(!is_blender_job(
+            None,
+            &argv(&["magick", "my_blended_texture.png", "out.jpg"]),
+            &[]
+        ));
+        assert!(!is_blender_job(
+            None,
+            &argv(&["cat", "blender-notes.txt"]),
+            &[]
+        ));
+    }
+
+    #[tokio::test]
+    async fn pool_map_rejects_blender_jobs_while_allowing_non_blender_maps() {
+        let cfg = PoolConfig {
+            version: 1,
+            default_via: "auto".into(),
+            remote_staging_root: "cl-renders".into(),
+            local_min_free_mib: 0,
+            mount_local: None,
+            excluded: Vec::new(),
+            workers: Vec::new(),
+        };
+        let make_opts = |command: &[&str], kind: Option<&str>, files: Vec<PathBuf>| MapOptions {
+            items: vec!["1".into(), "2".into()],
+            chunk_size: 1,
+            split: true,
+            room_workers: 2,
+            gpu_slots: 1,
+            lock: LockMode::Gpu,
+            via: Route::Auto,
+            job: Some("map-test".into()),
+            sync_in: Vec::new(),
+            files,
+            excludes: Vec::new(),
+            sync_delete: false,
+            checksum: false,
+            out: None,
+            shared_dir: None,
+            cwd: None,
+            env: HashMap::new(),
+            kind: kind.map(str::to_owned),
+            py_env: None,
+            py_deps: Vec::new(),
+            retries: 0,
+            fail_fast: false,
+            wait_secs: 60,
+            timeout_secs: None,
+            local_min_free_mib: 0,
+            keep_remote: false,
+            dry_run: true,
+            capture_output: true,
+            command: command.iter().map(|s| (*s).to_owned()).collect(),
+        };
+
+        for opts in [
+            make_opts(
+                &["blender", "-b", "scene.blend", "-f", "{item}"],
+                None,
+                vec![],
+            ),
+            make_opts(&["python", "render.py", "{item}"], Some("blender"), vec![]),
+            make_opts(
+                &["python", "render.py", "{item}"],
+                None,
+                vec![PathBuf::from("hero.blend")],
+            ),
+            make_opts(
+                &["sh", "-c", "blender -b scene.blend -f {item}"],
+                None,
+                vec![],
+            ),
+        ] {
+            let err = run_map(&cfg, opts).await.unwrap_err().to_string();
+            assert!(
+                err.contains("Blender jobs cannot be pooled"),
+                "unexpected error: {err}"
+            );
+        }
+
+        let ok = run_map(
+            &cfg,
+            make_opts(&["bob", "codex", "{item}.pipe"], Some("render"), vec![]),
+        )
+        .await
+        .expect("non-Blender map dry-run should still succeed");
+        assert!(ok.ok);
+        assert_eq!(ok.total_chunks, 2);
     }
 
     #[test]

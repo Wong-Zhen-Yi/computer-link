@@ -2189,6 +2189,13 @@ installs as `~/.local/bin/render-worker.py` there.
   jobs off a local computer with 18 GB of memory or less: they go to an online
   remote worker and queue there, or the call fails. Other kinds still fall
   back to the local computer when the load guard admits them.
+- **No Blender pooling/fan-out.** Single Blender jobs delegate normally via
+  `run_single`, `submit`, single-command pipeline stages, and `render-offload blender`.
+  Multi-machine pooling (`exec::run_map`, `dag::validate_dag` on `map` tasks,
+  `render-offload blender --split`, `render-offload map`, and `render-offload batch`)
+  rejects Blender workloads detected by `is_blender_job` (explicit `--kind blender`,
+  `blender`/`{blender}`/`blender-<ver>`/`blender-launcher` commands, `.blend`
+  arguments or staged files, or `bpy.ops.` expressions).
 - **Cancel.** `cancel_job` first lists live runs on every machine. A run id
   cancels that run. A job name cancels only when one live run has it;
   otherwise the report is `ambiguous` with the matching runs and their owners.

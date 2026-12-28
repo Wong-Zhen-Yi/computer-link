@@ -1072,7 +1072,7 @@ pub enum PoolCommand {
     /// Internal entrypoint used to supervise a detached local job.
     #[command(hide = true)]
     RunDetached { spec: PathBuf },
-    /// Dynamic work-stealing fan-out over items, files, globs, or numeric ranges across all pool machines.
+    /// Dynamic work-stealing fan-out over items, files, globs, or numeric ranges across all pool machines (not for Blender jobs; delegate single Blender jobs with `run` or `submit`).
     Map(PoolMapArgs),
     /// Execute a multi-stage parallel DAG pipeline JSON across all pool machines.
     Pipeline(PoolPipelineArgs),

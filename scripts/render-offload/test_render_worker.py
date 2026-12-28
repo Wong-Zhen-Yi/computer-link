@@ -5,6 +5,7 @@ The home folder is a temporary one, so real run records are never touched.
 """
 
 import contextlib
+import importlib.machinery
 import importlib.util
 import io
 import json
@@ -555,6 +556,92 @@ class SettledIndexTest(WorkerTestCase):
         self.assertEqual([p.name for p in self.runs.glob("*.json")], ["waiting.json"])
         self.assertEqual(self.scan(w), (["waiting"], 1))
         self.assertEqual(self.scan(self.new_process()), (["waiting"], 1))
+
+
+class BlenderDelegationTest(WorkerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cl = os.environ.get("CL_TEST_POOL_BINARY")
+
+    def load_render_offload(self):
+        script = Path(__file__).with_name("render-offload")
+        loader = importlib.machinery.SourceFileLoader("render_offload_under_test", str(script))
+        spec = importlib.util.spec_from_loader("render_offload_under_test", loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    @unittest.skipIf(os.name == "nt", "render-offload CLI is Linux/Unix-only")
+    def test_render_offload_allows_single_blender_job_but_rejects_split_map_and_batch(self):
+        ro = self.load_render_offload()
+        blend = self.home / "scene.blend"
+        blend.write_bytes(b"BLENDER")
+        out_dir = self.home / "out"
+        cfg = {
+            "default_via": "auto",
+            "excluded": [],
+            "workers": {
+                "ubuntu": {"kind": "local"},
+                "room-pc": {"device": "room-pc", "os": "windows", "staging_root": "cl-renders"},
+            },
+        }
+        parser = ro.build_parser()
+
+        split_args = parser.parse_args(
+            ["blender", "--out", str(out_dir), "--start", "1", "--end", "4", "--split", str(blend)]
+        )
+        split_args.extra = []
+        with self.assertRaises(SystemExit) as ctx:
+            ro.cmd_blender(split_args, cfg)
+        self.assertIn("Blender jobs cannot be pooled or split", str(ctx.exception))
+
+        single_args = parser.parse_args(
+            ["blender", "--out", str(out_dir), "--frame", "1", "--target", "room-pc", str(blend)]
+        )
+        single_args.extra = []
+        with mock.patch.object(ro, "resolve_target", return_value="room-pc"), \
+                mock.patch.object(ro, "run_on_room_pc", return_value=0) as mock_run:
+            self.assertEqual(ro.cmd_blender(single_args, cfg), 0)
+            mock_run.assert_called_once()
+
+        for raw_args, trailing in (
+            (["map", "--items", "1,2"], ["blender", "-b", str(blend), "-f", "{item}"]),
+            (["map", "--items", "1,2", "--kind", "blender"], ["python3", "run.py", "{item}"]),
+            (["map", "--items", "1,2", "--file", str(blend)], ["python3", "run.py", "{item}"]),
+        ):
+            map_args = parser.parse_args(raw_args)
+            map_args.command = trailing
+            with self.assertRaises(SystemExit) as ctx:
+                ro.cmd_map(map_args, cfg)
+            self.assertIn("Blender jobs cannot be pooled or split", str(ctx.exception))
+
+        batch_file = self.home / "batch.json"
+        batch_file.write_text(json.dumps([{"argv": ["blender", "-b", str(blend), "-f", "1"]}]), encoding="utf-8")
+        batch_args = parser.parse_args(["batch", str(batch_file)])
+        with self.assertRaises(SystemExit) as ctx:
+            ro.cmd_batch(batch_args, cfg)
+        self.assertIn("Blender jobs cannot be pooled or split", str(ctx.exception))
+
+    def test_native_cli_allows_single_blender_job_but_rejects_pool_map(self):
+        if not self.cl:
+            self.skipTest("cargo test supplies the native binary")
+        rejected = subprocess.run(
+            [self.cl, "pool", "map", "--items", "1,2", "--dry-run", "--", "blender", "-b", "scene.blend", "-f", "{item}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("Blender jobs cannot be pooled", rejected.stderr)
+
+        single = subprocess.run(
+            [self.cl, "pool", "run", "--target", "local", "--dry-run", "--json", "--", "blender", "-b", "scene.blend", "-f", "1"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertEqual(json.loads(single.stdout)["target"], "local")
 
 
 if __name__ == "__main__":

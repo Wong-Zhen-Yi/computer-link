@@ -1123,7 +1123,7 @@ T3 Code can use it to work with your devices.
 | `pool_logs` | Reads bounded tail log output for a detached `run_id` |
 | `pool_wait` | Waits for a detached `run_id` to finish (up to `timeout_seconds`), optionally pulling `{out}` and returning output files and log tail |
 | `pool_cancel` | Cancels a running or queued detached job by `run_id` or `job` name |
-| `pool_map` | Fans out a command template across pool machines with dynamic work-stealing (`items`, `items_file`, `glob`, `range`, `exclude`, `sync_delete`) |
+| `pool_map` | Fans out a non-Blender command template across pool machines with dynamic work-stealing (`items`, `items_file`, `glob`, `range`, `exclude`, `sync_delete`); Blender jobs must use single-job `pool_run` / `pool_submit` |
 | `pool_pipeline` | Executes a multi-stage parallel DAG pipeline across pool machines |
 | `computer_use_start` | Shows the agent one open app, on this computer or on a hosting `device`: a screenshot of that app's windows and its controls as numbered elements. See [Computer use](#computer-use) |
 | `computer_use_step` | Types and presses controls in that app (`lines`, such as `type #1 "text"` or `press #3`), then shows the result |
