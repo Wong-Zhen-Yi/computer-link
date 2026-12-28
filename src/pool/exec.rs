@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
-use super::guard::{self, HeavyLockGuard, JobResources, WaitingGuard, WaitingReservation};
+use super::guard::{self, JobResources, LocalLane, WaitingGuard, WaitingReservation};
 use super::{
     LockMode, PoolConfig, WorkerConfig, current_exe_or_cl, gather_for, hide_window, home_dir,
     local_memory_mib, participation,
@@ -357,16 +357,6 @@ pub(super) fn short_id() -> String {
     format!("{:06x}", mixed & 0xff_ffff)
 }
 
-fn active_jobs_dir() -> Option<PathBuf> {
-    Some(
-        home_dir()?
-            .join(".local")
-            .join("share")
-            .join("Alterra")
-            .join("active-jobs"),
-    )
-}
-
 pub(super) struct ActiveJobGuard {
     path: Option<PathBuf>,
 }
@@ -384,7 +374,7 @@ impl ActiveJobGuard {
         res: &JobResources,
         cancel_file: Option<&Path>,
     ) -> Self {
-        let Some(dir) = active_jobs_dir() else {
+        let Some(dir) = guard::active_jobs_dir() else {
             return Self { path: None };
         };
         if std::fs::create_dir_all(&dir).is_err() {
@@ -416,10 +406,10 @@ impl ActiveJobGuard {
         if let Some(cf) = cancel_file {
             payload["cancel_file"] = json!(cf.to_string_lossy());
         }
-        if std::fs::write(
-            &path,
-            serde_json::to_vec_pretty(&payload).unwrap_or_default(),
-        )
+        if crate::settings::atomic_write(&path, |file| {
+            serde_json::to_writer_pretty(file, &payload)?;
+            Ok(())
+        })
         .is_ok()
         {
             Self { path: Some(path) }
@@ -725,10 +715,24 @@ pub(super) fn job_resources_for(
     )
 }
 
-/// Evaluates local admission (excluding this job's own waiting reservation),
-/// waiting cleanly up to `wait_secs` if the load guard is holding or effective
-/// free RAM is insufficient, then acquires `~/.local/share/Alterra/heavy.lock`
-/// when `lock != LockMode::None`.
+pub(super) struct LocalAdmission {
+    pub(super) lane: LocalLane,
+    _locks: Vec<std::fs::File>,
+    starting: Option<WaitingGuard>,
+}
+
+impl LocalAdmission {
+    pub(super) fn started(&mut self, active: &ActiveJobGuard) {
+        // If the active file could not be published, keep the full starting
+        // reservation until the command finishes.
+        if active.path.is_some() {
+            self.starting.take();
+        }
+    }
+}
+
+/// Only an admitted job owns resources. Don't wait for memory while holding
+/// a lock another job needs, or count waiters against the next job to start.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn admit_local_job(
     generation: u64,
@@ -741,11 +745,21 @@ pub(super) async fn admit_local_job(
     local_min_free_mib: u64,
     res: &JobResources,
     cancel_file: Option<&Path>,
-) -> Result<Option<HeavyLockGuard>> {
+) -> Result<LocalAdmission> {
     participation::check(generation)?;
     let is_unreal = is_unreal_job(kind, argv);
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
-    let _waiting = WaitingGuard::register(&WaitingReservation {
+    let policy = guard::GuardPolicy::for_machine(local_memory_mib().0);
+    let lane = LocalLane::for_job(lock, res, policy.max_heavy_jobs);
+    let heavy = guard::heavy_lock_path().context("missing pool lock directory")?;
+    if lane != LocalLane::Unlocked
+        && let Some(parent) = heavy.parent()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let dir = guard::waiting_jobs_dir().context("missing pool waiting directory")?;
+    let mut ticket = WaitingReservation {
+        lane: lane.name().to_owned(),
         run_id: run_id.to_owned(),
         job: job_id.to_owned(),
         owner: res.owner.clone(),
@@ -755,57 +769,60 @@ pub(super) async fn admit_local_job(
         reserved_ram_mib: res.reserve_ram_mib,
         reserved_vram_mib: res.reserve_vram_mib,
         whole_gpu: res.whole_gpu,
-        reason: "waiting for local load guard admission".to_owned(),
+        reason: guard::LANE_QUEUE.to_owned(),
         queued_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0),
-    });
-
-    let heavy_guard = if lock != LockMode::None {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        Some(HeavyLockGuard::acquire(remaining, cancel_file, generation).await?)
-    } else {
-        None
     };
+    let waiting = WaitingGuard::register(&ticket)?;
 
     loop {
         participation::check(generation)?;
         if cancel_file.is_some_and(Path::exists) {
             bail!("canceled while waiting for local load guard admission");
         }
-        let mut snap = tokio::task::spawn_blocking(guard::local_snapshot).await?;
-        snap.waiting.retain(|w| w.run_id != run_id);
-        let (reserved_ram, unmat_ram, reserved_vram, gpu_excl) =
-            guard::compute_reservations(&snap.running, &snap.waiting);
-        snap.reserved_ram_mib = reserved_ram;
-        snap.reserved_vram_mib = reserved_vram;
-        snap.gpu_exclusive_busy = gpu_excl;
-        snap.effective_ram_free_mib = snap.ram_free_mib.map(|f| f.saturating_sub(unmat_ram));
-        snap.effective_vram_free_mib = snap.vram_free_mib.map(|f| f.saturating_sub(reserved_vram));
-
-        let eff = snap
-            .effective_ram_free_mib
-            .or(snap.ram_free_mib)
-            .unwrap_or(u64::MAX);
-        let admission = guard::can_admit(&snap, res, is_unreal).and_then(|()| {
-            if eff < local_min_free_mib {
-                Err(format!(
-                    "local effective free RAM ({eff} MiB) is below --local-min-free-mib ({local_min_free_mib} MiB)"
-                ))
-            } else {
-                Ok(())
-            }
-        });
-        match admission {
-            Ok(()) => return Ok(heavy_guard),
-            Err(why) => {
-                if Instant::now() >= deadline {
+        if !ticket.has_predecessor(&dir)
+            && let Some(locks) = lane.try_acquire(&heavy, res)?
+            && let Some(_gate) = participation::try_admission_gate()?
+        {
+            participation::check(generation)?;
+            let snap = tokio::task::spawn_blocking(guard::admission_snapshot).await?;
+            let eff = snap
+                .effective_ram_free_mib
+                .or(snap.ram_free_mib)
+                .unwrap_or(0);
+            let admission = guard::can_admit(&snap, res, is_unreal).and_then(|()| {
+                if eff < local_min_free_mib {
+                    Err(format!(
+                        "local effective free RAM ({eff} MiB) is below --local-min-free-mib ({local_min_free_mib} MiB)"
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+            match admission {
+                Ok(()) => {
+                    ticket.reason = "starting local job".to_owned();
+                    waiting.write(&ticket)?;
+                    return Ok(LocalAdmission {
+                        lane,
+                        _locks: locks,
+                        starting: Some(waiting),
+                    });
+                }
+                Err(why) if Instant::now() >= deadline => {
                     bail!("local load guard refused `{job_id}`: {why}");
                 }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                Err(_) => {}
             }
+        } else if Instant::now() >= deadline {
+            bail!(
+                "timed out after {wait_secs}s waiting for the {} lane or pool admission",
+                lane.name()
+            );
         }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -991,7 +1008,7 @@ pub(super) async fn pick_target_worker(
         .as_ref()
         .is_none_or(|g| guard::can_admit(g, &local_res, is_unreal).is_ok());
     if status.local.pool_enabled
-        && !status.local.busy
+        && !local_lane_busy(&status.local, opts.lock, &local_res)
         && local_admitted
         && local_eff_free >= opts.local_min_free_mib
     {
@@ -1007,6 +1024,15 @@ pub(super) async fn pick_target_worker(
     Ok(None)
 }
 
+fn local_lane_busy(node: &super::NodeStatus, mode: LockMode, res: &JobResources) -> bool {
+    let slots = guard::GuardPolicy::for_machine(node.ram_total_mib).max_heavy_jobs;
+    match LocalLane::for_job(mode, res, slots) {
+        LocalLane::Cpu => node.cpu_busy,
+        LocalLane::Unlocked => false,
+        _ => node.busy,
+    }
+}
+
 async fn run_local_task(
     cfg: &PoolConfig,
     opts: &RunOptions,
@@ -1018,7 +1044,7 @@ async fn run_local_task(
     let kind = infer_kind(&opts.command, opts.kind.as_deref());
     let res = job_resources_for(opts, ram_total_mib);
     let generation = participation::generation()?;
-    let _heavy_lock = admit_local_job(
+    let mut admission = admit_local_job(
         generation,
         run_id,
         job_id,
@@ -1149,7 +1175,7 @@ async fn run_local_task(
         run_id,
         job_id,
         &kind,
-        "local",
+        admission.lane.name(),
         pid,
         pid,
         &argv.join(" "),
@@ -1157,6 +1183,7 @@ async fn run_local_task(
         None,
     );
 
+    admission.started(&_guard);
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
     let out_reader = tokio::spawn(async move {
@@ -1884,12 +1911,6 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
     let local_node = &status.local;
     let mut use_local =
         local_node.pool_enabled && opts.split && (total_chunks > 1 || remote_workers.is_empty());
-    if use_local && !remote_workers.is_empty() && opts.lock != LockMode::None && local_node.busy {
-        eprintln!(
-            "[cl map] Skipping local worker (busy / heavy.lock held); remote peers will handle all chunks."
-        );
-        use_local = false;
-    }
     if use_local
         && let Some(free_mib) = local_node.ram_free_mib
         && free_mib < opts.local_min_free_mib
@@ -1938,6 +1959,13 @@ pub async fn run_map(cfg: &PoolConfig, opts: MapOptions) -> Result<MapReport> {
         capture_output: opts.capture_output,
         command: opts.command.clone(),
     };
+    if use_local && !remote_workers.is_empty() {
+        let res = job_resources_for(&base_run_opts, local_node.ram_total_mib);
+        if local_lane_busy(local_node, opts.lock, &res) {
+            eprintln!("[cl map] Local lane busy; remote peers will handle all chunks.");
+            use_local = false;
+        }
+    }
     let map_stage_id = format!("{job_id}-stage-{}", short_id());
     for (worker, _) in &remote_workers {
         stage_remote_inputs(cfg, worker, &base_run_opts, &job_id, &map_stage_id, true).await?;

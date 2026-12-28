@@ -232,6 +232,83 @@ Path(sys.argv[2]).write_bytes(b'complete')
         self.assertEqual(self.pool("run", *args, "pass")["exit_code"], 0)
 
 
+@unittest.skipUnless(os.environ.get("CL_TEST_POOL_BINARY"), "cargo test supplies the native binary")
+class NativeAdmissionTest(WorkerTestCase):
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("CL_GUARD_STATE_DIR", None)
+        os.environ["CL_GUARD_FAKE_FREE_MIB"] = "16384"
+        self.cl = os.environ["CL_TEST_POOL_BINARY"]
+
+    def command(self, *opts, body="pass"):
+        return [self.cl, "pool", "run", "--target", "local", "--kind", "test",
+                "--local-min-free-mib", "0", "--memory-limit-mib", "0", "--wait", "0",
+                *opts, "--", self.w.sys.executable, "-c", body]
+
+    def attempt(self, *opts, allowed=True):
+        result = subprocess.run(self.command(*opts), capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode == 0, allowed, result.stderr or result.stdout)
+        if not allowed:
+            self.assertRegex(result.stderr, "timed out|load guard refused")
+
+    def test_whole_gpu_does_not_wait_for_render_queued_behind_its_lock(self):
+        # A queued Python worker cannot run until this native job releases heavy.lock.
+        self.w.write_json_atomic(self.runs / "render.json", {
+            "run_id": "render", "job": "render", "status": "queued", "kind": "render",
+            "worker_pid": os.getpid(), "waiting_for_lane": True, "reserved_vram_mib": 3500,
+        })
+        os.environ["ASSET_GALLERY_LOCK"] = str(self.w.LOCK_PATH)
+        self.attempt("--lock", "gpu", "--whole-gpu")
+
+    def test_new_reservation_closes_stale_idle_snapshot_until_active_handoff(self):
+        # Admission must see a just-accepted import before the next guard tick.
+        snap = json.loads(subprocess.check_output([self.cl, "pool", "status", "--json"]))["local"]["guard"]
+        os.environ.pop("CL_GUARD_FAKE_FREE_MIB")
+        self.w.write_json_atomic(self.w.ALTERRA_DIR / "guard-state.json", snap)
+        record = {"run_id": "import", "job": "import", "kind": "build", "pid": os.getpid(),
+                  "owner": "test", "priority": 50, "reason": "starting local job", "queued_ms": 1,
+                  "reserved_ram_mib": 1024, "reserved_vram_mib": 64, "whole_gpu": False}
+        waiting = self.w.ALTERRA_DIR / "waiting-jobs/import.json"
+        self.w.write_json_atomic(waiting, record)
+        self.attempt("--lock", "gpu", "--whole-gpu", allowed=False)
+        active = self.w.ACTIVE_JOBS_DIR / "import.json"
+        self.w.write_json_atomic(active, record)
+        waiting.unlink()
+        self.attempt("--lock", "gpu", "--whole-gpu", allowed=False)
+        active.unlink()
+        self.attempt("--lock", "gpu", "--whole-gpu")
+
+    def test_native_overlap_and_worker_locks(self):
+        total, _ = self.w.memory_info_mib()
+        split = self.w.sys.platform != "darwin" and total is not None and total > 18432
+        release = self.home / "release"
+        body = f"""from pathlib import Path
+import time
+for _ in range(600):
+    if Path({str(release)!r}).exists(): break
+    time.sleep(0.05)
+"""
+        with subprocess.Popen(self.command("--lock", "gpu", "--whole-gpu", body=body),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as gpu:
+            try:
+                deadline = time.monotonic() + 10
+                while not list(self.w.ACTIVE_JOBS_DIR.glob("*.json")):
+                    if gpu.poll() is not None or time.monotonic() > deadline:
+                        self.fail("GPU command never started")
+                    time.sleep(0.05)
+                self.assertTrue(self.w.probe_lock_busy(self.w.LOCK_PATH))
+                self.attempt("--lock", "cpu", allowed=split)
+                self.attempt("--lock", "gpu", allowed=False)
+                self.attempt("--lock", "cpu", "--reserve-vram-mib", "64", allowed=False)
+                self.attempt("--lock", "cpu", "--reserve-ram-mib", "15000", allowed=False)
+                self.assertTrue(self.w.probe_lock_busy(self.w.HEAVY_SLOT1_PATH))
+            finally:
+                release.touch()
+                _, stderr = gpu.communicate(timeout=10)
+            self.assertEqual(gpu.returncode, 0, stderr)
+        self.attempt("--lock", "cpu", "--reserve-vram-mib", "64")
+
+
 class MacWorkerTest(WorkerTestCase):
     def test_reclaimable_cache_is_available_and_compressed_pages_are_used(self):
         stats = ("Anonymous pages: 100.\nPages purgeable: 20.\nPages wired down: 40.\n"
@@ -271,12 +348,31 @@ class MacWorkerTest(WorkerTestCase):
             self.assertEqual(self.w.choose_lock_path({"lock_mode": "cpu"}, "ffmpeg"),
                              self.w.choose_lock_path({}, "blender"))
         for system in ("linux", "win32"):
-            with mock.patch.object(self.w.sys, "platform", system):
-                self.assertNotEqual(self.w.choose_lock_path({"lock_mode": "cpu"}, "ffmpeg"),
-                                    self.w.choose_lock_path({}, "blender"))
+            with mock.patch.object(self.w.sys, "platform", system), \
+                 mock.patch.object(self.w, "memory_info_mib", return_value=(32768, 16000)) as memory:
+                cpu = {"lock_mode": "cpu"}
+                self.assertNotEqual(self.w.choose_lock_path(cpu, "ffmpeg"), self.w.choose_lock_path({}, "blender"))
+                self.assertEqual(self.w.choose_lock_path(dict(cpu, whole_gpu=True), "test"), self.w.LOCK_PATH)
+                self.assertEqual(self.w.choose_lock_path(dict(cpu, reserved_vram_mib=64), "test"),
+                                 self.w.HEAVY_SLOT1_PATH)
+                memory.return_value = (16384, 12000)
+                self.assertEqual(self.w.choose_lock_path(cpu, "ffmpeg"), self.w.choose_lock_path({}, "blender"))
 
 
 class SettledIndexTest(WorkerTestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows logon sessions")
+    def test_access_denied_does_not_delete_another_sessions_active_record(self):
+        record = self.w.ACTIVE_JOBS_DIR / "ssh.json"
+        self.w.write_json_atomic(record, {"pid": 5332, "worker_pid": 24392, "job": "ssh"})
+        with mock.patch.object(self.w.ctypes, "WinDLL") as dll, \
+             mock.patch.object(self.w.ctypes, "get_last_error", return_value=5) as error:
+            dll.return_value.OpenProcess.return_value = None
+            self.assertEqual([j["job"] for j in self.w.read_active_jobs()], ["ssh"])
+            self.assertTrue(record.exists())
+            error.return_value = 87
+            self.assertEqual(self.w.read_active_jobs(), [])
+            self.assertFalse(record.exists())
+
     def write(self, run_id, status, *, pid=0, age=3600, **extra):
         path = self.runs / f"{run_id}.json"
         record = {"run_id": run_id, "job": "j", "status": status, "worker_pid": pid, "queued_ms": 1}

@@ -2035,6 +2035,29 @@ guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
 `scripts/render-offload/render-worker.py`, which `render-offload deploy-worker`
 installs as `~/.local/bin/render-worker.py` there.
 
+- **Local scheduling.** Native foreground, detached and map jobs use one shared
+  `heavy.lock` on machines with at most 18 GiB RAM, unknown capacity or macOS.
+  A nonempty `ASSET_GALLERY_LOCK` also selects a shared lock. Larger Windows
+  and Linux machines have one CPU and one GPU lane. Auto selects GPU for a
+  VRAM reservation or whole-GPU request. An explicit CPU job can reserve VRAM,
+  but a whole-GPU request always takes the GPU lane when locks are enabled.
+  Native waiters in the same lane sort by descending priority, arrival time
+  and run ID. Cancellation, participation and the original deadline apply
+  throughout the wait.
+- **Shared worker slots.** A native GPU job holds both `gpu.lock` and the
+  Python worker's primary `heavy.lock`. A native CPU job holds `cpu.lock`
+  and occupies the worker's second slot, `heavy-1.lock`. A whole-GPU job
+  also claims that second slot. Only a CPU job without VRAM and an exclusive
+  native capture may share that lock with each other. Older Python workers
+  require an exclusive lock on each slot they use. No attempt retains a
+  partial set of locks while it waits.
+- **Reservations.** A job queued for a lane consumes no RAM, VRAM or GPU
+  exclusivity. Under `pool-launch.lock`, native admission reads current
+  reservations and available RAM, honors the monitor's pressure hold, and
+  publishes a starting reservation only if the job fits. Failed attempts
+  release all locks before sleeping. The starter publishes its active record
+  before retiring its reservation. The next admission reads waiting records
+  before active records and counts each run once, even between monitor ticks.
 - **Participation** is per account on the executing computer. The launcher and
   `cl pool participation [off|on]` use `src/pool/participation.rs`. They atomically
   replace `~/.local/share/Alterra/pool-participation.json` with an `enabled`
