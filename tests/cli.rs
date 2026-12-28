@@ -17,34 +17,3 @@ fn command_failure_prints_error_even_when_logging_is_off() {
         "missing fatal error in stderr: {stderr:?}"
     );
 }
-
-#[test]
-fn render_worker_script_passes_its_own_tests() {
-    let (python, args): (&str, &[&str]) = if cfg!(windows) {
-        ("py", &["-3"])
-    } else {
-        ("python3", &[])
-    };
-    let script = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/scripts/render-offload/test_render_worker.py"
-    );
-    let output = match Command::new(python)
-        .args(args)
-        .args(["-B", script])
-        .env("CL_TEST_POOL_BINARY", env!("CARGO_BIN_EXE_computer-link"))
-        .env("COMPUTER_LINK_NO_HISTORY", "1")
-        .output()
-    {
-        Ok(output) => output,
-        Err(error) => {
-            eprintln!("skipped: {python} did not start: {error}");
-            return;
-        }
-    };
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}

@@ -143,7 +143,7 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
                 Some(format!(
                     "SSH timed out after {timeout} s. The remote command may still be running: check on it \
                      before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT}), or \
-                     pool_submit for long work."
+                     Render Link for long compute/render work."
                 )),
             )
         }
@@ -339,18 +339,9 @@ impl Remote {
             check_user(user)?;
         }
 
-        let resolved_alias = crate::pool::resolve_worker_device(device);
-        let lookup_saved = || {
-            lan::saved::find_host(device)
-                .or_else(|| resolved_alias.as_deref().and_then(lan::saved::find_host))
-        };
+        let lookup_saved = || lan::saved::find_host(device);
         let (name, os, tailscale_ip) = match tailnet::status().await {
-            Ok(status) => match find(&status, device).or_else(|orig_err| {
-                resolved_alias
-                    .as_deref()
-                    .and_then(|alias| find(&status, alias).ok())
-                    .ok_or(orig_err)
-            }) {
+            Ok(status) => match find(&status, device) {
                 Ok((ip, node)) => (node.short_name().to_owned(), node.os.clone(), Some(ip)),
                 Err(err) if via == Route::Tailscale => return Err(err),
                 Err(err) => {

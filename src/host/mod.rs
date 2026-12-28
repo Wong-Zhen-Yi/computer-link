@@ -234,7 +234,6 @@ async fn listen(
         let mut monitor = Box::pin(follow_tailscale(shared.clone()));
         let clipboard_task = tokio::spawn(sync_clipboard(shared.clone()));
         let update_peers_task = tokio::spawn(propagate_updates(shared.clone()));
-        let guard_task = tokio::spawn(crate::pool::guard::run_guard_loop(shared.shutdown.clone()));
         let mut update_tick = tokio::time::interval(replacement_look_every(
             std::env::var(REPLACEMENT_LOOK_ENV).ok().as_deref(),
         ));
@@ -302,7 +301,6 @@ async fn listen(
         };
         clipboard_task.abort();
         update_peers_task.abort();
-        guard_task.abort();
         let reason: &[u8] = match exit {
             Some(Exit::Stopped) => b"host stopped",
             Some(Exit::Updated) => b"host updating",
@@ -1107,13 +1105,12 @@ async fn handle(
             let (state, postponed) = update::health_with_postponed(shared.program.as_deref())?;
             return reply_with(&mut send, Reply::UpdateHealth(state), postponed).await;
         }
-        (Some(_), Request::PoolGuard) => {
-            let json = tokio::task::spawn_blocking(|| {
-                let snap = crate::pool::guard::local_snapshot();
-                serde_json::to_string(&snap)
-            })
-            .await??;
-            return reply(&mut send, Reply::PoolGuard(json)).await;
+        (Some(_), Request::RetiredPoolGuard) => {
+            return reply(
+                &mut send,
+                Reply::Refused("Compute pool moved to Render Link.".into()),
+            )
+            .await;
         }
         (Some(peer), Request::ComputerUse) => {
             log::info!("{} connected an agent for computer use", peer.device);

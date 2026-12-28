@@ -39,7 +39,6 @@ mod pacer;
 mod peer;
 mod performance;
 mod phone;
-mod pool;
 mod power;
 mod preview;
 mod profile;
@@ -406,15 +405,6 @@ enum Command {
         )]
         command: Vec<String>,
     },
-    /// Parallelize commands, item fan-outs, and DAG pipelines across your computers.
-    Pool {
-        #[command(subcommand)]
-        command: pool::PoolCommand,
-    },
-    /// Fan out a command over items, files, globs, or numeric ranges across your computers.
-    Map(pool::PoolMapArgs),
-    /// Execute a multi-stage parallel DAG pipeline JSON across your computers.
-    Pipeline(pool::PoolPipelineArgs),
     /// Stage this executable and the GStreamer plugins used on this machine.
     BundlePlugins { directory: std::path::PathBuf },
     /// Print available local GStreamer codecs as JSON for the launcher GUI, so
@@ -792,18 +782,6 @@ fn dispatch(command: Command) -> Result<()> {
                     script_file: script,
                 },
             ))?;
-            std::process::exit(code)
-        }
-        Command::Pool { command } => {
-            let code = compact_runtime(2)?.block_on(pool::main(command))?;
-            std::process::exit(code)
-        }
-        Command::Map(args) => {
-            let code = compact_runtime(2)?.block_on(pool::cmd_map(args))?;
-            std::process::exit(code)
-        }
-        Command::Pipeline(args) => {
-            let code = compact_runtime(2)?.block_on(pool::cmd_pipeline(args))?;
             std::process::exit(code)
         }
     }

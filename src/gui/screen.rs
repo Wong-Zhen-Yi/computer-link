@@ -39,6 +39,7 @@ fn local_os_name() -> String {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum ScreenMode {
     #[default]
+    #[serde(alias = "renders")]
     Preview,
     /// Active file transfers and quick access to the two-pane file browser.
     Transfers,
@@ -46,9 +47,6 @@ pub(super) enum ScreenMode {
     /// Coding agents using Computer Link on the selected computer, and the
     /// calls that involve it.
     Agents,
-    /// Compute pool render/build jobs, load guard, detected host render
-    /// processes, and rendered objects across all pool computers.
-    Renders,
     /// Running processes on the selected computer (CPU, memory, and Stop).
     Activity,
 }
@@ -140,15 +138,10 @@ impl Gui {
         let mut transfers = mode == ScreenMode::Transfers;
         let mut choose = mode == ScreenMode::ChooseMonitor;
         let mut agents = mode == ScreenMode::Agents;
-        let mut renders = mode == ScreenMode::Renders;
         let mut activity = mode == ScreenMode::Activity;
         let shown = available && !target.is_empty() && !local;
-        // Release GPU thumbnail textures as soon as the Renders tab isn't open.
-        if !renders {
-            self.renders.release_idle_resources();
-        }
         // Pause the JPEG preview while another tab owns the well.
-        if transfers || choose || agents || renders || activity {
+        if transfers || choose || agents || activity {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -173,8 +166,6 @@ impl Gui {
         let active_transfers =
             self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
         let active_count = (active_transfers > 0).then(|| active_transfers.to_string());
-        let active_renders = self.renders.active_badge_count();
-        let active_renders_count = (active_renders > 0).then(|| active_renders.to_string());
 
         widgets::card(ui, Some(height), |ui| {
             let inline_tabs = ui.available_width() >= INLINE_TABS_FROM;
@@ -214,16 +205,6 @@ impl Gui {
                     badge: None,
                 },
                 widgets::Segment {
-                    value: ScreenMode::Renders,
-                    label: "Renders",
-                    hint: "Compute pool jobs, load guard, detected render processes, and rendered objects",
-                    enabled: true,
-                    disabled_hint: "",
-                    badge: active_renders_count
-                        .as_deref()
-                        .map(|count| (count, theme::ACCENT, theme::ACCENT_SOFT)),
-                },
-                widgets::Segment {
                     value: ScreenMode::Activity,
                     label: "Activity",
                     hint: "Processes using CPU or memory on the selected computer",
@@ -240,7 +221,6 @@ impl Gui {
                     if !transfers
                         && !choose
                         && !agents
-                        && !renders
                         && !activity
                         && let (Some((status, _)), Some(p)) = (&status, &self.preview)
                     {
@@ -284,7 +264,6 @@ impl Gui {
             transfers = mode == ScreenMode::Transfers;
             choose = mode == ScreenMode::ChooseMonitor;
             agents = mode == ScreenMode::Agents;
-            renders = mode == ScreenMode::Renders;
             activity = mode == ScreenMode::Activity;
             if transfers {
                 let picture = ui.available_height().max(120.0);
@@ -298,13 +277,6 @@ impl Gui {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
                 self.agents_well(ui, rect, &target, local);
-                return;
-            }
-            if renders {
-                let picture = ui.available_height().max(120.0);
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
-                self.renders_well(ui, rect);
                 return;
             }
             if activity {
@@ -676,17 +648,17 @@ mod tests {
             "\"choose-monitor\""
         );
         assert_eq!(
-            serde_json::to_string(&ScreenMode::Renders).unwrap(),
-            "\"renders\""
-        );
-        assert_eq!(
             serde_json::to_string(&ScreenMode::Activity).unwrap(),
             "\"activity\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ScreenMode>("\"renders\"").unwrap(),
+            ScreenMode::Preview
         );
     }
 
     #[test]
-    fn screen_card_offers_preview_transfers_choose_monitor_agents_renders_and_activity() {
+    fn screen_card_offers_preview_transfers_choose_monitor_agents_and_activity() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -720,17 +692,15 @@ mod tests {
         let transfers_x = pos_of("Transfers");
         let choose_x = pos_of("Choose Monitor");
         let agents_x = pos_of("Agents");
-        let renders_x = pos_of("Renders");
         let activity_x = pos_of("Activity");
         assert!(
             preview_x < transfers_x
                 && transfers_x < choose_x
                 && choose_x < agents_x
-                && agents_x < renders_x
-                && renders_x < activity_x,
-            "expected Preview < Transfers < Choose Monitor < Agents < Renders < Activity, got \
+                && agents_x < activity_x,
+            "expected Preview < Transfers < Choose Monitor < Agents < Activity, got \
              preview={preview_x}, transfers={transfers_x}, choose={choose_x}, \
-             agents={agents_x}, renders={renders_x}, activity={activity_x}"
+             agents={agents_x}, activity={activity_x}"
         );
     }
 

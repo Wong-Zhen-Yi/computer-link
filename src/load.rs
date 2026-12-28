@@ -366,17 +366,6 @@ impl Watcher {
         out
     }
 
-    /// The latest raw load reading (including host activity and registered
-    /// jobs), unless it is stale. Does not wake an idle watcher on its own.
-    pub fn latest_reading(&self) -> Option<Reading> {
-        let shared = self.shared.lock().unwrap();
-        shared
-            .load
-            .as_ref()
-            .filter(|(_, _, at)| at.elapsed() < STALE)
-            .map(|(reading, _, _)| reading.clone())
-    }
-
     /// Applies a refreshed fan list from a `SetFan` reply so the UI reflects
     /// the new speed immediately without waiting for the next load sample.
     pub fn update_fans(&self, fans: HostFans) {

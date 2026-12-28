@@ -241,8 +241,8 @@ pub enum Request {
     },
     /// Read-only, authenticated Tailscale update status.
     UpdateHealth,
-    /// Read-only, authenticated pool load-guard snapshot JSON for this host.
-    PoolGuard,
+    /// Retired pool load-guard request (moved to Render Link). Kept to reserve its wire tag.
+    RetiredPoolGuard,
     /// Lets a coding agent use one app at a time on the host, through Freefall.
     /// After `Reply::ComputerUse`, the stream carries the calls and answers of
     /// `computer_use::serve`. The host runs only apps its user allowed there.
@@ -301,8 +301,8 @@ pub enum Reply {
     /// follow on the same bidirectional control stream.
     Terminal,
     UpdateHealth(crate::update::Health),
-    /// Answers `Request::PoolGuard` with a JSON-encoded `pool::guard::GuardSnapshot`.
-    PoolGuard(String),
+    /// Retired pool load-guard reply (moved to Render Link). Kept to reserve its wire tag.
+    RetiredPoolGuard(String),
     /// Accepts a `ComputerUse` request.
     ComputerUse,
 }
