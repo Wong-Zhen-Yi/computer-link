@@ -268,10 +268,13 @@ impl Drop for Injector {
     }
 }
 
-/// Use batched SendInput for both physical keys and Unicode IME commits.
+/// Use batched SendInput for both physical keys and Unicode IME commits. The
+/// input helper makes the call when it is installed, so that windows with
+/// administrator rights accept the input.
 #[cfg(windows)]
 pub(super) struct Injector {
     pending: Vec<windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT>,
+    helper: crate::input_helper::Helper,
 }
 
 #[cfg(windows)]
@@ -279,6 +282,7 @@ impl Injector {
     pub(super) fn new() -> Result<Self, String> {
         Ok(Self {
             pending: Vec::with_capacity(16),
+            helper: crate::input_helper::Helper::start(),
         })
     }
 
@@ -440,6 +444,10 @@ impl Injector {
     pub(super) fn flush(&mut self) -> Result<(), String> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
         if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.helper.play(&self.pending) {
+            self.pending.clear();
             return Ok(());
         }
         let Ok(count) = u32::try_from(self.pending.len()) else {

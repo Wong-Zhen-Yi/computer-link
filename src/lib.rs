@@ -24,6 +24,8 @@ mod hardware;
 mod history;
 mod host;
 mod hosting;
+#[cfg(any(windows, test))]
+mod input_helper;
 mod lan;
 mod launcher;
 mod load;
