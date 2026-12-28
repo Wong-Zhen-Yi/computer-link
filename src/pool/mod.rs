@@ -455,6 +455,30 @@ pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// Cross-platform `(total_mib, available_mib)` commit/pagefile memory reading.
+/// Returns `(Some, Some)` on Windows (where allocations fail at commit limit
+/// even while physical RAM is free) and `(None, None)` on other platforms.
+pub fn local_commit_memory_mib() -> (Option<u64>, Option<u64>) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut stat: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        stat.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut stat) } != 0 {
+            (
+                Some(stat.ullTotalPageFile / (1024 * 1024)),
+                Some(stat.ullAvailPageFile / (1024 * 1024)),
+            )
+        } else {
+            (None, None)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        (None, None)
+    }
+}
+
 fn is_lock_file_busy(path: &Path) -> bool {
     if !path.is_file() {
         return false;

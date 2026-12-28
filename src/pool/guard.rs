@@ -30,7 +30,10 @@ use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{self, Reply, Request};
 
-use super::{LockMode, PoolConfig, home_dir, jobs::is_local_pid_alive, local_memory_mib};
+use super::{
+    LockMode, PoolConfig, home_dir, jobs::is_local_pid_alive, local_commit_memory_mib,
+    local_memory_mib,
+};
 
 const GUARD_STATE_FILE: &str = "guard-state.json";
 const GUARD_EVENTS_FILE: &str = "guard-events.jsonl";
@@ -260,6 +263,8 @@ pub struct WaitingJobInfo {
     pub priority: u8,
     #[serde(default)]
     pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lane: String,
     #[serde(default)]
     pub reserved_ram_mib: u64,
     #[serde(default)]
@@ -310,6 +315,10 @@ pub struct GuardSnapshot {
     pub policy: GuardPolicy,
     pub ram_total_mib: Option<u64>,
     pub ram_free_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_total_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_free_mib: Option<u64>,
     pub reserved_ram_mib: u64,
     pub effective_ram_free_mib: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -371,7 +380,7 @@ struct ActiveJobMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitingReservation {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lane: String,
     pub run_id: String,
     pub job: String,
@@ -994,6 +1003,7 @@ fn read_waiting_jobs(
                 owner: res.owner,
                 priority: res.priority,
                 kind: res.kind,
+                lane: res.lane,
                 reserved_ram_mib: res.reserved_ram_mib,
                 reserved_vram_mib: res.reserved_vram_mib,
                 whole_gpu: res.whole_gpu,
@@ -1052,6 +1062,7 @@ fn read_waiting_jobs(
                 owner: st.owner.unwrap_or_else(|| "render-offload".to_owned()),
                 priority: st.priority.unwrap_or(50),
                 kind: st.kind,
+                lane: String::new(),
                 reserved_ram_mib,
                 reserved_vram_mib,
                 whole_gpu,
@@ -1704,6 +1715,8 @@ impl GuardMonitor {
             policy: self.policy.clone(),
             ram_total_mib,
             ram_free_mib,
+            commit_total_mib: None,
+            commit_free_mib: None,
             reserved_ram_mib,
             effective_ram_free_mib,
             gpu_name: gpu.name,
@@ -1764,7 +1777,7 @@ impl GuardMonitor {
             }
         };
 
-        let snapshot = self.evaluate_tick(
+        let mut snapshot = self.evaluate_tick(
             ram_total_mib,
             ram_free_mib,
             psi,
@@ -1777,6 +1790,9 @@ impl GuardMonitor {
             |job| pause_pool_job(job.pid, job.pgid),
             |job| resume_pool_job(job.pid, job.pgid),
         );
+        let (commit_total, commit_free) = local_commit_memory_mib();
+        snapshot.commit_total_mib = commit_total;
+        snapshot.commit_free_mib = commit_free;
 
         let summary = (
             snapshot.state,
@@ -1951,6 +1967,9 @@ fn load_snapshot(admission: bool) -> GuardSnapshot {
         |_| Ok(()),
     );
     snapshot.holding_new_jobs |= cached.is_some_and(|s| s.holding_new_jobs);
+    let (commit_total, commit_free) = local_commit_memory_mib();
+    snapshot.commit_total_mib = commit_total;
+    snapshot.commit_free_mib = commit_free;
     snapshot
 }
 
@@ -2210,6 +2229,7 @@ mod tests {
             owner: "thread-c".into(),
             priority: 50,
             kind: "compute".into(),
+            lane: String::new(),
             reserved_ram_mib: 1500,
             reserved_vram_mib: 0,
             whole_gpu: false,
@@ -2266,6 +2286,7 @@ mod tests {
                 owner: "render-offload".into(),
                 priority: 50,
                 kind: "render".into(),
+                lane: "gpu".into(),
                 reserved_ram_mib: 2560,
                 reserved_vram_mib: 3500,
                 whole_gpu: false,
@@ -2278,6 +2299,7 @@ mod tests {
                 owner: "render-offload".into(),
                 priority: 50,
                 kind: "unreal".into(),
+                lane: "gpu".into(),
                 reserved_ram_mib: 6144,
                 reserved_vram_mib: 7500,
                 whole_gpu: true,
@@ -2389,6 +2411,7 @@ mod tests {
             job: "import".into(),
             owner: "test".into(),
             kind: "build".into(),
+            lane: "cpu".into(),
             priority: 50,
             queued_ms: 10,
             reason: LANE_QUEUE.into(),
