@@ -180,7 +180,7 @@ struct Session {
     target: Target,
     terminal: TerminalRuntime<Backend>,
     focus: Option<egui::Id>,
-    /// Focus the terminal when it is next shown, after a reconnect.
+    /// Focus the terminal when it is next shown.
     want_focus: bool,
     /// The grid as last shown, which the hidden terminal keeps.
     grid: Option<Grid>,
@@ -250,18 +250,17 @@ impl Pane {
         }
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             self.connect(ui.ctx(), rt, target.clone());
-            if let Some(session) = &mut self.session {
-                session.want_focus = true;
-            }
         }
     }
 
     pub(super) fn toggle(&mut self, ctx: &egui::Context) {
         self.open = !self.open;
-        if !self.open
-            && let Some(focus) = self.session.as_mut().and_then(|s| s.focus.take())
-        {
-            ctx.memory_mut(|m| m.surrender_focus(focus));
+        if let Some(session) = &mut self.session {
+            if self.open {
+                session.want_focus = true;
+            } else if let Some(focus) = session.focus.take() {
+                ctx.memory_mut(|m| m.surrender_focus(focus));
+            }
         }
     }
 
@@ -377,8 +376,6 @@ impl Pane {
 
     fn connect(&mut self, ctx: &egui::Context, rt: &tokio::runtime::Handle, target: Target) {
         self.error = None;
-        // Keep focus in the terminal across a reconnect.
-        let focused = self.has_focus(ctx);
         let user = self.user(&target.name).map(str::to_owned);
         self.session = match Session::start(ctx, rt, target.clone(), user.as_deref(), self.zoom) {
             Ok(session) => Some(session),
@@ -391,9 +388,6 @@ impl Pane {
                 None
             }
         };
-        if focused && let Some(session) = &mut self.session {
-            session.want_focus = true;
-        }
         ctx.request_repaint();
     }
 
@@ -525,7 +519,7 @@ impl Session {
             target,
             terminal: TerminalRuntime::with_config(backend, config),
             focus: None,
-            want_focus: false,
+            want_focus: true,
             grid: None,
             error: None,
         })

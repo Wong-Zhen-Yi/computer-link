@@ -1068,8 +1068,9 @@ for the screen. The header no longer shows the compact CPU/GPU meters or the
 Ethernet/Wi-Fi Computer Link rate chips.
 
 **Terminal**, beside **Files**, opens an interactive shell across the workspace
-and leaves the hardware column in place. It is available for the local computer,
-manual addresses, and any online, hosting, or LAN-paired peer. **Close**
+and leaves the hardware column in place. The shell takes keyboard focus when
+opened, including when returning to an existing session. It is available for the
+local computer, manual addresses, and any online, hosting, or LAN-paired peer. **Close**
 returns to the computers. The choice is saved as `terminal_shown` and starts
 closed; the older `terminal_open` sidebar flag is not read. When the terminal
 is open:
