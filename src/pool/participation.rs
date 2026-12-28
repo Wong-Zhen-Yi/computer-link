@@ -56,6 +56,17 @@ fn gate(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Serialize the short reservation check and publication with other native
+/// admissions and Python launches. Never block a lane waiting for the gate.
+pub(super) fn try_admission_gate() -> Result<Option<File>> {
+    let file = open(&root()?, "pool-launch.lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+
 pub fn enabled() -> bool {
     generation().is_ok()
 }

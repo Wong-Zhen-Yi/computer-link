@@ -367,12 +367,15 @@ pub(super) fn is_local_pid_alive(pid: u32) -> bool {
         unsafe {
             let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if handle.is_null() {
-                return false;
+                // A worker in another Windows logon session can deny queries.
+                // Only ERROR_INVALID_PARAMETER establishes that the PID is gone.
+                return std::io::Error::last_os_error().raw_os_error()
+                    != Some(windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER as i32);
             }
             let mut code = 0u32;
             let ok = GetExitCodeProcess(handle, &mut code) != 0;
             CloseHandle(handle);
-            ok && code == STILL_ACTIVE
+            !ok || code == STILL_ACTIVE
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -870,7 +873,7 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         return Ok(127);
     }
 
-    let _heavy_lock = match admit_local_job(
+    let mut admission = match admit_local_job(
         spec.generation,
         &spec.run_id,
         &spec.job,
@@ -982,13 +985,14 @@ pub async fn run_detached_spec(spec_path: &Path) -> Result<i32> {
         &spec.run_id,
         &spec.job,
         &spec.kind,
-        "local",
+        admission.lane.name(),
         pid,
         pid,
         &argv.join(" "),
         &res,
         Some(&spec.cancel_file),
     );
+    admission.started(&_guard);
 
     let deadline = spec
         .timeout_secs

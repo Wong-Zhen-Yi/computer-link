@@ -455,22 +455,6 @@ pub fn local_memory_mib() -> (Option<u64>, Option<u64>) {
     }
 }
 
-fn local_heavy_lock_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("ASSET_GALLERY_LOCK") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    Some(
-        home_dir()?
-            .join(".local")
-            .join("share")
-            .join("Alterra")
-            .join("heavy.lock"),
-    )
-}
-
 fn is_lock_file_busy(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -502,9 +486,26 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
             .map(|j| format!("{}({}/{})", j.name, j.kind, j.lane))
             .collect()
     };
-    let lock_busy =
-        snap.heavy_lock_held || local_heavy_lock_path().is_some_and(|p| is_lock_file_busy(&p));
-    let busy = !jobs.is_empty() || !snap.running.is_empty() || lock_busy;
+    let heavy = guard::heavy_lock_path();
+    let split = guard::LocalLane::split(snap.policy.max_heavy_jobs);
+    let busy = snap.heavy_lock_held
+        || heavy.as_deref().is_some_and(is_lock_file_busy)
+        || snap
+            .running
+            .iter()
+            .any(|j| !split || !j.lane.starts_with("cpu"))
+        || jobs.iter().any(|j| !split || !j.lane.starts_with("cpu"));
+    let cpu_busy = if split {
+        heavy.is_some_and(|path| {
+            is_lock_file_busy(&path.with_file_name("cpu.lock"))
+                || is_lock_file_busy(&path.with_file_name("heavy-1.lock"))
+        }) || snap
+            .running
+            .iter()
+            .any(|j| j.lane == "cpu" || j.lane == "heavy-1")
+    } else {
+        busy
+    };
     let cpu_count = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -524,8 +525,8 @@ pub fn probe_local_node(_cfg: &PoolConfig) -> NodeStatus {
         ram_total_mib: snap.ram_total_mib,
         ram_free_mib: snap.ram_free_mib,
         busy,
-        cpu_busy: busy,
-        cpu_slots_used: usize::from(busy),
+        cpu_busy,
+        cpu_slots_used: usize::from(cpu_busy),
         cpu_slots_total: 1,
         queued_jobs: snap.waiting.len(),
         active_jobs: active_names,
@@ -1103,7 +1104,7 @@ pub struct PoolRunArgs {
     /// Extra KEY=VALUE environment variable (repeatable).
     #[arg(long = "env")]
     pub env: Vec<String>,
-    /// Concurrency lock lane on remote workers.
+    /// Concurrency lock lane on local and remote workers.
     #[arg(long, value_enum, default_value_t = LockMode::Auto)]
     pub lock: LockMode,
     /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
@@ -1189,7 +1190,7 @@ pub struct PoolMapArgs {
     /// Allow 2 concurrent low-VRAM GPU jobs on room-pc when >=4.2 GiB VRAM is free.
     #[arg(long = "gpu-slots", default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
     pub gpu_slots: u8,
-    /// Concurrency lock lane on remote workers.
+    /// Concurrency lock lane on local and remote workers.
     #[arg(long, value_enum, default_value_t = LockMode::Cpu)]
     pub lock: LockMode,
     /// Network route: auto, lan, or tailscale.

@@ -30,7 +30,7 @@ use crate::lan::Route;
 use crate::net::Traffic;
 use crate::proto::{self, Reply, Request};
 
-use super::{PoolConfig, home_dir, local_memory_mib};
+use super::{LockMode, PoolConfig, home_dir, jobs::is_local_pid_alive, local_memory_mib};
 
 const GUARD_STATE_FILE: &str = "guard-state.json";
 const GUARD_EVENTS_FILE: &str = "guard-events.jsonl";
@@ -371,6 +371,8 @@ struct ActiveJobMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WaitingReservation {
+    #[serde(default)]
+    pub lane: String,
     pub run_id: String,
     pub job: String,
     pub owner: String,
@@ -384,40 +386,35 @@ pub struct WaitingReservation {
     pub queued_ms: u64,
 }
 
-/// RAII registration of a waiting job reservation in
-/// `~/.local/share/Alterra/waiting-jobs/<run_id>.json` so concurrent pool
-/// admissions count what is waiting to start before admitting another job.
-pub struct WaitingGuard {
-    path: Option<PathBuf>,
+pub(super) const LANE_QUEUE: &str = "queued for worker lane";
+
+/// Keep the reservation visible from admission until the active job is published.
+pub(super) struct WaitingGuard {
+    path: PathBuf,
 }
 
 impl WaitingGuard {
-    pub fn register(res: &WaitingReservation) -> Self {
-        let Some(dir) = waiting_jobs_dir() else {
-            return Self { path: None };
+    pub(super) fn register(res: &WaitingReservation) -> Result<Self> {
+        let dir = waiting_jobs_dir().context("missing pool waiting directory")?;
+        fs::create_dir_all(&dir)?;
+        let guard = Self {
+            path: dir.join(format!("{}.json", res.run_id)),
         };
-        if fs::create_dir_all(&dir).is_err() {
-            return Self { path: None };
-        }
-        let path = dir.join(format!("{}.json", res.run_id));
-        if crate::settings::atomic_write(&path, |f| {
+        guard.write(res)?;
+        Ok(guard)
+    }
+
+    pub(super) fn write(&self, res: &WaitingReservation) -> Result<()> {
+        crate::settings::atomic_write(&self.path, |f| {
             serde_json::to_writer_pretty(f, res)?;
             Ok(())
         })
-        .is_ok()
-        {
-            Self { path: Some(path) }
-        } else {
-            Self { path: None }
-        }
     }
 }
 
 impl Drop for WaitingGuard {
     fn drop(&mut self) {
-        if let Some(p) = &self.path {
-            let _ = fs::remove_file(p);
-        }
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -447,64 +444,134 @@ pub fn guard_events_path() -> Option<PathBuf> {
     Some(alterra_dir()?.join(GUARD_EVENTS_FILE))
 }
 
+fn lock_override() -> Option<PathBuf> {
+    let raw = std::env::var("ASSET_GALLERY_LOCK").ok()?;
+    let path = raw.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
 pub fn heavy_lock_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("ASSET_GALLERY_LOCK") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
+    lock_override().or_else(|| Some(alterra_dir()?.join("heavy.lock")))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LocalLane {
+    Heavy,
+    Cpu,
+    Gpu,
+    Unlocked,
+}
+
+impl LocalLane {
+    pub(super) fn split(slots: usize) -> bool {
+        slots > 1 && !cfg!(target_os = "macos") && lock_override().is_none()
+    }
+
+    pub(super) fn for_job(mode: LockMode, res: &JobResources, slots: usize) -> Self {
+        Self::resolve(mode, res, Self::split(slots))
+    }
+
+    fn resolve(mode: LockMode, res: &JobResources, split: bool) -> Self {
+        match mode {
+            LockMode::None => Self::Unlocked,
+            _ if !split => Self::Heavy,
+            _ if res.whole_gpu => Self::Gpu,
+            LockMode::Gpu => Self::Gpu,
+            LockMode::Auto if res.reserve_vram_mib > 0 => Self::Gpu,
+            LockMode::Auto | LockMode::Cpu => Self::Cpu,
         }
     }
-    Some(alterra_dir()?.join("heavy.lock"))
-}
 
-/// Acquires `~/.local/share/Alterra/heavy.lock` (shared with `workload.py` and
-/// `render-offload`) with a bounded wait. Keeps the OS file handle open until
-/// dropped so the lock is released automatically on exit or crash.
-pub struct HeavyLockGuard {
-    _file: File,
-}
-
-impl HeavyLockGuard {
-    pub async fn acquire(
-        wait: Duration,
-        cancel_file: Option<&Path>,
-        generation: u64,
-    ) -> Result<Self> {
-        let path = heavy_lock_path().context("could not locate heavy.lock path")?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Heavy => "heavy",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+            Self::Unlocked => "none",
         }
-        let deadline = Instant::now() + wait;
-        loop {
-            super::participation::check(generation)?;
-            if cancel_file.is_some_and(Path::exists) {
-                anyhow::bail!("canceled while waiting for {}", path.display());
-            }
+    }
+
+    /// Never wait with a partial set. render-worker.py owns heavy.lock and
+    /// optionally heavy-1.lock. Use those same slots even with older workers.
+    /// A whole-GPU job and a CPU job without VRAM can share the *second*
+    /// lock with each other, but both exclude an exclusive Python render there.
+    pub(super) fn try_acquire(self, heavy: &Path, res: &JobResources) -> Result<Option<Vec<File>>> {
+        let mut locks = Vec::new();
+        let mut take = |path: &Path, shared| -> Result<bool> {
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
                 .read(true)
                 .write(true)
-                .open(&path)
+                .open(path)
                 .with_context(|| format!("could not open {}", path.display()))?;
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "timed out after {}s waiting for {}",
-                            wait.as_secs(),
-                            path.display()
-                        );
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+            match if shared {
+                file.try_lock_shared()
+            } else {
+                file.try_lock()
+            } {
+                Ok(()) => {
+                    locks.push(file);
+                    Ok(true)
                 }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(e).with_context(|| format!("could not lock {}", path.display()));
+                Err(fs::TryLockError::WouldBlock) => Ok(false),
+                Err(fs::TryLockError::Error(e)) => {
+                    Err(e).with_context(|| format!("could not lock {}", path.display()))
                 }
             }
-        }
+        };
+        let second = heavy.with_file_name("heavy-1.lock");
+        let acquired = match self {
+            Self::Unlocked => true,
+            Self::Cpu => {
+                take(&heavy.with_file_name("cpu.lock"), false)?
+                    && take(&second, res.reserve_vram_mib == 0)?
+            }
+            Self::Gpu => {
+                take(heavy, false)?
+                    && take(&heavy.with_file_name("gpu.lock"), false)?
+                    && (!res.whole_gpu || take(&second, true)?)
+            }
+            Self::Heavy => {
+                take(heavy, false)? && (!res.whole_gpu || heavy == second || take(&second, false)?)
+            }
+        };
+        Ok(acquired.then_some(locks))
     }
+}
+
+impl WaitingReservation {
+    /// Order live contenders by priority, then arrival and run ID. A missing
+    /// process in a partial OS snapshot isn't sufficient evidence to unlink it.
+    pub(super) fn has_predecessor(&self, dir: &Path) -> bool {
+        if self.lane == LocalLane::Unlocked.name() {
+            return false;
+        }
+        native_waiters(dir).any(|(_, other)| {
+            other.run_id != self.run_id
+                && other.reason == LANE_QUEUE
+                && other.lane == self.lane
+                && (other.priority > self.priority
+                    || (other.priority == self.priority
+                        && (other.queued_ms, &other.run_id) < (self.queued_ms, &self.run_id)))
+                && is_local_pid_alive(other.pid)
+        })
+    }
+}
+
+fn native_waiters(dir: &Path) -> impl Iterator<Item = (PathBuf, WaitingReservation)> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "json" {
+                return None;
+            }
+            let res = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            Some((path, res))
+        })
 }
 
 fn now_ms() -> u64 {
@@ -606,19 +673,7 @@ fn sample_nvidia_gpu() -> GpuSample {
 }
 
 fn is_heavy_lock_busy() -> bool {
-    let Some(path) = heavy_lock_path() else {
-        return false;
-    };
-    if !path.is_file() {
-        return false;
-    }
-    let Ok(file) = File::open(&path) else {
-        return false;
-    };
-    matches!(
-        file.try_lock_shared(),
-        Err(std::fs::TryLockError::WouldBlock)
-    )
+    heavy_lock_path().is_some_and(|path| super::is_lock_file_busy(&path))
 }
 
 /// Computes all descendant PIDs of `root_pid` using the process snapshot's
@@ -754,7 +809,11 @@ fn read_active_jobs(
         let worker_alive = meta
             .worker_pid
             .is_some_and(|wp| wp > 1 && by_pid.contains_key(&wp));
-        if !pid_alive && !worker_alive {
+        if !pid_alive
+            && !worker_alive
+            && !is_local_pid_alive(meta.pid)
+            && !meta.worker_pid.is_some_and(is_local_pid_alive)
+        {
             continue;
         }
         let run_id = meta.run_id.unwrap_or_else(|| {
@@ -913,27 +972,15 @@ fn read_queued_runs(runs_dir: &Path, finished: &mut FinishedRuns) -> Vec<WorkerR
 
 fn read_waiting_jobs(
     live_pids: &HashSet<u32>,
-    finished_runs: &mut FinishedRuns,
+    finished_runs: Option<&mut FinishedRuns>,
 ) -> (Vec<WaitingJobInfo>, HashSet<u32>) {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut waiting_pids = HashSet::new();
 
-    if let Some(dir) = waiting_jobs_dir()
-        && let Ok(entries) = fs::read_dir(&dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(bytes) = fs::read(&path) else {
-                continue;
-            };
-            let Ok(res) = serde_json::from_slice::<WaitingReservation>(&bytes) else {
-                continue;
-            };
-            if res.pid > 1 && !live_pids.contains(&res.pid) {
+    if let Some(dir) = waiting_jobs_dir() {
+        for (path, res) in native_waiters(&dir) {
+            if res.pid > 1 && !live_pids.contains(&res.pid) && !is_local_pid_alive(res.pid) {
                 let _ = fs::remove_file(&path);
                 continue;
             }
@@ -960,7 +1007,8 @@ fn read_waiting_jobs(
     // so remote Windows/Linux workers report render-offload queued jobs in the
     // same unified waiting list and never miscount queued render-worker.py
     // processes as unlocked external Python.
-    if std::env::var_os("CL_GUARD_STATE_DIR").is_none()
+    if let Some(finished_runs) = finished_runs
+        && std::env::var_os("CL_GUARD_STATE_DIR").is_none()
         && let Some(home) = home_dir()
     {
         let runs_dir = home.join("cl-renders").join("_runs");
@@ -968,7 +1016,10 @@ fn read_waiting_jobs(
             if seen_ids.contains(&st.run_id) {
                 continue;
             }
-            let Some(wp) = st.worker_pid.filter(|&p| p > 1 && live_pids.contains(&p)) else {
+            let Some(wp) = st
+                .worker_pid
+                .filter(|&p| p > 1 && (live_pids.contains(&p) || is_local_pid_alive(p)))
+            else {
                 continue;
             };
             waiting_pids.insert(wp);
@@ -1004,7 +1055,7 @@ fn read_waiting_jobs(
                 reserved_ram_mib,
                 reserved_vram_mib,
                 whole_gpu,
-                reason: "queued for worker lane".to_owned(),
+                reason: LANE_QUEUE.to_owned(),
                 queued_ms: st.queued_ms,
             });
         }
@@ -1040,7 +1091,7 @@ pub fn compute_reservations(
         }
     }
     for job in waiting {
-        if job.reason == "queued for worker lane" {
+        if job.reason == LANE_QUEUE {
             continue;
         }
         reserved_ram = reserved_ram.saturating_add(job.reserved_ram_mib);
@@ -1682,8 +1733,10 @@ impl GuardMonitor {
         let heavy_lock_held = is_heavy_lock_busy();
         let procs = activity::process_snapshot();
         let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        let (mut waiting, waiting_pids) =
+            read_waiting_jobs(&live_pids, Some(&mut self.finished_runs));
         let (running, mut pool_pids) = read_active_jobs(&procs, &self.paused_runs);
-        let (waiting, waiting_pids) = read_waiting_jobs(&live_pids, &mut self.finished_runs);
+        waiting.retain(|w| !running.iter().any(|j| j.run_id == w.run_id));
         pool_pids.extend(waiting_pids);
         let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
 
@@ -1826,7 +1879,7 @@ pub async fn run_guard_loop(shutdown: Arc<Notify>) {
 /// `guard-state.json` maintained by `host --managed` when recent (< 15 s) or
 /// sampling live on demand when the host isn't running.
 pub fn local_snapshot() -> GuardSnapshot {
-    let mut snapshot = load_snapshot();
+    let mut snapshot = load_snapshot(false);
     let enabled = super::participation::enabled();
     snapshot.pool_enabled = Some(enabled);
     // Also signal a hold to clients predating pool_enabled. Never feed this
@@ -1835,7 +1888,15 @@ pub fn local_snapshot() -> GuardSnapshot {
     snapshot
 }
 
-fn load_snapshot() -> GuardSnapshot {
+/// A cached guard tick can predate the previous launch. Keep the monitor's
+/// pressure hold, but read reservations and available RAM again under the
+/// admission gate. Queued Python workers never consume a reservation.
+pub(super) fn admission_snapshot() -> GuardSnapshot {
+    load_snapshot(true)
+}
+
+fn load_snapshot(admission: bool) -> GuardSnapshot {
+    let mut cached = None;
     if env_u64("CL_GUARD_FAKE_FREE_MIB").is_none()
         && let Some(path) = guard_state_path()
         && let Ok(bytes) = fs::read(&path)
@@ -1847,7 +1908,10 @@ fn load_snapshot() -> GuardSnapshot {
                 .map(|n| n.get())
                 .unwrap_or(1);
         }
-        return snap;
+        if !admission {
+            return snap;
+        }
+        cached = Some(snap);
     }
     let (ram_total, real_free) = local_memory_mib();
     let ram_free_mib = env_u64("CL_GUARD_FAKE_FREE_MIB").or(real_free);
@@ -1856,12 +1920,24 @@ fn load_snapshot() -> GuardSnapshot {
     let heavy_lock_held = is_heavy_lock_busy();
     let procs = activity::process_snapshot();
     let live_pids: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+    // A starter publishes active before removing waiting. Read in the
+    // opposite order, then deduplicate, so we cannot miss the handoff.
+    let mut finished = FinishedRuns::new();
+    let (mut waiting, waiting_pids) =
+        read_waiting_jobs(&live_pids, (!admission).then_some(&mut finished));
     let (running, mut pool_pids) = read_active_jobs(&procs, &HashSet::new());
-    let (waiting, waiting_pids) = read_waiting_jobs(&live_pids, &mut FinishedRuns::new());
+    waiting.retain(|w| !running.iter().any(|j| j.run_id == w.run_id));
     pool_pids.extend(waiting_pids);
     let (external_heavy, _) = detect_external_heavy(&procs, &pool_pids, heavy_lock_held);
-    let gpu = sample_nvidia_gpu();
-    monitor.evaluate_tick(
+    let gpu = match &cached {
+        Some(s) => GpuSample {
+            name: s.gpu_name.clone(),
+            vram_free_mib: s.vram_free_mib,
+            vram_total_mib: s.vram_total_mib,
+        },
+        None => sample_nvidia_gpu(),
+    };
+    let mut snapshot = monitor.evaluate_tick(
         ram_total,
         ram_free_mib,
         psi,
@@ -1873,7 +1949,9 @@ fn load_snapshot() -> GuardSnapshot {
         false,
         |_| Ok(()),
         |_| Ok(()),
-    )
+    );
+    snapshot.holding_new_jobs |= cached.is_some_and(|s| s.holding_new_jobs);
+    snapshot
 }
 
 /// Queries a remote Computer Link host's `GuardSnapshot` over QUIC (~1 ms on
@@ -1941,14 +2019,15 @@ pub fn can_admit(snap: &GuardSnapshot, req: &JobResources, is_unreal: bool) -> R
             || snap
                 .waiting
                 .iter()
-                .any(|j| j.reserved_vram_mib > 0 || j.whole_gpu);
+                .any(|j| j.reason != LANE_QUEUE && (j.reserved_vram_mib > 0 || j.whole_gpu));
         if gpu_busy {
             return Err(format!(
                 "{} GPU is busy (whole-GPU job cannot share the card with another GPU/render job)",
                 snap.node
             ));
         }
-    } else if req.reserve_vram_mib > 0 {
+    }
+    if req.reserve_vram_mib > 0 {
         if snap.gpu_exclusive_busy {
             return Err(format!(
                 "{} GPU is held exclusively by a whole-GPU job (e.g. Unreal)",
@@ -2211,6 +2290,155 @@ mod tests {
         assert_eq!(unmat, 2560 - 1800);
         assert_eq!(vram, 3500);
         assert!(!excl);
+    }
+
+    #[test]
+    fn lane_locks_share_only_compatible_worker_slots() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let heavy = dir.path().join("heavy.lock");
+        let mut cpu = JobResources::defaults_for(
+            "build",
+            &[],
+            Some(32768),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+        let mut gpu = cpu.clone();
+        gpu.reserve_vram_mib = 3400;
+        let acquire = |mode, res: &JobResources, split| {
+            LocalLane::resolve(mode, res, split).try_acquire(&heavy, res)
+        };
+        // Ubuntu, macOS and an explicit shared path serialize both types.
+        let single = acquire(LockMode::Auto, &gpu, false)?.unwrap();
+        assert!(acquire(LockMode::Cpu, &cpu, false)?.is_none());
+        assert!(acquire(LockMode::None, &cpu, false)?.is_some());
+        drop(single);
+
+        let capture = acquire(LockMode::Auto, &gpu, true)?.unwrap();
+        assert!(acquire(LockMode::Gpu, &gpu, true)?.is_none());
+        let build = acquire(LockMode::Auto, &cpu, true)?.unwrap();
+        assert!(acquire(LockMode::Cpu, &cpu, true)?.is_none());
+        let second = File::options()
+            .read(true)
+            .write(true)
+            .open(dir.path().join("heavy-1.lock"))?;
+        assert!(matches!(
+            second.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(build);
+        // A Python render in slot 1 stops a third job and a whole-GPU job.
+        second.try_lock()?;
+        assert!(acquire(LockMode::Cpu, &cpu, true)?.is_none());
+        drop(capture);
+        gpu.whole_gpu = true;
+        assert!(acquire(LockMode::Gpu, &gpu, true)?.is_none());
+        assert!(!super::super::is_lock_file_busy(&heavy));
+        drop(second);
+
+        cpu.reserve_vram_mib = 64;
+        let import = acquire(LockMode::Cpu, &cpu, true)?.unwrap();
+        assert!(acquire(LockMode::Cpu, &gpu, true)?.is_none());
+        gpu.whole_gpu = false;
+        assert!(acquire(LockMode::Gpu, &gpu, true)?.is_some());
+        drop(import);
+        Ok(())
+    }
+
+    #[test]
+    fn native_queue_orders_live_peers_only_within_the_same_lane() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut ticket = WaitingReservation {
+            run_id: "build".into(),
+            job: "build".into(),
+            owner: "test".into(),
+            kind: "build".into(),
+            lane: "cpu".into(),
+            priority: 50,
+            queued_ms: 10,
+            pid: std::process::id(),
+            reason: LANE_QUEUE.into(),
+            reserved_ram_mib: 1024,
+            reserved_vram_mib: 0,
+            whole_gpu: false,
+        };
+        let mut other = ticket.clone();
+        other.run_id = "earlier".into();
+        other.queued_ms = 5;
+        fs::write(dir.path().join("other.json"), serde_json::to_vec(&other)?)?;
+        assert!(ticket.has_predecessor(dir.path()));
+        ticket.priority = 80;
+        assert!(!ticket.has_predecessor(dir.path()));
+        ticket.queued_ms = 1;
+        ticket.priority = 40;
+        assert!(ticket.has_predecessor(dir.path()));
+        ticket.lane = "gpu".into();
+        assert!(!ticket.has_predecessor(dir.path()));
+        Ok(())
+    }
+
+    #[test]
+    fn whole_gpu_ignores_only_queued_work_and_respects_admitted_imports() {
+        let mut monitor = GuardMonitor::new(Some(16384));
+        let mut import = WaitingJobInfo {
+            run_id: "import".into(),
+            job: "import".into(),
+            owner: "test".into(),
+            kind: "build".into(),
+            priority: 50,
+            queued_ms: 10,
+            reason: LANE_QUEUE.into(),
+            reserved_ram_mib: 5000,
+            reserved_vram_mib: 64,
+            whole_gpu: false,
+        };
+        let gpu = GpuSample {
+            name: None,
+            vram_free_mib: Some(4000),
+            vram_total_mib: Some(8151),
+        };
+        let mut snapshot = |job| {
+            monitor.evaluate_tick(
+                Some(16384),
+                Some(11500),
+                None,
+                gpu.clone(),
+                true,
+                vec![],
+                vec![job],
+                vec![],
+                false,
+                |_| Ok(()),
+                |_| Ok(()),
+            )
+        };
+        let mut req = JobResources::defaults_for(
+            "render",
+            &[],
+            Some(16384),
+            None,
+            Some(4000),
+            None,
+            None,
+            None,
+            true,
+        );
+        assert!(can_admit(&snapshot(import.clone()), &req, false).is_ok());
+        import.reason = "starting local job".into();
+        let snap = snapshot(import);
+        assert!(
+            can_admit(&snap, &req, false)
+                .unwrap_err()
+                .contains("whole-GPU")
+        );
+        req.whole_gpu = false;
+        assert!(can_admit(&snap, &req, false).unwrap_err().contains("VRAM"));
+        req.reserve_vram_mib = 3900;
+        assert!(can_admit(&snap, &req, false).is_ok());
     }
 
     #[test]

@@ -261,7 +261,7 @@ def is_pid_alive(pid: int) -> bool:
     if os.name == "nt":
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         k32.OpenProcess.restype = ctypes.c_void_p
         k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
@@ -270,16 +270,20 @@ def is_pid_alive(pid: int) -> bool:
         k32.CloseHandle.restype = ctypes.c_int
         handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if not handle:
-            return False
+            # SSH workers in another logon session may deny access. Only
+            # ERROR_INVALID_PARAMETER means this PID no longer exists.
+            return ctypes.get_last_error() != 87
         try:
             code = ctypes.c_uint32(0)
             if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return code.value == STILL_ACTIVE
-            return False
+            return True
         finally:
             k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
+        return True
+    except PermissionError:
         return True
     except OSError:
         return False
@@ -902,14 +906,23 @@ def inject_blender_gpu(resolved: list[str], env: dict[str, str], work_dir: Path,
     return resolved[:insert_at] + ["-P", str(script_path)] + resolved[insert_at:], script_path
 
 
+def single_heavy_slot() -> bool:
+    if sys.platform == "darwin" or os.environ.get("ASSET_GALLERY_LOCK", "").strip():
+        return True
+    total, _ = memory_info_mib()
+    return total is None or total <= 18432
+
+
 def choose_lock_path(spec: dict, resolved_cmd0: str | None) -> Path | None:
     mode = str(spec.get("lock_mode") or "auto").lower()
     if mode == "none":
         return None
-    # CPU and GPU share one memory budget on a Mac. Serialize locked jobs
-    # before checking available memory so two jobs cannot claim the same bytes.
-    if sys.platform == "darwin" or mode in ("gpu", "heavy"):
+    if single_heavy_slot() or spec.get("whole_gpu") or mode in ("gpu", "heavy"):
         return LOCK_PATH
+    if int(spec.get("reserved_vram_mib") or 0) > 0:
+        # CPU imports with VRAM share the native CPU slot, which a whole-GPU
+        # capture also claims. They cannot use an independent cpu-light slot.
+        return HEAVY_SLOT1_PATH if mode in ("cpu", "light") else LOCK_PATH
     if mode in ("cpu", "light"):
         return CPU_LOCK_PATH
     stem = Path(resolved_cmd0).stem.lower() if resolved_cmd0 else ""
@@ -1421,7 +1434,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
     priority = int(spec.get("priority", 50))
     owner = str(spec.get("owner") or os.environ.get("CL_JOB_OWNER") or "render-offload")
     whole_gpu = bool(spec.get("whole_gpu", False))
-    req_gpu_slots = 1 if whole_gpu or sys.platform == "darwin" else max(1, min(2, int(spec.get("gpu_slots", 1))))
+    req_gpu_slots = 1 if whole_gpu or single_heavy_slot() else max(1, min(2, int(spec.get("gpu_slots", 1))))
     timeout_secs_raw = spec.get("timeout_secs")
     timeout_secs = float(timeout_secs_raw) if timeout_secs_raw is not None and float(timeout_secs_raw) > 0 else None
     queued_ms = int(time.time() * 1000)
@@ -1543,7 +1556,7 @@ def cmd_exec(job_file: Path, *, run_id: str | None = None, quiet_stdout: bool = 
                 fifo_lane="heavy",
             )
             lane = acquired_lp.stem
-            if whole_gpu:
+            if whole_gpu and HEAVY_SLOT1_PATH != LOCK_PATH:
                 # Whole-GPU jobs (e.g. Unreal on Room-PC's 8 GB card) also claim
                 # heavy-1.lock so no Blender render can share the GPU alongside it.
                 extra_lane_lock_fh = acquire_lock(
