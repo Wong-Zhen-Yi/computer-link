@@ -20,13 +20,14 @@ To remove **everything** from your computer, follow the checklist for your OS:
    - **Shell profile:** remove the `# Added by Computer Link` `PATH` block from `~/.profile` / `~/.bashrc` / `~/.zshrc` if present.
 
 ### Windows
-1. Run `.\computer-link.exe uninstall` (removes Startup apps registration, Chrome companion, MCP entries, and offers to remove the Windows Firewall rule).
+1. Run `.\computer-link.exe uninstall` (removes Startup apps registration, Chrome companion, MCP entries, and offers to remove the Windows Firewall rule and the input helper).
 2. Remove the `computer-link.exe` and `cl.cmd` files you installed. If you built from source, remove the clone once you have saved any local work.
 3. Remove saved preferences, LAN keys, and logs:
    - Delete `%APPDATA%\computer-link`.
 4. Revert optional system changes:
    - **User `PATH`:** remove the Computer Link directory from System Properties → Environment Variables → User `Path`.
    - **Tailscale Shields Up:** re-enable in the Tailscale tray menu or `tailscale set --shields-up=true` if desired.
+   - **Input helper:** verify that `C:\Program Files\Computer Link` and the scheduled task `Computer Link Input` are gone.
    - **Windows Firewall:** verify that the `Computer Link` and `Computer Link phone app` rules are gone. They use UDP and TCP respectively, on the configured host port.
 
 ### macOS

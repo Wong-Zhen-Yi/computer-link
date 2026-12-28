@@ -15,6 +15,7 @@ or `FAIL` (Computer Link needs it).
 | Tailscale | Installs it (Homebrew cask on macOS, official script on Linux), starts its service/app, signs in and turns off Shields Up (`--shields-up=false`) so incoming connections are allowed |
 | Permissions (macOS) | Checks Screen Recording and Accessibility permissions and offers to open the System Settings privacy panes |
 | Firewall | Reports macOS Application Firewall status; allows UDP 47820 for desktop sessions and file transfers and TCP 47820 for the phone power panel on Tailscale in ufw (Linux) and Windows Firewall. For direct LAN sessions on Linux, also allows UDP 47820 from each of this computer's LAN subnets that ufw doesn't let in yet (see [What the ufw check counts as allowed](#what-the-ufw-check-counts-as-allowed)) |
+| Administrator windows (Windows) | Offers a small input helper so viewers can click and type in Task Manager, Windows Security prompts and other windows with administrator rights. See [Clicks that do nothing on a Windows host](#clicks-that-do-nothing-on-a-windows-host) |
 | Computer Link install (macOS and Linux) | Installs a per-user copy, the `cl` terminal command and sign-in hosting (`LaunchAgent` on macOS, XDG autostart on Linux) |
 | Background host (macOS, Linux and Windows) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (macOS, Linux and Windows) | Registers a separate power service at sign-in (`LaunchAgent` on macOS, XDG autostart on Linux, Run key on Windows) and starts it |
@@ -47,6 +48,9 @@ leaves a running background host alone instead of offering to restart it.
   when Chrome is installed.
 - **Firewall rules**: ufw rules on Linux and a Windows Firewall rule, after
   asking.
+- **Input helper (Windows)**: `computer-link-input.exe` in Program Files and the
+  scheduled task **Computer Link Input**, after asking. `cl uninstall` offers to
+  remove both.
 - **Tailscale settings**: installing or starting Tailscale, signing in, and
   turning off Shields Up, after asking.
 
@@ -1017,6 +1021,27 @@ or refuses), so there Alt+Tab can stay local; macOS uses an event tap and
 needs Computer Link allowed under System Settings → Privacy & Security →
 Accessibility. Without that permission Cmd+Tab stays on the Mac and the
 session log says so.
+
+### Clicks that do nothing on a Windows host
+
+Windows ignores input from ordinary programs while the pointer or focus is on a
+window with higher rights, such as Task Manager or a Windows Security prompt. A
+prompt that opens under the pointer can even stop it from moving.
+
+Run `cl config` on the Windows computer, or **Set up** in **Setup and
+diagnostics…**, and accept **Administrator windows**. Windows asks for
+administrator permission once. This installs a small helper that passes on the
+viewer's mouse and keyboard with administrator rights. It runs only during
+desktop sessions, and the rest of Computer Link stays an ordinary program. The
+next session uses it.
+
+With the helper, anyone who can control this computer through Computer Link can
+also use its administrator windows. A program already running as you could take
+over the host to do the same. `cl uninstall` offers to remove the helper.
+
+Windows' own administrator (UAC) prompts and the sign-in screen still need
+someone at the computer. The background host's log says when the helper is in
+use or did not start.
 
 ### Performance logging
 

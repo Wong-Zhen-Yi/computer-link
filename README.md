@@ -204,6 +204,8 @@ The worker that runs jobs on Windows, Linux and macOS, `render-worker.py`, and t
   Run `cl --version` on each computer. Compare the commit in the final parentheses, for example `0.1.0 2026-12-17 (4f5098a)`. The date is optional.
 - **How do I use Alt+Tab on the other computer?**
   Make the session fullscreen (**Ctrl+Alt+F**). Alt+Tab, the Windows key and (on a Mac) Cmd+Tab then go to the other computer, and in a window they keep switching your own windows. Press **Ctrl+Alt+K** or click **Send Alt+Tab** next to **Exit fullscreen** to switch for the session, or pick **Window and fullscreen** under Settings → **Send Alt+Tab in**. A Mac viewer needs Accessibility permission for this. See [docs/reference.md](docs/reference.md#alttab-and-system-shortcuts).
+- **Why do my clicks do nothing on a Windows computer?**
+  Windows ignores remote clicks and keys on windows with administrator rights, such as Task Manager, and on Windows Security prompts. Run `cl config` on the Windows computer and accept the **Administrator windows** item. See [docs/reference.md](docs/reference.md#clicks-that-do-nothing-on-a-windows-host).
 - **Where are the logs, and how do I completely uninstall?**
   See [docs/uninstall-and-support.md](docs/uninstall-and-support.md) for the consolidated log-locations table and per-OS full-removal checklist.
 - **How does security work?**

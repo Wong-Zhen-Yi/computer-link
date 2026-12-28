@@ -2599,6 +2599,7 @@ mod windows {
         program_path(setup, &exe)?;
         gstreamer_path(setup)?;
         firewall(setup, Settings::read()?.port, &exe);
+        input_helper(setup, &exe)?;
         super::configure_phone_power(setup, &exe)?;
         chrome(setup, &Registration::new()?, &exe)?;
         Ok(())
@@ -2890,6 +2891,69 @@ mod windows {
         fix
     }
 
+    /// Like `elevated`, for a PowerShell script.
+    fn elevated_script(question: &str, shown: &str, script: &str) -> Fix {
+        let outer = format!(
+            "$p = Start-Process -FilePath powershell.exe -Verb RunAs -Wait -PassThru \
+             -WindowStyle Hidden -ArgumentList '-NoProfile', '-NonInteractive', \
+             '-EncodedCommand', '{}'; exit $p.ExitCode",
+            encoded_command(script)
+        );
+        let encoded = encoded_command(&outer);
+        let mut fix = Fix::new(
+            question,
+            "powershell",
+            &["-NoProfile", "-EncodedCommand", &encoded],
+        );
+        fix.shown = shown.into();
+        fix
+    }
+
+    /// Offers the helper that lets viewers use windows with administrator
+    /// rights, such as Task Manager.
+    fn input_helper(setup: &mut Setup, exe: &Path) -> Result<()> {
+        use crate::input_helper::{self, Setup as State};
+        const NAME: &str = "Administrator windows";
+        const READY: &str = "viewers can click and type in them";
+        match input_helper::setup_state(exe)? {
+            State::Ready => setup.report(Mark::Ready, NAME, READY),
+            State::NotNeeded => setup.report(
+                Mark::Note,
+                NAME,
+                "this account has no separate administrator rights, so there is nothing to set up",
+            ),
+            State::Unavailable => setup.report(
+                Mark::Note,
+                NAME,
+                "this build has no input helper, so they ignore viewers",
+            ),
+            State::Missing => {
+                setup.report(
+                    Mark::Warning,
+                    NAME,
+                    "Task Manager, Windows Security prompts and other windows with \
+                     administrator rights ignore clicks and keys from viewers",
+                );
+                // Removed when this returns, after the elevated script has copied it.
+                let dir = tempfile::tempdir()?;
+                let staged = dir.path().join("computer-link-input.exe");
+                std::fs::write(&staged, input_helper::program())?;
+                let fix = elevated_script(
+                    "Install the input helper? It passes mouse and keyboard input on with \
+                     administrator rights during desktop sessions, so anyone you let control this \
+                     computer can use those windows. Windows will ask for administrator permission.",
+                    "install the Computer Link input helper in Program Files and a scheduled task \
+                     that runs it, as an administrator",
+                    &input_helper::install_script(exe, &staged)?,
+                );
+                if setup.offer(&fix) && input_helper::setup_state(exe)? == State::Ready {
+                    setup.fixed(NAME, READY);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn firewall(setup: &mut Setup, port: u16, exe: &Path) {
         const NAME: &str = "Firewall";
         let phone_rule = show_rule(PHONE_RULE).is_some_and(|rule| {
@@ -2980,6 +3044,16 @@ mod windows {
             );
             if setup.offer(&fix) {
                 println!("Removed the firewall rules.");
+            }
+        }
+        if let Some(script) = crate::input_helper::remove_script() {
+            let fix = elevated_script(
+                "Remove the input helper? Windows will ask for administrator permission.",
+                "remove the Computer Link input helper and its scheduled task as an administrator",
+                &script,
+            );
+            if Setup::new(false, yes).offer(&fix) {
+                println!("Removed the input helper.");
             }
         }
         Ok(())

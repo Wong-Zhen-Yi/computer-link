@@ -50,6 +50,7 @@ Opening the launcher GUI on a fresh machine does **not** silently install binari
 | **Phone power service** | Defaults to **off** (`power_agent: false`) on fresh installs. `power-agent` listens for authenticated phone/remote power requests only when started via **Settings → Hosting**, **Phone panel**, or `cl config`. Stopping it in Settings keeps it off across restarts. |
 | **Per-device approval** | Defaults to **off** (`require_device_approval: false`). Turn on in **Settings → Hosting** or with `cl trust require on` to require per-device approval in `trusted-devices.json`. |
 | **Firewall** | After prompting, opens UDP 47820 (desktop & file transfers) and TCP 47820 (phone power panel) on Tailscale — and optionally LAN subnets on Linux `ufw` — for incoming connections. |
+| **Input helper (Windows)** | After prompting, installs `computer-link-input.exe` in Program Files and a scheduled task that runs it as administrator during desktop sessions. Anyone allowed to control the desktop can then use windows with administrator rights too, and so could a program already running as you that takes over the host. |
 | **Tailscale Shields Up** | After prompting, sets `tailscale set --shields-up=false` so your other devices can reach this host. |
 | **CLI & PATH** | `cl config` installs `~/.local/bin/cl` (Unix) or `cl.cmd` + user `PATH` entry (Windows). Opening the GUI never modifies `PATH` or copies binaries. |
 | **Integrations** | If installed, `cl config` registers the Chrome extension native messaging host and the `cl mcp` server for Claude Code / Codex. |

@@ -46,6 +46,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
 | `src/monitors.rs` | `cl monitors list` / MCP `list_monitors`: local `displays::report` or remote Tailscale probe; clap nests topology (`status`/`refresh`/`identify`/`keep`/`revert`) |
 | `src/hosting/`, `src/settings.rs` | Background host supervision, shared local control codec (`control.rs`), OS backends (`linux.rs`, `macos.rs`, `windows.rs`), startup registration, and shared settings. macOS uses per-user Aqua LaunchAgents (`com.computer-link.host` with `ProcessType=Interactive` and `TAILSCALE_BE_CLI=1`, `com.computer-link.power`), a stable install under Application Support, short-path control sockets under `/tmp/computer-link-<uid>`, and persistent advisory locks under Application Support `run/` so macOS's 3-day `/tmp` cleaner cannot unlink live locks |
+| `src/input_helper/` | Windows: the elevated helper (`main.rs`, its own program), the pipe format (`wire.rs`), and the host's side with its install and remove scripts (`windows.rs`) |
 | `src/hosting/windows.rs`, `src/tray.rs` | Windows background hosting: Run-key startup (Task Manager's Startup apps), named-pipe control, a job object for the managed host, and the tray icon (Open / Stop, Choose Monitor presets + Ctrl+Shift+M, resume-from-sleep wake restore) |
 | `src/tailnet.rs`, `src/net.rs`, `src/peer.rs` | Tailscale identity, CLI calls (`status`, `whois`, `debug prefs`, `up`/`down`/`set`/`login`, serialized only on macOS, where the CLI rejects concurrent calls), the host's `whois` cache (`Authorized`), QUIC transport (`net`), and shared peer connection opening (`peer`: `auto`/`lan`/`tailscale` route fallback, multipath lanes, link labeling, traffic profile sizing, and one-shot Tailscale RPC) |
 | `src/gui/tailscale.rs` | Launcher dialog (opened from the header Tailscale chip or gear menu) that reads Tailscale status and preferences and applies changes through the Tailscale CLI on Linux, Windows and macOS (with Linux `sudo -A` askpass fallback when needed) |
@@ -98,7 +99,7 @@ partly tested. The Windows host and client are experimental and untested.
 | Transport | QUIC (`quinn`) |
 | Client window | `winit`; GStreamer draws into it through `VideoOverlay` |
 | Launcher | `eframe`/`egui` (glow renderer); runs outgoing sessions as child processes |
-| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, CoreGraphics `CGEvent`); game controllers via `GameController.framework` (macOS viewer) / `gilrs` (Linux/Windows viewers) and `/dev/uinput` / USB/IP or ViGEmBus (host) |
+| Input injection | Direct OS injection (`x11rb` XTEST, Win32 `SendInput`, through an elevated helper when installed, CoreGraphics `CGEvent`); game controllers via `GameController.framework` (macOS viewer) / `gilrs` (Linux/Windows viewers) and `/dev/uinput` / USB/IP or ViGEmBus (host) |
 | Discovery | `tailscale status`, then a probe of the app's port |
 
 The `bundle-plugins` command resolves the platform's pipeline element
@@ -573,6 +574,22 @@ to sample capture intervals without recording screen contents.
   hot-path mouse, button, scroll and scancode key injection uses batched Win32
   `SendInput` (with raw `MOUSEEVENTF_MOVE` for relative motion so cursor-locked
   3D games receive true relative deltas), with UTF-16 Unicode events for text.
+  Windows silently drops input from an ordinary program while the pointer or
+  focus is on a window with higher rights, and `SendInput` still reports it as
+  sent. A Windows Security prompt under the pointer even blocks moves, which
+  traps it there. `cl config` therefore offers `computer-link-input.exe`
+  (`src/input_helper/`), a std-only program that `build.rs` compiles and the
+  main program embeds. It is installed in Program Files with a scheduled task
+  that has the highest rights and no trigger. The host starts the task with each
+  desktop session and sends it the finished `SendInput` records over a named
+  pipe, and the helper exits when the pipe closes. Until it connects, or if it
+  fails, the host injects directly. The pipe accepts only this user and only the
+  program path in the task's arguments, which need administrator rights to
+  change. That does not stop malware already running as the user, which could
+  replace or take over the host. The helper is separate, rather than the host
+  running elevated, so that terminals, apps and builds the host starts stay
+  ordinary. Raise `wire::VERSION` when the pipe format changes: setup then asks
+  to install the new helper and the host ignores the old one.
   On macOS, all mouse, scroll, keyboard and text injection posts directly through
   CoreGraphics `CGEvent` in logical Quartz display points (`CGDisplayBounds`),
   avoiding Retina scaling mismatches and background-thread AppKit calls.
@@ -2210,7 +2227,9 @@ See the [automatic background hosting spec and acceptance checks](always-on-host
   and later frames wait one retransmit for it.
 - Until a monitor is chosen, a Linux host streams the whole X screen. Wayland
   capture is not done.
-- Login screens, Windows administrator prompts and Wayland need extra work.
+- Login screens, Windows administrator (UAC) prompts and Wayland need extra
+  work. The input helper covers windows that already run as administrator, not
+  the UAC prompt itself.
 - macOS hosting requires Screen Recording and Accessibility permissions.
 - Simulated wheel clicks (for example from `xdotool`) scroll twice because winit
   reports both press and release; real mouse wheels are unaffected.

@@ -119,6 +119,37 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Compiles `src/input_helper/main.rs` into the program that `src/input_helper`
+/// embeds. It is not a cargo binary because the updater builds and replaces
+/// only the main program. Checks run on another OS embed an empty file.
+fn build_input_helper(root: &Path) {
+    let source = root.join("src/input_helper/main.rs");
+    watch(&source);
+    watch(&root.join("src/input_helper/wire.rs"));
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let exe = out.join("computer-link-input.exe");
+    if !cfg!(windows) {
+        fs::write(&exe, []).expect("could not write the input helper placeholder");
+        return;
+    }
+    let mut rustc = Command::new(std::env::var_os("RUSTC").expect("RUSTC"));
+    rustc
+        .args(["--edition", "2024", "--crate-name", "computer_link_input"])
+        .args(["-O", "-C", "panic=abort", "-C", "strip=symbols"])
+        .args(["-C", "target-feature=+crt-static", "--target"])
+        .arg(std::env::var_os("TARGET").expect("TARGET"))
+        .arg("-o")
+        .arg(&exe)
+        .arg(&source);
+    if let Some(linker) = std::env::var_os("RUSTC_LINKER") {
+        let mut flag = std::ffi::OsString::from("linker=");
+        flag.push(linker);
+        rustc.arg("-C").arg(flag);
+    }
+    let status = rustc.status().expect("could not run rustc");
+    assert!(status.success(), "could not build the input helper");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
@@ -127,6 +158,9 @@ fn main() {
     // Unoptimized builds need more than 1 MiB just to parse the command line.
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        build_input_helper(&root);
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let adapter = root.join("src/media/desktop_audio.m");
