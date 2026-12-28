@@ -80,7 +80,6 @@ impl FanControlState {
 }
 
 pub(super) enum HardwareEvent {
-    Activity(ActivityEvent),
     Fan {
         /// Empty means all controllable fans; 1+ sets those specific fan IDs.
         ids: Vec<String>,
@@ -88,9 +87,7 @@ pub(super) enum HardwareEvent {
     },
 }
 
-/// Room kept under the readings so Activity stays on screen and its list can scroll.
-const ACTIVITY_RESERVE: f32 = 108.0;
-/// Room kept under Activity when Case Fans are shown below it.
+/// Room kept under the readings when Case Fans are shown below them.
 const CASE_FANS_RESERVE: f32 = 108.0;
 
 const CPU_HOT: u8 = 85;
@@ -105,7 +102,6 @@ pub(super) fn show(
     // True while Ready, Busy, or Checking: a missing reading means "not here
     // yet", not "isn't hosting".
     expecting: bool,
-    activity: &ActivityControls,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
     let snap = reading.map(|reading| {
@@ -117,7 +113,7 @@ pub(super) fn show(
             reading.activity_precision.clone(),
         )
     });
-    show_snapshot(ui, target, snap.as_ref(), expecting, activity, fans)
+    show_snapshot(ui, target, snap.as_ref(), expecting, fans)
 }
 
 pub(super) fn show_snapshot(
@@ -127,7 +123,6 @@ pub(super) fn show_snapshot(
     // True while Ready, Busy, or Checking: a missing reading means "not here
     // yet", not "isn't hosting".
     expecting: bool,
-    activity: &ActivityControls,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
     let height = ui.available_height();
@@ -162,7 +157,7 @@ pub(super) fn show_snapshot(
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 3.0;
                 match snap {
-                    Some(snap) => body(ui, target, snap, activity, fans),
+                    Some(snap) => body(ui, target, snap, fans),
                     None if target.is_empty() => {
                         note(ui, "Select a computer to see its hardware.");
                         None
@@ -192,7 +187,6 @@ fn body(
     ui: &mut Ui,
     target: &str,
     snap: &Snapshot,
-    activity: &ActivityControls,
     fans: &mut FanControls<'_>,
 ) -> Option<HardwareEvent> {
     let groups = partition_fans(snap);
@@ -204,17 +198,15 @@ fn body(
     let has_case_fans =
         !groups.case.is_empty() || (snap.fan_controls.is_empty() && !snap.fans.is_empty());
 
-    // Always leave a strip for Activity (and Case Fans below it, when present)
-    // so a near-full readings column cannot crush them into a clipped half-row;
-    // the scroll area still shrinks when the readings are shorter than the cap,
-    // and wheel-scrolls with a bottom fade when they overflow.
+    // Leave a strip for Case Fans when present so a near-full readings column
+    // cannot crush them; otherwise readings get the full card height and
+    // wheel-scroll with a bottom fade only when they overflow.
     let available = ui.available_height();
-    let lower_reserve = if has_case_fans {
-        ACTIVITY_RESERVE + CASE_FANS_RESERVE
+    let reserve = if has_case_fans {
+        CASE_FANS_RESERVE.min((available * 0.45).max(0.0))
     } else {
-        ACTIVITY_RESERVE
+        0.0
     };
-    let reserve = lower_reserve.min((available * 0.55).max(0.0));
     let cap = (available - reserve).max(0.0);
     let mut fan_event = None;
     let output = egui::ScrollArea::vertical()
@@ -249,15 +241,8 @@ fn body(
             );
         }
     }
-    let case_reserve = if has_case_fans {
-        CASE_FANS_RESERVE.min((ui.available_height() * 0.45).max(0.0))
-    } else {
-        0.0
-    };
-    let activity_event =
-        activity_section(ui, target, snap, activity, case_reserve).map(HardwareEvent::Activity);
     let case_fan_event = fans_section(ui, target, snap, &groups.case, has_inline_fans, fans);
-    fan_event.or(case_fan_event).or(activity_event)
+    fan_event.or(case_fan_event)
 }
 
 fn readings(
@@ -881,23 +866,68 @@ impl ActivityColumns {
     }
 }
 
-fn activity_section(
+/// The Screen card's Activity view: running processes on the selected computer
+/// with CPU, memory, and Stop controls.
+pub(super) fn show_activity_well(
     ui: &mut Ui,
+    rect: egui::Rect,
     target: &str,
-    snap: &Snapshot,
+    snap: Option<&Snapshot>,
+    expecting: bool,
     controls: &ActivityControls,
-    reserve_below: f32,
 ) -> Option<ActivityEvent> {
-    let processes = &snap.processes;
-    section_gap(ui);
-    ui.label(RichText::new("Activity").font(theme::semibold(13.0)))
-        .on_hover_text(format!(
-            "Processes using CPU or memory on {target}. Stop asks that process to exit."
-        ));
+    let inner = rect.shrink2(vec2(14.0, 8.0));
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.set_clip_rect(inner.intersect(child.clip_rect()));
+    let ui = &mut child;
+    ui.set_width(ui.available_width());
+    ui.spacing_mut().item_spacing.y = 6.0;
+
     if let Some(error) = &controls.error {
         ui.add(egui::Label::new(RichText::new(error).small().color(theme::RED)).wrap());
     }
+
+    let Some(snap) = snap else {
+        let message = if target.is_empty() {
+            "Select a computer to see its activity.".to_owned()
+        } else if expecting {
+            format!("Waiting for the first reading from {target}.")
+        } else {
+            format!("{target} isn't hosting, so its activity can't be shown.")
+        };
+        ui.add_space(12.0);
+        note(ui, &message);
+        return None;
+    };
+
+    let processes = &snap.processes;
+    ui.horizontal(|ui| {
+        ui.set_width(ui.available_width());
+        ui.label(
+            RichText::new(format!(
+                "Processes using CPU or memory on {target}. Stop asks that process to exit."
+            ))
+            .small()
+            .color(theme::MUTED),
+        );
+        if !processes.is_empty() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let count = if processes.len() == 1 {
+                    "1 process".to_owned()
+                } else {
+                    format!("{} processes", processes.len())
+                };
+                ui.label(RichText::new(count).small().color(theme::FAINT));
+            });
+        }
+    });
+
     if processes.is_empty() {
+        ui.add_space(8.0);
         ui.label(
             RichText::new("Nothing is using much.")
                 .small()
@@ -906,8 +936,8 @@ fn activity_section(
         return None;
     }
 
-    let remaining = (ui.available_height() - reserve_below).max(0.0);
-    let header_h = 20.0;
+    let remaining = ui.available_height().max(0.0);
+    let header_h = 22.0;
     let body_max_h = (remaining - header_h - 2.0).max(0.0);
 
     egui::Frame::new()
@@ -923,11 +953,11 @@ fn activity_section(
             activity_header(ui, &cols, header_h);
 
             egui::ScrollArea::vertical()
-                .id_salt("hardware_activity")
+                .id_salt("screen_activity")
                 .auto_shrink([false, true])
                 .max_height(body_max_h)
-                // Same as the readings strip: wheel-scroll only, so the bar does not
-                // sit on top of Stop.
+                // Wheel-scroll without overlaying a scrollbar on top of Stop
+                // or shifting column dividers relative to the fixed header.
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.set_width(table_w);
@@ -1477,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn activity_stays_on_screen_when_the_readings_overflow() {
+    fn hardware_omits_activity_and_activity_well_renders_processes() {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);
         let snap = hardware::Snapshot {
@@ -1515,90 +1545,85 @@ mod tests {
             activity_precision,
             jobs: crate::proto::HostJobs::default(),
         };
+        let mut drafts = HashMap::new();
+        let mut fan_controls = FanControls {
+            busy: false,
+            error: None,
+            drafts: &mut drafts,
+        };
+        let mut hw_output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(332.0, 980.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                show(ui, "room-pc", Some(&reading), true, &mut fan_controls);
+            },
+        );
+        hw_output.textures_delta.clear();
+        let hw_texts: Vec<String> = hw_output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            hw_texts.iter().any(|text| text == "Power"),
+            "Power missing from Hardware: {hw_texts:?}"
+        );
+        assert!(
+            !hw_texts
+                .iter()
+                .any(|text| text == "Activity" || text == "proc0"),
+            "Hardware panel should not render Activity rows: {hw_texts:?}"
+        );
+
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
         };
-        let texts_at = |height: f32| {
-            let mut drafts = HashMap::new();
-            let mut fan_controls = FanControls {
-                busy: false,
-                error: None,
-                drafts: &mut drafts,
-            };
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(332.0, height),
-                    )),
-                    ..Default::default()
-                },
-                |ui| {
-                    show(
-                        ui,
-                        "room-pc",
-                        Some(&reading),
-                        true,
-                        &controls,
-                        &mut fan_controls,
-                    );
-                },
-            );
-            output.textures_delta.clear();
-            output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) => Some((text.pos, text.galley.job.text.clone())),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let at = |texts: &[(egui::Pos2, String)], label: &str| {
-            texts
-                .iter()
-                .find(|(_, text)| text == label)
-                .map(|(pos, _)| *pos)
-        };
-
-        // A tall column keeps Power and Activity.
-        let tall = texts_at(980.0);
-        let power = at(&tall, "Power").expect("Power missing");
-        let activity = at(&tall, "Activity").expect("Activity missing");
-        assert!(power.y < activity.y, "Power should stay above Activity");
-        assert!(activity.y < 980.0, "Activity below the tall column");
-
-        // A short column still shows Activity. The lower readings may be cut off.
-        let short = texts_at(360.0);
-        let activity = at(&short, "Activity").expect("Activity missing on a short column");
-        assert!(
-            activity.y + 18.0 < 360.0,
-            "Activity fell off the short column: {activity:?}"
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(680.0, 360.0));
+        let mut act_output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                show_activity_well(ui, rect, "room-pc", Some(&snap), true, &controls);
+            },
         );
-        let cpu = at(&short, "CPU").expect("CPU missing");
-        assert!(cpu.y < activity.y, "CPU should stay above Activity");
-        assert!(
-            short.iter().any(|(_, text)| text == "3.0%"),
-            "Activity rows should show tenths-of-a-percent CPU share: {short:?}"
-        );
-        assert!(
-            short.iter().any(|(_, text)| text == "Process")
-                && short.iter().any(|(_, text)| text == "Memory"),
-            "Activity spreadsheet should render column headers: {short:?}"
-        );
-
-        // Near-full readings used to leave a sliver that clipped the second
-        // process mid-row. The reserve must keep two full names on screen.
-        let tight = texts_at(520.0);
-        let names: Vec<_> = tight
+        act_output.textures_delta.clear();
+        let act_texts: Vec<String> = act_output
+            .shapes
             .iter()
-            .filter_map(|(_, text)| text.strip_prefix("proc"))
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            })
             .collect();
         assert!(
-            names.len() >= 2,
-            "Activity should keep at least two process rows, got {tight:?}"
+            act_texts.iter().any(|text| text == "3.0%"),
+            "Activity rows should show tenths-of-a-percent CPU share: {act_texts:?}"
+        );
+        assert!(
+            act_texts.iter().any(|text| text == "Process")
+                && act_texts.iter().any(|text| text == "Memory"),
+            "Activity spreadsheet should render column headers: {act_texts:?}"
+        );
+        let names: Vec<_> = act_texts
+            .iter()
+            .filter_map(|text| text.strip_prefix("proc"))
+            .collect();
+        assert_eq!(
+            names.len(),
+            8,
+            "Activity well should render all 8 processes with room to spare: {act_texts:?}"
         );
     }
 
@@ -1606,11 +1631,6 @@ mod tests {
     fn empty_hardware_waits_instead_of_claiming_not_hosting() {
         let ctx = egui::Context::default();
         super::super::theme::apply(&ctx);
-        let controls = ActivityControls {
-            confirm: None,
-            busy: false,
-            error: None,
-        };
         let texts = |expecting: bool| {
             let mut drafts = HashMap::new();
             let mut fan_controls = FanControls {
@@ -1627,7 +1647,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    show(ui, "room-pc", None, expecting, &controls, &mut fan_controls);
+                    show(ui, "room-pc", None, expecting, &mut fan_controls);
                 },
             );
             output.textures_delta.clear();
@@ -1682,43 +1702,19 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
-        let reading = crate::load::Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-            jobs: crate::proto::HostJobs::default(),
-        };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
         };
-        let mut drafts = HashMap::new();
-        let mut fan_controls = FanControls {
-            busy: false,
-            error: None,
-            drafts: &mut drafts,
-        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(332.0, 640.0),
-                )),
+                screen_rect: Some(rect),
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show_activity_well(ui, rect, "room-pc", Some(&snap), true, &controls);
             },
         );
         output.textures_delta.clear();
@@ -1765,43 +1761,19 @@ mod tests {
             ],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
-        let reading = crate::load::Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-            jobs: crate::proto::HostJobs::default(),
-        };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
         };
-        let mut drafts = HashMap::new();
-        let mut fan_controls = FanControls {
-            busy: false,
-            error: None,
-            drafts: &mut drafts,
-        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 420.0));
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(332.0, 640.0),
-                )),
+                screen_rect: Some(rect),
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show_activity_well(ui, rect, "room-pc", Some(&snap), true, &controls);
             },
         );
         output.textures_delta.clear();
@@ -1849,43 +1821,19 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
-        let reading = crate::load::Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-            jobs: crate::proto::HostJobs::default(),
-        };
         let controls = ActivityControls {
             confirm: None,
             busy: false,
             error: None,
         };
-        let mut drafts = HashMap::new();
-        let mut fan_controls = FanControls {
-            busy: false,
-            error: None,
-            drafts: &mut drafts,
-        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(332.0, 420.0));
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(332.0, 640.0),
-                )),
+                screen_rect: Some(rect),
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show_activity_well(ui, rect, "room-pc", Some(&snap), true, &controls);
             },
         );
         output.textures_delta.clear();
@@ -1930,43 +1878,19 @@ mod tests {
             }],
             ..hardware::Snapshot::default()
         };
-        let (load, hardware, activity, fans, activity_precision) = snap.to_host();
-        let reading = crate::load::Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-            jobs: crate::proto::HostJobs::default(),
-        };
         let controls = ActivityControls {
             confirm: Some((42, long.into())),
             busy: false,
             error: None,
         };
-        let mut drafts = HashMap::new();
-        let mut fan_controls = FanControls {
-            busy: false,
-            error: None,
-            drafts: &mut drafts,
-        };
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(332.0, 420.0));
         let mut output = ctx.run_ui(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(332.0, 640.0),
-                )),
+                screen_rect: Some(rect),
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show_activity_well(ui, rect, "room-pc", Some(&snap), true, &controls);
             },
         );
         output.textures_delta.clear();
@@ -2063,11 +1987,6 @@ mod tests {
             activity_precision,
             jobs: crate::proto::HostJobs::default(),
         };
-        let controls = ActivityControls {
-            confirm: None,
-            busy: false,
-            error: None,
-        };
         let mut drafts = HashMap::new();
         let mut fan_controls = FanControls {
             busy: false,
@@ -2083,14 +2002,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show(ui, "room-pc", Some(&reading), true, &mut fan_controls);
             },
         );
         output.textures_delta.clear();
@@ -2140,11 +2052,11 @@ mod tests {
             "GPU fan control should sit inline on GPU header row: gpu_y={gpu_y} gpu_rpm_y={gpu_rpm_y}"
         );
 
-        // Case fans appear below Activity in the Case Fans section with All Auto / All Max.
-        let activity_y = positioned
+        // Case fans appear below readings (Power) in the Case Fans section with All Auto / All Max.
+        let power_y = positioned
             .iter()
-            .find(|(_, t)| t == "Activity")
-            .expect("Activity heading")
+            .find(|(_, t)| t == "Power")
+            .expect("Power heading")
             .0
             .y;
         let case_fans_y = positioned
@@ -2154,8 +2066,8 @@ mod tests {
             .0
             .y;
         assert!(
-            case_fans_y > activity_y,
-            "Case Fans should sit below Activity: activity_y={activity_y} case_fans_y={case_fans_y}"
+            case_fans_y > power_y,
+            "Case Fans should sit below Power: power_y={power_y} case_fans_y={case_fans_y}"
         );
         assert!(texts.contains(&"All Auto"), "got {texts:?}");
         assert!(texts.contains(&"All Max"), "got {texts:?}");
@@ -2223,11 +2135,6 @@ mod tests {
             activity_precision,
             jobs: crate::proto::HostJobs::default(),
         };
-        let controls = ActivityControls {
-            confirm: None,
-            busy: false,
-            error: None,
-        };
         let mut drafts = HashMap::new();
         let mut fan_controls = FanControls {
             busy: false,
@@ -2243,14 +2150,7 @@ mod tests {
                 ..Default::default()
             },
             |ui| {
-                show(
-                    ui,
-                    "room-pc",
-                    Some(&reading),
-                    true,
-                    &controls,
-                    &mut fan_controls,
-                );
+                show(ui, "room-pc", Some(&reading), true, &mut fan_controls);
             },
         );
         output.textures_delta.clear();
@@ -2365,11 +2265,6 @@ mod tests {
             activity_precision,
             jobs: crate::proto::HostJobs::default(),
         };
-        let controls = ActivityControls {
-            confirm: None,
-            busy: false,
-            error: None,
-        };
         let mut drafts = HashMap::new();
         let mut widths = Vec::new();
         for _ in 0..10 {
@@ -2400,14 +2295,7 @@ mod tests {
                                 ..Margin::ZERO
                             }))
                             .show(ui, |ui| {
-                                show(
-                                    ui,
-                                    "rbn",
-                                    Some(&reading),
-                                    true,
-                                    &controls,
-                                    &mut fan_controls,
-                                );
+                                show(ui, "rbn", Some(&reading), true, &mut fan_controls);
                             });
                         panel_w = resp.response.rect.width();
                     });
@@ -2492,11 +2380,6 @@ mod tests {
             activity_precision,
             jobs: crate::proto::HostJobs::default(),
         };
-        let controls = ActivityControls {
-            confirm: None,
-            busy: false,
-            error: None,
-        };
         let mut drafts = HashMap::new();
         let mut widths = Vec::new();
         for _ in 0..10 {
@@ -2532,7 +2415,6 @@ mod tests {
                                     "wong2014-ms-7d14",
                                     Some(&reading),
                                     true,
-                                    &controls,
                                     &mut fan_controls,
                                 );
                             });
