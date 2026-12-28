@@ -160,6 +160,15 @@ pub fn validate_dag(spec: &PipelineSpec) -> Result<Vec<String>> {
             "duplicate pipeline task id `{id}`"
         );
         ensure!(!task.cmd.is_empty(), "task `{id}` has an empty `cmd`");
+        if task.is_map() {
+            let task_files = task.files.as_deref().unwrap_or(&spec.files);
+            ensure!(
+                !super::exec::is_blender_job(task.kind.as_deref(), &task.cmd, task_files),
+                "pipeline task `{id}` cannot pool or fan out Blender jobs across machines; \
+                 run a single Blender task (without `map`) or delegate a single job with \
+                 `cl pool run` / `cl pool submit`"
+            );
+        }
         if let Some(lock) = task.lock.as_deref() {
             LockMode::parse(lock).with_context(|| format!("invalid lock mode on task `{id}`"))?;
         }
@@ -734,6 +743,43 @@ mod tests {
 
         assert!(validate_dag(&mk_spec(vec![mk_task("..bad", &[])])).is_err());
         assert!(validate_dag(&mk_spec(vec![mk_task(" spaced ", &[])])).is_err());
+    }
+
+    #[test]
+    fn rejects_blender_map_stage_but_allows_single_blender_task() {
+        let mut single = mk_task("render-one", &[]);
+        single.cmd = vec![
+            "blender".into(),
+            "-b".into(),
+            "scene.blend".into(),
+            "-f".into(),
+            "1".into(),
+        ];
+        assert!(validate_dag(&mk_spec(vec![single])).is_ok());
+
+        let mut mapped = mk_task("render-many", &[]);
+        mapped.cmd = vec![
+            "blender".into(),
+            "-b".into(),
+            "scene.blend".into(),
+            "-f".into(),
+            "{item}".into(),
+        ];
+        mapped.map_range = Some("1..4".into());
+        let err = validate_dag(&mk_spec(vec![mapped]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("render-many") && err.contains("Blender"),
+            "{err}"
+        );
+
+        let mut inherited_blend = mk_task("bake-many", &[]);
+        inherited_blend.cmd = vec!["python".into(), "bake.py".into(), "{item}".into()];
+        inherited_blend.map = vec!["a".into(), "b".into()];
+        let mut spec = mk_spec(vec![inherited_blend]);
+        spec.files = vec![PathBuf::from("asset.blend")];
+        assert!(validate_dag(&spec).is_err());
     }
 
     #[test]

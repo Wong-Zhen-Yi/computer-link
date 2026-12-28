@@ -552,6 +552,49 @@ def gather_status(cfg: dict) -> dict[str, dict]:
     return results
 
 
+BLENDER_POOLING_DISABLED_MSG = (
+    "Blender jobs cannot be pooled or split across machines; "
+    "delegate a single Blender job with `render-offload blender`, "
+    "`render-offload run`, or `render-offload submit` instead."
+)
+
+
+def _is_blender_token(raw: str) -> bool:
+    trimmed = raw.strip("\"'{}();,")
+    if not trimmed:
+        return False
+    if "=" in trimmed:
+        _, rhs = trimmed.split("=", 1)
+        if _is_blender_token(rhs):
+            return True
+    low = trimmed.lower()
+    if low.endswith(".blend") or "bpy.ops." in low:
+        return True
+    name = low.replace("\\", "/").rsplit("/", 1)[-1]
+    stem = name[:-4] if name.endswith(".exe") else name
+    if stem in ("blender", "blender-launcher"):
+        return True
+    return stem.startswith("blender-") and len(stem) > len("blender-") and stem[len("blender-")].isdigit()
+
+
+def is_blender_job(
+    argv: list[str] | None = None,
+    *,
+    kind: str | None = None,
+    files: list[Path | str] | None = None,
+) -> bool:
+    if (kind or "").strip().lower() == "blender":
+        return True
+    for f in files or []:
+        if str(f).lower().endswith(".blend"):
+            return True
+    for tok in argv or []:
+        s = str(tok)
+        if _is_blender_token(s) or any(_is_blender_token(part) for part in s.split()):
+            return True
+    return False
+
+
 def is_remote_only_in_auto(
     argv: list[str] | None = None,
     kind: str | None = None,
@@ -563,11 +606,10 @@ def is_remote_only_in_auto(
         return True
     if (required_renderer or "").strip().lower() == "blender":
         return True
+    if is_blender_job(argv, kind=kind):
+        return True
     for tok in argv or []:
         low = str(tok).lower()
-        stem = Path(tok).stem.lower()
-        if stem == "blender" or low.endswith(".blend"):
-            return True
         if any(m in low for m in ("unrealeditor", "unrealbuildtool", "runuat", ".uproject")) or low.endswith("/ue.sh") or low == "ue.sh":
             return True
     return False
@@ -1732,6 +1774,8 @@ def cmd_cancel(args: argparse.Namespace, cfg: dict) -> int:
 
 
 def cmd_blender(args: argparse.Namespace, cfg: dict) -> int:
+    if args.split or args.static_split:
+        raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
     check_target_allowed(cfg, args.target)
     validate_job_name(args.job)
     extra = list(args.extra)
@@ -1800,183 +1844,6 @@ def cmd_blender(args: argparse.Namespace, cfg: dict) -> int:
     env_remote = {} if args.optix else {"RENDER_OFFLOAD_CPU": "1"}
 
     try:
-        if args.split:
-            if args.start is None or args.end is None or args.end <= args.start:
-                raise SystemExit("--split requires --start S --end E with E > S")
-            statuses = gather_status(cfg)
-            total_frames = args.end - args.start + 1
-            room_ok = room_available(statuses["room-pc"])
-            if not statuses["ubuntu"]["pool_enabled"]:
-                if not room_ok:
-                    raise SystemExit("No eligible pool worker")
-                return run_on_room_pc(
-                    cfg, argv=build_blender_argv(None, args.start, args.end, for_local_ubuntu=False),
-                    sync_ins=sync_ins, files=files, out_dir=args.out, job_name=args.job, via=args.via,
-                    cwd=None, env_extra=env_remote, wait_sec=args.wait, min_free_mib=args.min_free_mib,
-                    min_disk_mib=1024, keep_remote=args.keep_remote, excludes=excludes, kind="render",
-                )
-            if not room_ok:
-                print("[render-offload] room-pc unavailable; running full range on ubuntu.", flush=True)
-                return run_on_ubuntu(
-                    cfg,
-                    argv=build_blender_argv(None, args.start, args.end, for_local_ubuntu=True),
-                    sync_ins=sync_ins,
-                    files=local_files,
-                    out_dir=args.out,
-                    cwd=None,
-                    env_extra={},
-                    wait_sec=args.wait,
-                    min_free_mib=args.min_free_mib,
-                    min_disk_mib=1024,
-                    job_name=args.job,
-                    kind="render",
-                )
-
-            out_dir = args.out.resolve()
-            out_dir.mkdir(parents=True, exist_ok=True)
-            chunk_size = args.chunk_size
-            use_dynamic = (not args.static_split) and total_frames >= 8
-
-            if use_dynamic:
-                csize = chunk_size or max(2, min(8, total_frames // 6))
-                chunks: list[tuple[int, int]] = []
-                cur = args.start
-                while cur <= args.end:
-                    nxt = min(args.end, cur + csize - 1)
-                    chunks.append((cur, nxt))
-                    cur = nxt + 1
-                chunk_q: queue.Queue[tuple[int, int]] = queue.Queue()
-                for c in chunks:
-                    chunk_q.put(c)
-                stable_job = args.job or f"split-{uuid.uuid4().hex[:6]}"
-                print(
-                    f"[render-offload] Dynamic work-stealing split: {total_frames} frames in "
-                    f"{len(chunks)} chunks (size {csize}) across room-pc + ubuntu",
-                    flush=True,
-                )
-                errors: list[tuple[str, int, int, int]] = []
-                err_lock = threading.Lock()
-
-                def pull_chunks(node: str) -> None:
-                    first_remote = True
-                    while True:
-                        try:
-                            s_f, e_f = chunk_q.get_nowait()
-                        except queue.Empty:
-                            return
-                        try:
-                            if node == "room-pc":
-                                rc = run_on_room_pc(
-                                    cfg,
-                                    argv=build_blender_argv(None, s_f, e_f, for_local_ubuntu=False),
-                                    sync_ins=sync_ins if first_remote else [],
-                                    files=files if first_remote else [],
-                                    out_dir=out_dir,
-                                    job_name=stable_job,
-                                    via=args.via,
-                                    cwd=None,
-                                    env_extra=env_remote,
-                                    wait_sec=args.wait,
-                                    min_free_mib=args.min_free_mib,
-                                    min_disk_mib=1024,
-                                    keep_remote=True,
-                                    excludes=excludes,
-                                    kind="render",
-                                )
-                                first_remote = False
-                            else:
-                                rc = run_on_ubuntu(
-                                    cfg,
-                                    argv=build_blender_argv(None, s_f, e_f, for_local_ubuntu=True),
-                                    sync_ins=sync_ins,
-                                    files=local_files,
-                                    out_dir=out_dir,
-                                    cwd=None,
-                                    env_extra={},
-                                    wait_sec=args.wait,
-                                    min_free_mib=args.min_free_mib,
-                                    min_disk_mib=1024,
-                                    job_name=f"{stable_job}-ubu",
-                                    kind="render",
-                                )
-                            if rc != 0:
-                                with err_lock:
-                                    errors.append((node, s_f, e_f, rc))
-                        finally:
-                            chunk_q.task_done()
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                    f1 = pool.submit(pull_chunks, "room-pc")
-                    f2 = pool.submit(pull_chunks, "ubuntu")
-                    f1.result()
-                    f2.result()
-
-                if not args.job and not args.keep_remote:
-                    w = cfg["workers"]["room-pc"]
-                    rwin = rf"%USERPROFILE%\{w.get('staging_root', 'cl-renders')}\{stable_job}"
-                    run_cmd([cl_bin(), "run", w["device"], rf'rmdir /s /q "{rwin}" 2>nul & echo OK'], capture=True, check=False)
-
-                if errors:
-                    print(f"[render-offload] Dynamic split errors: {errors}", file=sys.stderr)
-                    return 1
-                print(f"[render-offload] All frames {args.start}..{args.end} merged into {out_dir}")
-                return 0
-
-            # Static 73/27 split for small ranges or --static-split.
-            room_share = args.room_share
-            room_count = max(1, min(total_frames - 1, round(total_frames * room_share)))
-            room_start = args.start
-            room_end = args.start + room_count - 1
-            ubu_start = room_end + 1
-            ubu_end = args.end
-            print(
-                f"[render-offload] Splitting {total_frames} frames across 2 machines:\n"
-                f"  room-pc (RTX 5060 Ti): frames {room_start}..{room_end}\n"
-                f"  ubuntu  (RTX 3060):    frames {ubu_start}..{ubu_end}",
-                flush=True,
-            )
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                f_room = pool.submit(
-                    run_on_room_pc,
-                    cfg,
-                    argv=build_blender_argv(None, room_start, room_end, for_local_ubuntu=False),
-                    sync_ins=sync_ins,
-                    files=files,
-                    out_dir=out_dir,
-                    job_name=args.job,
-                    via=args.via,
-                    cwd=None,
-                    env_extra=env_remote,
-                    wait_sec=args.wait,
-                    min_free_mib=args.min_free_mib,
-                    min_disk_mib=1024,
-                    keep_remote=args.keep_remote,
-                    excludes=excludes,
-                    kind="render",
-                )
-                f_ubu = pool.submit(
-                    run_on_ubuntu,
-                    cfg,
-                    argv=build_blender_argv(None, ubu_start, ubu_end, for_local_ubuntu=True),
-                    sync_ins=sync_ins,
-                    files=local_files,
-                    out_dir=out_dir,
-                    cwd=None,
-                    env_extra={},
-                    wait_sec=args.wait,
-                    min_free_mib=args.min_free_mib,
-                    min_disk_mib=1024,
-                    job_name=args.job,
-                    kind="render",
-                )
-                rc_room = f_room.result()
-                rc_ubu = f_ubu.result()
-            if rc_room != 0 or rc_ubu != 0:
-                print(f"[render-offload] Split render error: room-pc={rc_room}, ubuntu={rc_ubu}", file=sys.stderr)
-                return 1
-            print(f"[render-offload] All frames {args.start}..{args.end} merged into {out_dir}")
-            return 0
-
         target = resolve_target(
             cfg,
             requested=args.target,
@@ -2357,6 +2224,8 @@ def cmd_map(args: argparse.Namespace, cfg: dict) -> int:
         argv_tmpl = argv_tmpl[1:]
     if not argv_tmpl:
         raise SystemExit("Provide a command template after `--` using {item} / {items_csv} / {items_space} / {chunk}")
+    if is_blender_job(argv_tmpl, kind=args.kind, files=args.file):
+        raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
 
     items: list[str] = []
     for raw in args.items:
@@ -2561,6 +2430,13 @@ def cmd_batch(args: argparse.Namespace, cfg: dict) -> int:
     jobs = json.loads(raw)
     if not isinstance(jobs, list) or not jobs:
         raise SystemExit("Batch input must be a non-empty JSON list of job objects")
+    for job in jobs:
+        if isinstance(job, dict) and is_blender_job(
+            job.get("argv") or [],
+            kind=job.get("kind"),
+            files=job.get("files") or [],
+        ):
+            raise SystemExit(BLENDER_POOLING_DISABLED_MSG)
 
     statuses = gather_status(cfg)
     room_ready = room_available(statuses["room-pc"])
@@ -2928,7 +2804,7 @@ def build_parser() -> argparse.ArgumentParser:
     cn = sub.add_parser("cancel", help="Cancel a running or queued job by run_id or --job name.")
     cn.add_argument("target")
 
-    b = sub.add_parser("blender", help="Run Blender 5.0.1 render on room-pc, ubuntu, or dynamic-split across both.")
+    b = sub.add_parser("blender", help="Run a single Blender 5.0.1 render on room-pc or ubuntu.")
     b.add_argument("--script", "-P", default=None)
     b.add_argument("--target", default="auto")
     b.add_argument("--via", default="auto", choices=["auto", "lan", "tailscale"])
@@ -2944,10 +2820,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--frame", "-f", type=int, default=None)
     b.add_argument("--start", "-s", type=int, default=None)
     b.add_argument("--end", "-e", type=int, default=None)
-    b.add_argument("--split", action="store_true", help="Split frames across room-pc + ubuntu (dynamic work-stealing for >=8 frames)")
-    b.add_argument("--static-split", action="store_true", help="Force static 73/27 split instead of dynamic chunks")
-    b.add_argument("--chunk-size", type=int, default=None, help="Frames per chunk in dynamic --split")
-    b.add_argument("--room-share", type=float, default=0.73)
+    b.add_argument("--split", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--static-split", action="store_true", help=argparse.SUPPRESS)
+    b.add_argument("--chunk-size", type=int, default=None, help=argparse.SUPPRESS)
+    b.add_argument("--room-share", type=float, default=0.73, help=argparse.SUPPRESS)
     b.add_argument("--job", default=None)
     b.add_argument("--min-free-mib", type=int, default=2048)
     b.add_argument("--min-vram-mib", type=int, default=0)

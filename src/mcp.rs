@@ -69,6 +69,8 @@ pass `owner` (your thread's title) so other agents can tell whose job it is; nev
 that is not yours. \
 Rendering, baking and Unreal jobs sent to `auto` wait for a remote worker and never run on a \
 low-memory local machine; pick `local` explicitly to override. \
+Single Blender jobs may be delegated through `pool_run` / `pool_submit`, but Blender jobs cannot \
+be pooled or fanned out across machines with `pool_map` or pipeline `map` stages. \
 Builds, test suites, renders, bakes and encodes go through `pool_submit` even when they look short: \
 `run_command` takes no lock and other agents can't see it. \
 While a job runs, don't sleep or poll `pool_jobs`; the wait command tells you when it ends. \
@@ -998,9 +1000,11 @@ fn pool_tools() -> Vec<Value> {
         json!({
             "name": "pool_map",
             "title": "Parallel work-stealing map across machines",
-            "description": "Fan out any command template over items, a file, a glob, or a numeric \
+            "description": "Fan out a non-Blender command template over items, a file, a glob, or a numeric \
                 range across enabled pool machines using dynamic work-stealing. Supports `{item}`, \
-                `{item_stem}`, `{items_csv}`, `{chunk}`, `{in}`, `{out}`, `{shared}`, `{mount}`.",
+                `{item_stem}`, `{items_csv}`, `{chunk}`, `{in}`, `{out}`, `{shared}`, `{mount}`. \
+                Blender jobs cannot be pooled across machines; delegate single Blender jobs with \
+                `pool_run` or `pool_submit` instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1043,7 +1047,8 @@ fn pool_tools() -> Vec<Value> {
             "title": "Run parallel DAG pipeline across machines",
             "description": "Execute a multi-stage parallel DAG pipeline across enabled pool \
                 machines. Each task declares `id`, `cmd`, optional `after` dependencies, and \
-                optional `map`/`map_range`/`map_glob` fan-out.",
+                optional `map`/`map_range`/`map_glob` fan-out (Blender tasks may run as single \
+                tasks, not `map` fan-out stages).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
