@@ -1520,7 +1520,7 @@ async fn send_last_closes(endpoint: &quinn::Endpoint) {
 /// `wanted` accepts.
 pub(crate) async fn survey_matching(
     port: u16,
-    wanted: impl Fn(&str) -> bool,
+    mut wanted: impl FnMut(&str) -> bool,
 ) -> Result<Vec<Device>> {
     let saved = tokio::task::spawn_blocking(saved::saved_hosts)
         .await

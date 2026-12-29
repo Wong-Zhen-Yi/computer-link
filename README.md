@@ -156,6 +156,8 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 
 ## CLI and MCP controls
 
+When you give `cl launch` or the `launch_app` MCP tool a computer name, it checks only matching computers for hosting. An IP address still triggers a full device survey. If the name is unknown, the error lists available computers.
+
 Use `cl activity` for local hardware readings or `cl activity --device office` for another computer. The launcher and phone panel show the same host measurements. Swap includes Windows page files. On macOS the startup disk includes its shared Data volume. GPU memory can be shared with the system, so some adapters report only bytes in use. Missing sensors stay unavailable, and estimated power is labeled.
 
 Run `cl --help` for the command list. Each public command has an MCP tool named `cl_<command>`, with hyphens changed to underscores. For example, call `cl_activity` with `{"args":["--device","office"]}` for the same reading as `cl activity --device office`. Pass each argument separately, including paths with spaces. Use `{"args":["--help"]}` or `{"args":["start","--help"]}` for options. The original typed tools such as `start_session`, `send_files` and `run_command` remain available.
