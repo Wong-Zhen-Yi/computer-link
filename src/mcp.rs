@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use crate::lan::Route;
-use crate::{client, computer_use, launcher, monitors, pool, proto, sync, transfer};
+use crate::{client, computer_use, launcher, monitors, proto, sync, transfer};
 
 /// The name agents list the server under.
 pub const NAME: &str = "computer-link";
@@ -52,28 +52,12 @@ const INSTRUCTIONS: &str = "Computer Link connects this computer to the user's o
 devices on their Tailscale tailnet (fast direct LAN + Tailscale fallback). \
 Which tool for which job: for multi-step coding or investigation on a linked machine, use T3 Code's \
 own `delegate_task(environmentId)` / `t3_thread_handoff`, which gives that machine a full agent. Use \
-Computer Link for what T3 does not do: one heavy command that needs a GPU or a lot of memory \
-(renders, bakes, Unreal, encodes, builds, test runs, sweeps) through `pool_*`, which queues it behind \
-the shared locks and memory guard of both PCs; fast LAN bulk sync (`sync_folder`, `send_files`, \
-`get_files`); Wake-on-LAN (`wake_device`); and GUI launch/desktop (`launch_app`, `start_session`, \
-`list_monitors`). Use Rubicon's own tools for Rubicon 3D scenes and photos; they send heavy work \
-through this same pool. \
-Call `pool_status` first for a one-shot overview of devices, hosting, commit, RAM, GPU/VRAM, \
-locks, shared mount, WoL availability, and active jobs (or `list_devices` for tailnet only). \
-For anything longer than ~20 s: `pool_submit` with `out` set to a local folder, then run the \
-returned `wait_command` (`cl pool wait <run_id> --json`) as a background shell command. It ends \
-when the job does, which notifies the agent, and prints absolute result paths plus ready Markdown \
-image tags. `pool_wait` does the same in calls of at most 540 s; `pool_jobs` shows every job with \
-its owner; `pool_logs` and `pool_cancel` take the `run_id`. Give jobs a `timeout_seconds`, and \
-pass `owner` (your thread's title) so other agents can tell whose job it is; never cancel a job \
-that is not yours. \
-Rendering, baking and Unreal jobs sent to `auto` wait for a remote worker and never run on a \
-low-memory local machine; pick `local` explicitly to override. \
-Single Blender jobs may be delegated through `pool_run` / `pool_submit`, but Blender jobs cannot \
-be pooled or fanned out across machines with `pool_map` or pipeline `map` stages. \
-Builds, test suites, renders, bakes and encodes go through `pool_submit` even when they look short: \
-`run_command` takes no lock and other agents can't see it. \
-While a job runs, don't sleep or poll `pool_jobs`; the wait command tells you when it ends. \
+Computer Link for fast LAN bulk sync (`sync_folder`, `send_files`, `get_files`), quick non-interactive \
+SSH commands (`run_command`), Wake-on-LAN (`wake_device`), opt-in computer use (`computer_use_*`), \
+and GUI launch/desktop (`launch_app`, `start_session`, `list_monitors`). \
+For heavy compute pool jobs (renders, bakes, Unreal, encodes, builds, test runs, sweeps), use the \
+standalone Render Link app (`render-link`). \
+Call `list_devices` for tailnet devices and hosting status. \
 For PowerShell on Windows pass `shell: \"powershell\"` and the bare script to `run_command`, never \
 `powershell -Command \"...\"`. For a script file on this computer pass `script_file`. Python on Windows is \
 `py -3`; `python` there is usually only the Microsoft Store shortcut. \
@@ -414,11 +398,7 @@ pub(crate) async fn host_address(
     port: u16,
 ) -> Result<(String, std::net::SocketAddr)> {
     let status = crate::tailnet::status().await?;
-    let (ip, node) = ssh::find(&status, device).or_else(|orig_err| {
-        crate::pool::resolve_worker_device(device)
-            .and_then(|alias| ssh::find(&status, &alias).ok())
-            .ok_or(orig_err)
-    })?;
+    let (ip, node) = ssh::find(&status, device)?;
     let name = node.host_name.clone();
     Ok((name, (ip, check_port(port)?).into()))
 }
@@ -604,14 +584,13 @@ fn tools() -> Value {
             "name": "run_command",
             "title": "Run a remote command",
             "description": "Run a quick non-interactive command or a script on one of your \
-                Tailscale devices over SSH: look something up, read a log, run a check. Not for \
-                builds, test suites, renders or encodes: those go through `pool_submit`, which \
-                takes the shared locks. Supply `command` in the remote shell's syntax, or \
-                `script_file`. Returns the exit code, stdout, stderr, and output truncation \
-                flags. Long output keeps its start and end, and a command that times out returns \
-                what it printed so far and keeps running. Never opens windows on the remote \
-                desktop; use `launch_app` for a GUI app. If the login is refused, tell the user \
-                instead of trying other account names.",
+                Tailscale devices over SSH: look something up, read a log, run a check. For heavy \
+                builds, renders, or encodes, use Render Link's compute pool. Supply `command` in \
+                the remote shell's syntax, or `script_file`. Returns the exit code, stdout, \
+                stderr, and output truncation flags. Long output keeps its start and end, and a \
+                command that times out returns what it printed so far and keeps running. Never \
+                opens windows on the remote desktop; use `launch_app` for a GUI app. If the login \
+                is refused, tell the user instead of trying other account names.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -769,7 +748,7 @@ fn tools() -> Value {
                 "properties": {
                     "device": {
                         "type": "string",
-                        "description": "Device name from list_devices / pool_status. Required when \
+                        "description": "Device name from list_devices. Required when \
                             `mac` is omitted or `wait_online_seconds` is set.",
                     },
                     "mac": {
@@ -799,268 +778,11 @@ fn tools() -> Value {
             },
         },
     ]);
-    tools.as_array_mut().unwrap().extend(pool_tools());
     tools.as_array_mut().unwrap().extend(computer_use::tools());
     for tool in tools.as_array_mut().into_iter().flatten() {
         tool["inputSchema"]["additionalProperties"] = false.into();
     }
     tools
-}
-
-fn pool_tools() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "pool_status",
-            "title": "Inspect compute pool",
-            "description": "One-shot overview of this computer and all enabled Computer Link compute \
-                peers: hosting state, commit, direct/relay path, Wake-on-LAN availability, CPU threads, \
-                free/effective/reserved RAM, GPU/VRAM, load-guard state (warning/holding/acting + last action), \
-                running/waiting jobs with owner & priority, grouped non-pool heavy processes (report-only), \
-                shared mount path, and excluded devices.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {},
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_watch",
-            "title": "Wait for load-guard alert",
-            "description": "Block quietly until a memory/load-guard alert occurs on either PC \
-                (low RAM warning/action, pool job paused, unlocked heavy non-pool processes, or \
-                queue backlog), or until `timeout_seconds` elapses. Avoids manual polling loops.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 540, "default": 120 },
-                },
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_run",
-            "title": "Run command on compute pool",
-            "description": "Run a command synchronously on the best available machine (`auto`, `local`, \
-                or a peer name) with optional workspace sync (`sync_in`, `exclude`, `sync_delete`, `out`, \
-                `shared_dir`) and lock-lane routing. Returns exit code, bounded stdout/stderr, the failure reason \
-                (`error`), absolute `out_files` and `markdown_images`. Output is kept per run, so two jobs with \
-                the same `job` name never mix results; `{in}` stays between runs for incremental syncs. \
-                For jobs longer than ~20 s, prefer `pool_submit` + `pool_wait`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                    "target": { "type": "string", "default": "auto" },
-                    "via": via_schema(),
-                    "job": { "type": "string" },
-                    "sync_in": { "type": "array", "items": { "type": "string" } },
-                    "files": { "type": "array", "items": { "type": "string" } },
-                    "exclude": { "type": "array", "items": { "type": "string" } },
-                    "sync_delete": { "type": "boolean", "default": false },
-                    "checksum": { "type": "boolean", "default": false,
-                        "description": "Also compare inputs by SHA-256, so an edit that keeps a file's size and time is still sent." },
-                    "out": { "type": "string", "description": "Local folder for the results. `pool_submit` remembers it, so `pool_wait` collects into it without being told again." },
-                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
-                        "description": "How long the job may wait in the queue for a busy lock or for memory. Default 300 for pool_run, 86400 for pool_submit." },
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
-                        "description": "Time limit for the command itself. When it passes, the whole process tree is ended and the job reports `timed_out` (exit 124)." },
-                    "shared_dir": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
-                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string", "description": "compute, build, test, media, render, encode, bake or unreal. With target `auto`, render, bake and unreal jobs wait for a remote worker and never fall back to a low-memory local machine." },
-                    "py_env": { "type": "string" },
-                    "py_deps": { "type": "array", "items": { "type": "string" } },
-                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
-                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
-                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
-                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string", "description": "Who is starting the job, shown in pool_jobs and pool_status. Pass your thread's title; defaults to $CL_JOB_OWNER or the user name." },
-                    "whole_gpu": { "type": "boolean", "default": false, "description": "Keep every other GPU job off the card while this one runs. Off by default, also for Unreal." },
-                    "dry_run": { "type": "boolean", "default": false },
-                },
-                "required": ["command"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
-        }),
-        json!({
-            "name": "pool_submit",
-            "title": "Submit detached async compute job",
-            "description": "Stage inputs and launch a detached background job on `auto`, `local`, or a \
-                pool peer (returns immediately with a `run_id`). Survives SSH drops and tool timeouts; \
-                check progress with `pool_jobs` / `pool_logs`, collect outputs with `pool_wait`, or stop with `pool_cancel`. \
-                The reply's `wait_command` is the shell command that waits for the job and collects its results; \
-                run it in the background to be told when the job ends.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                    "target": { "type": "string", "default": "auto" },
-                    "via": via_schema(),
-                    "job": { "type": "string" },
-                    "sync_in": { "type": "array", "items": { "type": "string" } },
-                    "files": { "type": "array", "items": { "type": "string" } },
-                    "exclude": { "type": "array", "items": { "type": "string" } },
-                    "sync_delete": { "type": "boolean", "default": false },
-                    "checksum": { "type": "boolean", "default": false,
-                        "description": "Also compare inputs by SHA-256, so an edit that keeps a file's size and time is still sent." },
-                    "out": { "type": "string", "description": "Local folder for the results. `pool_submit` remembers it, so `pool_wait` collects into it without being told again." },
-                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
-                        "description": "How long the job may wait in the queue for a busy lock or for memory. Default 300 for pool_run, 86400 for pool_submit." },
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800,
-                        "description": "Time limit for the command itself. When it passes, the whole process tree is ended and the job reports `timed_out` (exit 124)." },
-                    "shared_dir": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "auto" },
-                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "kind": { "type": "string", "description": "compute, build, test, media, render, encode, bake or unreal. With target `auto`, render, bake and unreal jobs wait for a remote worker and never fall back to a low-memory local machine." },
-                    "py_env": { "type": "string" },
-                    "py_deps": { "type": "array", "items": { "type": "string" } },
-                    "reserve_ram_mib": { "type": "integer", "minimum": 0 },
-                    "reserve_vram_mib": { "type": "integer", "minimum": 0 },
-                    "memory_limit_mib": { "type": "integer", "minimum": 0 },
-                    "priority": { "type": "integer", "minimum": 0, "maximum": 100 },
-                    "owner": { "type": "string", "description": "Who is starting the job, shown in pool_jobs and pool_status. Pass your thread's title; defaults to $CL_JOB_OWNER or the user name." },
-                    "whole_gpu": { "type": "boolean", "default": false, "description": "Keep every other GPU job off the card while this one runs. Off by default, also for Unreal." },
-                },
-                "required": ["command"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
-        }),
-        json!({
-            "name": "pool_jobs",
-            "title": "List detached pool jobs",
-            "description": "List active (running, waiting, queued) and recent detached pool jobs across this computer \
-                and online pool peers. Each job shows who started it (`owner`), a readable `label`, its command, \
-                the reason it failed (`error`), and, once its results are on this computer, the absolute `out_dir`, \
-                `out_files` and ready-to-paste `markdown_images`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
-                },
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_logs",
-            "title": "Read detached pool job logs",
-            "description": "Read the latest bounded log lines for a detached pool job by `run_id`.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "run_id": { "type": "string", "minLength": 1 },
-                    "target": { "type": "string", "description": "Optional machine hint (`local` or peer name)." },
-                    "tail": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 80 },
-                },
-                "required": ["run_id"],
-            },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_wait",
-            "title": "Wait for detached pool job",
-            "description": "Wait up to `timeout_seconds` (at most 540) for a detached `run_id` to finish, \
-                pull `{out}` into `out` (or the folder given to `pool_submit`), and return status, exit code, the \
-                failure reason (`error`), absolute `out_files`, ready-to-paste `markdown_images`, and the log tail. \
-                Results of a failed job are collected too. `timed_out: true` means the job is still going: call \
-                again. For a long job, prefer running `cl pool wait <run_id> --json` as a background shell \
-                command, which ends, and so notifies the agent, when the job does.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "run_id": { "type": "string", "minLength": 1 },
-                    "target": { "type": "string", "description": "Optional machine hint (`local` or peer name)." },
-                    "out": { "type": "string", "description": "Local folder to pull `{out}` into. Defaults to the `out` given to `pool_submit`." },
-                    "via": via_schema(),
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 540, "default": 120 },
-                    "poll_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "default": 2000 },
-                },
-                "required": ["run_id"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_cancel",
-            "title": "Cancel detached pool job",
-            "description": "Cancel a running, waiting or queued pool job by `run_id`. A `job` name works only when \
-                exactly one live run has it; otherwise nothing is cancelled and the matching runs are returned with \
-                their owners, so another agent's job is never stopped by accident.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string", "minLength": 1, "description": "`run_id` or `job` name to cancel." },
-                },
-                "required": ["target"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
-        }),
-        json!({
-            "name": "pool_map",
-            "title": "Parallel work-stealing map across machines",
-            "description": "Fan out a non-Blender command template over items, a file, a glob, or a numeric \
-                range across enabled pool machines using dynamic work-stealing. Supports `{item}`, \
-                `{item_stem}`, `{items_csv}`, `{chunk}`, `{in}`, `{out}`, `{shared}`, `{mount}`. \
-                Blender jobs cannot be pooled across machines; delegate single Blender jobs with \
-                `pool_run` or `pool_submit` instead.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                    "items": { "type": "array", "items": { "type": "string" } },
-                    "items_file": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "range": { "type": "string" },
-                    "chunk_size": { "type": "integer", "minimum": 1, "default": 1 },
-                    "split": { "type": "boolean", "default": true },
-                    "room_workers": { "type": "integer", "minimum": 1, "maximum": 4, "default": 2 },
-                    "gpu_slots": { "type": "integer", "minimum": 1, "maximum": 2, "default": 1 },
-                    "lock": { "type": "string", "enum": ["auto", "cpu", "gpu", "none"], "default": "cpu" },
-                    "via": via_schema(),
-                    "job": { "type": "string" },
-                    "sync_in": { "type": "array", "items": { "type": "string" } },
-                    "files": { "type": "array", "items": { "type": "string" } },
-                    "exclude": { "type": "array", "items": { "type": "string" } },
-                    "sync_delete": { "type": "boolean", "default": false },
-                    "checksum": { "type": "boolean", "default": false },
-                    "wait_seconds": { "type": "integer", "minimum": 1, "maximum": 604800, "default": 300 },
-                    "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 604800, "description": "Time limit per chunk." },
-                    "out": { "type": "string" },
-                    "shared_dir": { "type": "string" },
-                    "cwd": { "type": "string" },
-                    "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "kind": { "type": "string" },
-                    "py_env": { "type": "string" },
-                    "py_deps": { "type": "array", "items": { "type": "string" } },
-                    "retries": { "type": "integer", "minimum": 0, "maximum": 5, "default": 0 },
-                    "fail_fast": { "type": "boolean", "default": false },
-                    "dry_run": { "type": "boolean", "default": false },
-                },
-                "required": ["command"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
-        }),
-        json!({
-            "name": "pool_pipeline",
-            "title": "Run parallel DAG pipeline across machines",
-            "description": "Execute a multi-stage parallel DAG pipeline across enabled pool \
-                machines. Each task declares `id`, `cmd`, optional `after` dependencies, and \
-                optional `map`/`map_range`/`map_glob` fan-out (Blender tasks may run as single \
-                tasks, not `map` fan-out stages).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "pipeline": { "type": "object" },
-                    "via": via_schema(),
-                    "dry_run": { "type": "boolean", "default": false },
-                },
-                "required": ["pipeline"],
-            },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
-        }),
-    ]
 }
 
 async fn call(params: &Value) -> Result<Value, (i64, String)> {
@@ -1086,16 +808,6 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
         "wake_device" => with(args, wake_device).await,
-        "pool_status" => with(args, pool_status_tool).await,
-        "pool_watch" => with(args, pool_watch_tool).await,
-        "pool_run" => with(args, pool_run_tool).await,
-        "pool_submit" => with(args, pool_submit_tool).await,
-        "pool_jobs" => with(args, pool_jobs_tool).await,
-        "pool_logs" => with(args, pool_logs_tool).await,
-        "pool_wait" => with(args, pool_wait_tool).await,
-        "pool_cancel" => with(args, pool_cancel_tool).await,
-        "pool_map" => with(args, pool_map_tool).await,
-        "pool_pipeline" => with(args, pool_pipeline_tool).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool `{name}`"))),
     };
     let (text, failed) = match outcome {
@@ -1209,22 +921,15 @@ async fn ensure_remote_dir_over_ssh(
     remote_dir: &str,
     via: Option<&str>,
 ) -> Result<()> {
-    let alias = crate::pool::resolve_worker_device(device);
     let os = crate::tailnet::status()
         .await
         .ok()
         .and_then(|st| {
             st.hosts()
-                .find(|n| {
-                    n.matches_name(device) || alias.as_deref().is_some_and(|a| n.matches_name(a))
-                })
+                .find(|n| n.matches_name(device))
                 .map(|n| n.os.clone())
         })
-        .or_else(|| {
-            crate::lan::saved::find_host(device)
-                .or_else(|| alias.as_deref().and_then(crate::lan::saved::find_host))
-                .map(|h| h.os.clone())
-        })
+        .or_else(|| crate::lan::saved::find_host(device).map(|h| h.os.clone()))
         .unwrap_or_else(|| "linux".to_owned());
     let command = ssh::mkdir_command(&os, remote_dir)?;
     let reply = ssh::run(ssh::Args {
@@ -1670,16 +1375,10 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
 
     let mut keys: Vec<String> = Vec::new();
     let mut already_online = false;
-    let device_alias = device_name.and_then(crate::pool::resolve_worker_device);
     if let Some(name) = device_name {
         keys.push(name.to_owned());
-        if let Some(alias) = &device_alias {
-            keys.push(alias.clone());
-        }
         if let Ok(st) = crate::tailnet::status().await
-            && let Some(node) = st.hosts().find(|n| {
-                n.matches_name(name) || device_alias.as_deref().is_some_and(|a| n.matches_name(a))
-            })
+            && let Some(node) = st.hosts().find(|n| n.matches_name(name))
         {
             already_online = node.online;
             if !node.id.is_empty() {
@@ -1739,10 +1438,7 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
             if let Ok(st) = crate::tailnet::status().await
                 && st
                     .hosts()
-                    .find(|n| {
-                        n.matches_name(name)
-                            || device_alias.as_deref().is_some_and(|a| n.matches_name(a))
-                    })
+                    .find(|n| n.matches_name(name))
                     .is_some_and(|n| n.online)
             {
                 online = true;
@@ -1762,397 +1458,6 @@ async fn wake_device(args: WakeArgs) -> Result<Reply> {
         }),
         false,
     )
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolRunToolArgs {
-    command: Vec<String>,
-    target: Option<String>,
-    via: Option<String>,
-    job: Option<String>,
-    #[serde(default)]
-    sync_in: Vec<PathBuf>,
-    #[serde(default)]
-    files: Vec<PathBuf>,
-    #[serde(default)]
-    exclude: Vec<String>,
-    #[serde(default)]
-    sync_delete: bool,
-    #[serde(default)]
-    checksum: bool,
-    wait_seconds: Option<u64>,
-    timeout_seconds: Option<u64>,
-    out: Option<PathBuf>,
-    shared_dir: Option<String>,
-    cwd: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    lock: Option<String>,
-    gpu_slots: Option<u8>,
-    kind: Option<String>,
-    py_env: Option<String>,
-    #[serde(default)]
-    py_deps: Vec<String>,
-    reserve_ram_mib: Option<u64>,
-    reserve_vram_mib: Option<u64>,
-    memory_limit_mib: Option<u64>,
-    priority: Option<u8>,
-    owner: Option<String>,
-    #[serde(default)]
-    whole_gpu: bool,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolSubmitToolArgs {
-    command: Vec<String>,
-    target: Option<String>,
-    via: Option<String>,
-    job: Option<String>,
-    #[serde(default)]
-    sync_in: Vec<PathBuf>,
-    #[serde(default)]
-    files: Vec<PathBuf>,
-    #[serde(default)]
-    exclude: Vec<String>,
-    #[serde(default)]
-    sync_delete: bool,
-    #[serde(default)]
-    checksum: bool,
-    wait_seconds: Option<u64>,
-    timeout_seconds: Option<u64>,
-    out: Option<PathBuf>,
-    shared_dir: Option<String>,
-    cwd: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    lock: Option<String>,
-    gpu_slots: Option<u8>,
-    kind: Option<String>,
-    py_env: Option<String>,
-    #[serde(default)]
-    py_deps: Vec<String>,
-    reserve_ram_mib: Option<u64>,
-    reserve_vram_mib: Option<u64>,
-    memory_limit_mib: Option<u64>,
-    priority: Option<u8>,
-    owner: Option<String>,
-    #[serde(default)]
-    whole_gpu: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolWatchToolArgs {
-    timeout_seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolJobsToolArgs {
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolLogsToolArgs {
-    run_id: String,
-    target: Option<String>,
-    tail: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolWaitToolArgs {
-    run_id: String,
-    target: Option<String>,
-    out: Option<PathBuf>,
-    via: Option<String>,
-    timeout_seconds: Option<u64>,
-    poll_ms: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolCancelToolArgs {
-    target: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolMapToolArgs {
-    command: Vec<String>,
-    #[serde(default)]
-    items: Vec<String>,
-    items_file: Option<String>,
-    glob: Option<String>,
-    range: Option<String>,
-    chunk_size: Option<usize>,
-    split: Option<bool>,
-    room_workers: Option<usize>,
-    gpu_slots: Option<u8>,
-    lock: Option<String>,
-    via: Option<String>,
-    job: Option<String>,
-    #[serde(default)]
-    sync_in: Vec<PathBuf>,
-    #[serde(default)]
-    files: Vec<PathBuf>,
-    #[serde(default)]
-    exclude: Vec<String>,
-    #[serde(default)]
-    sync_delete: bool,
-    #[serde(default)]
-    checksum: bool,
-    wait_seconds: Option<u64>,
-    timeout_seconds: Option<u64>,
-    out: Option<PathBuf>,
-    shared_dir: Option<String>,
-    cwd: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-    kind: Option<String>,
-    py_env: Option<String>,
-    #[serde(default)]
-    py_deps: Vec<String>,
-    #[serde(default)]
-    retries: u32,
-    #[serde(default)]
-    fail_fast: bool,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PoolPipelineToolArgs {
-    pipeline: Value,
-    via: Option<String>,
-    #[serde(default)]
-    dry_run: bool,
-}
-
-async fn pool_status_tool(_args: NoArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let status = pool::gather_status(&cfg).await;
-    Reply::json(&status, false)
-}
-
-async fn pool_watch_tool(args: PoolWatchToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(120).clamp(1, 540));
-    let alert = pool::guard::watch_alerts(&cfg, timeout).await;
-    Reply::json(&alert, false)
-}
-
-async fn pool_run_tool(args: PoolRunToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let via = match args.via.as_deref() {
-        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
-        None => Route::Auto,
-    };
-    let lock = match args.lock.as_deref() {
-        Some(v) => pool::LockMode::parse(v)?,
-        None => pool::LockMode::Auto,
-    };
-    let opts = pool::exec::RunOptions {
-        target: args.target.unwrap_or_else(|| "auto".to_owned()),
-        via,
-        job: args.job,
-        sync_in: args.sync_in,
-        files: args.files,
-        excludes: args.exclude,
-        sync_delete: args.sync_delete,
-        checksum: args.checksum,
-        out: args.out,
-        shared_dir: args.shared_dir,
-        cwd: args.cwd,
-        env: args.env,
-        lock,
-        gpu_slots: args.gpu_slots.unwrap_or(1),
-        kind: args.kind,
-        py_env: args.py_env,
-        py_deps: args.py_deps,
-        wait_secs: args
-            .wait_seconds
-            .unwrap_or(pool::exec::RUN_WAIT_SECS)
-            .clamp(1, 604_800),
-        timeout_secs: args.timeout_seconds,
-        local_min_free_mib: cfg.local_min_free_mib,
-        reserve_ram_mib: args.reserve_ram_mib,
-        reserve_vram_mib: args.reserve_vram_mib,
-        memory_limit_mib: args.memory_limit_mib,
-        priority: args.priority,
-        owner: args.owner,
-        whole_gpu: args.whole_gpu,
-        keep_remote: false,
-        dry_run: args.dry_run,
-        capture_output: true,
-        command: args.command,
-    };
-    let rep = pool::exec::run_single(&cfg, opts).await?;
-    Reply::json(&rep, rep.exit_code != 0)
-}
-
-async fn pool_submit_tool(args: PoolSubmitToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let via = match args.via.as_deref() {
-        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
-        None => Route::Auto,
-    };
-    let lock = match args.lock.as_deref() {
-        Some(v) => pool::LockMode::parse(v)?,
-        None => pool::LockMode::Auto,
-    };
-    let opts = pool::exec::RunOptions {
-        target: args.target.unwrap_or_else(|| "auto".to_owned()),
-        via,
-        job: args.job,
-        sync_in: args.sync_in,
-        files: args.files,
-        excludes: args.exclude,
-        sync_delete: args.sync_delete,
-        checksum: args.checksum,
-        out: args.out,
-        shared_dir: args.shared_dir,
-        cwd: args.cwd,
-        env: args.env,
-        lock,
-        gpu_slots: args.gpu_slots.unwrap_or(1),
-        kind: args.kind,
-        py_env: args.py_env,
-        py_deps: args.py_deps,
-        wait_secs: args
-            .wait_seconds
-            .unwrap_or(pool::exec::SUBMIT_WAIT_SECS)
-            .clamp(1, 604_800),
-        timeout_secs: args.timeout_seconds,
-        local_min_free_mib: cfg.local_min_free_mib,
-        reserve_ram_mib: args.reserve_ram_mib,
-        reserve_vram_mib: args.reserve_vram_mib,
-        memory_limit_mib: args.memory_limit_mib,
-        priority: args.priority,
-        owner: args.owner,
-        whole_gpu: args.whole_gpu,
-        keep_remote: true,
-        dry_run: false,
-        capture_output: true,
-        command: args.command,
-    };
-    let rep = pool::jobs::submit(&cfg, opts).await?;
-    Reply::json(&rep, false)
-}
-
-async fn pool_jobs_tool(args: PoolJobsToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let rep = pool::jobs::list_jobs(&cfg, args.limit.unwrap_or(20)).await?;
-    Reply::json(&rep, false)
-}
-
-async fn pool_logs_tool(args: PoolLogsToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let rep = pool::jobs::job_logs(
-        &cfg,
-        &args.run_id,
-        args.target.as_deref(),
-        args.tail.unwrap_or(80).clamp(1, 1000),
-    )
-    .await?;
-    Reply::json(&rep, false)
-}
-
-async fn pool_wait_tool(args: PoolWaitToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let via = match args.via.as_deref() {
-        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
-        None => Route::Auto,
-    };
-    let timeout = args.timeout_seconds.unwrap_or(120).clamp(1, 540);
-    let poll_ms = args.poll_ms.unwrap_or(2000).clamp(200, 10_000);
-    let rep = pool::jobs::wait_job(
-        &cfg,
-        &args.run_id,
-        args.target.as_deref(),
-        args.out.as_deref(),
-        via,
-        timeout,
-        poll_ms,
-    )
-    .await?;
-    let failed = !rep.timed_out && rep.exit_code != Some(0);
-    Reply::json(&rep, failed)
-}
-
-async fn pool_cancel_tool(args: PoolCancelToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let rep = pool::jobs::cancel_job(&cfg, &args.target).await?;
-    Reply::json(&rep, rep.canceled.is_empty() || rep.ambiguous)
-}
-
-async fn pool_map_tool(args: PoolMapToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let via = match args.via.as_deref() {
-        Some(v) => Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?,
-        None => Route::Auto,
-    };
-    let lock = match args.lock.as_deref() {
-        Some(v) => pool::LockMode::parse(v)?,
-        None => pool::LockMode::Cpu,
-    };
-    let items = pool::exec::expand_item_list(
-        &args.items,
-        args.items_file.as_deref(),
-        args.glob.as_deref(),
-        args.range.as_deref(),
-    )?;
-    let opts = pool::exec::MapOptions {
-        items,
-        chunk_size: args.chunk_size.unwrap_or(1),
-        split: args.split.unwrap_or(true),
-        room_workers: args.room_workers.unwrap_or(2),
-        gpu_slots: args.gpu_slots.unwrap_or(1),
-        lock,
-        via,
-        job: args.job,
-        sync_in: args.sync_in,
-        files: args.files,
-        excludes: args.exclude,
-        sync_delete: args.sync_delete,
-        checksum: args.checksum,
-        out: args.out,
-        shared_dir: args.shared_dir,
-        cwd: args.cwd,
-        env: args.env,
-        kind: args.kind,
-        py_env: args.py_env,
-        py_deps: args.py_deps,
-        retries: args.retries,
-        fail_fast: args.fail_fast,
-        wait_secs: args.wait_seconds.unwrap_or(300).clamp(1, 604_800),
-        timeout_secs: args.timeout_seconds,
-        local_min_free_mib: cfg.local_min_free_mib,
-        keep_remote: false,
-        dry_run: args.dry_run,
-        capture_output: true,
-        command: args.command,
-    };
-    let rep = pool::exec::run_map(&cfg, opts).await?;
-    Reply::json(&rep, !rep.ok)
-}
-
-async fn pool_pipeline_tool(args: PoolPipelineToolArgs) -> Result<Reply> {
-    let cfg = pool::PoolConfig::load()?;
-    let via = match args.via.as_deref() {
-        Some(v) => Some(Route::from_arg(v).with_context(|| format!("invalid via `{v}`"))?),
-        None => None,
-    };
-    let spec: pool::dag::PipelineSpec =
-        serde_json::from_value(args.pipeline).context("invalid pipeline specification")?;
-    let rep = pool::dag::run_pipeline(&cfg, spec, args.dry_run, via, true).await?;
-    Reply::json(&rep, !rep.ok)
 }
 
 /// Whether `path` is Computer Link, for telling its agent registration
@@ -2360,16 +1665,6 @@ mod tests {
                 "open_launcher",
                 "list_monitors",
                 "wake_device",
-                "pool_status",
-                "pool_watch",
-                "pool_run",
-                "pool_submit",
-                "pool_jobs",
-                "pool_logs",
-                "pool_wait",
-                "pool_cancel",
-                "pool_map",
-                "pool_pipeline",
                 "computer_use_start",
                 "computer_use_step",
                 "computer_use_stop",

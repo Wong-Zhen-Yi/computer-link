@@ -384,9 +384,7 @@ impl Located {
 /// Finds `device` on Tailscale, or in the saved LAN pairings when Tailscale
 /// isn't running or can't find it.
 pub(crate) async fn locate(device: &str, port: u16) -> Result<Located> {
-    let alias = crate::pool::resolve_worker_device(device);
-    let lookup_saved =
-        || saved::find_host(device).or_else(|| alias.as_deref().and_then(saved::find_host));
+    let lookup_saved = || saved::find_host(device);
     match resolve(device, port).await {
         Ok((addr, node)) => {
             let saved = node
@@ -433,28 +431,21 @@ pub(crate) async fn resolve(
             (node, ip)
         }
         Err(_) => {
-            let node = status
-                .find(device)
-                .or_else(|| {
-                    crate::pool::resolve_worker_device(device).and_then(|alias| status.find(&alias))
-                })
-                .with_context(|| {
-                    let mut available: Vec<&str> =
-                        status.hosts().map(tailnet::Node::short_name).collect();
-                    available.sort_unstable();
-                    available.dedup();
-                    if available.is_empty() {
-                        format!(
-                            "no device named `{device}` on your tailnet; `cl devices` lists them"
-                        )
-                    } else {
-                        format!(
-                            "no device named `{device}` on your tailnet (available: {}); \
+            let node = status.find(device).with_context(|| {
+                let mut available: Vec<&str> =
+                    status.hosts().map(tailnet::Node::short_name).collect();
+                available.sort_unstable();
+                available.dedup();
+                if available.is_empty() {
+                    format!("no device named `{device}` on your tailnet; `cl devices` lists them")
+                } else {
+                    format!(
+                        "no device named `{device}` on your tailnet (available: {}); \
                              `cl devices` lists them",
-                            available.join(", ")
-                        )
-                    }
-                })?;
+                        available.join(", ")
+                    )
+                }
+            })?;
             let ip = node
                 .ipv4()
                 .with_context(|| format!("{} has no Tailscale IPv4 address", node.short_name()))?;

@@ -434,21 +434,6 @@ pub(crate) fn detach(command: &mut Command) {
     }
 }
 
-/// Like [`detach`], but suppresses any console/GUI window on Windows using
-/// `CREATE_NO_WINDOW` (used for headless detached pool workers).
-pub fn detach_hidden(command: &mut Command) {
-    #[cfg(unix)]
-    {
-        detach(command);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        command.creation_flags(crate::CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
-}
-
 fn request_focus(dir: &Path) -> Result<()> {
     request(dir, "focus")
 }

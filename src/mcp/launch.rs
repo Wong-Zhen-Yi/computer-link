@@ -96,11 +96,6 @@ fn find_device<'a>(devices: &'a [client::Device], name: &str) -> Result<&'a clie
     if let Some(found) = match_device_in(devices, name)? {
         return Ok(found);
     }
-    if let Some(alias) = crate::pool::resolve_worker_device(name)
-        && let Some(found) = match_device_in(devices, &alias)?
-    {
-        return Ok(found);
-    }
     let mut available: Vec<&str> = devices.iter().map(|d| d.name.as_str()).collect();
     available.sort_unstable();
     available.dedup();

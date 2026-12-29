@@ -48,7 +48,7 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 - **Built-in file transfer & 1-to-1 folder sync:** two-pane browser, drag-and-drop, resumable transfers, and scheduled folder backups without opening a desktop session.
 - **Interactive terminal:** click **Terminal** to open a local or remote shell and start typing immediately.
 - **No-app phone power panel:** sleep, wake (Wake-on-LAN), restart, or shut down your computers from a phone browser over Tailscale. Open **Activity** to check drive usage, processes, and fan speeds. Tap a running job to see its details. **Files** keeps uploads pointed at the original computer even if you switch computers mid-transfer. In a browser desktop, tap **View only** to reopen session options and restore input.
-- **Coding-agent MCP, compute pool & load guard (`cl mcp`, `cl pool`):** built-in Model Context Protocol server for Claude Code, Codex, and T3 Code with fast LAN sync, `run_command` (`cwd` + PowerShell `-EncodedCommand`), `wake_device`, opt-in computer use (`cl computer-use`: agents see and operate an app you allow, here or on another of your computers, through [Freefall](https://github.com/walidboulanouar/freefall)), lock-/RAM-/VRAM-reservation-aware `pool_run`/`pool_submit`/`pool_map`/`pool_pipeline`, per-job memory limits (`systemd-run` `MemoryMax` on Linux, Job Object limits on Windows), a lightweight background load guard inside `host --managed` that holds new jobs and pauses/resumes pool-started jobs under memory pressure, and event-driven `pool_watch` alerts.
+- **Coding-agent MCP (`cl mcp`):** built-in Model Context Protocol server for Claude Code, Codex, and T3 Code with fast LAN sync, `run_command` (`cwd` + PowerShell `-EncodedCommand`), `wake_device`, and opt-in computer use (`cl computer-use`: agents see and operate an app you allow, here or on another of your computers, through [Freefall](https://github.com/walidboulanouar/freefall)). Multi-machine compute pool and render offload live in the standalone **Render Link** app.
 
 ---
 
@@ -154,44 +154,9 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 - In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, pick a destination folder on the host with **Choose folder…** (or reset with **Default**), then click **Send** beside the selected computer. In the folder picker, click the current folder to type a path, then use **Go** to check it before saving. Failed sends can be retried after fixing the destination, and **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
 - In **Choose Monitor**, click a numbered screen or its name to choose what the next connection captures. A checkmark marks the selection. **Primary** identifies the host’s main display. On supported Windows and Linux X11 hosts, drag screens to rearrange them or click a resolution to edit the display mode. Use **Keep changes** or **Undo** before the countdown ends. macOS hosts support capture selection with a read-only layout.
 
-## Compute pool jobs
+## Compute pool & render offload
 
-`cl pool` runs one heavy command (a render, bake, Unreal build, encode, test run or sweep) on the best of your computers, behind the shared locks and memory guard, and brings the results back. Coding agents use the same thing through the `pool_*` MCP tools.
-
-**Before packing up a laptop**, switch off **This computer → Compute pool** beside **Start hosting**. Leave the laptop open while it says **Finishing pool work**. When it says **Out of pool. Safe to pack up.**, the current jobs have finished writing their results. Wait for any separate transfers you need. You can collect saved results later with `cl pool wait` when the computer is reachable.
-
-Switching off immediately blocks new jobs and rejects waiting jobs here, including explicit targets. Running jobs keep their normal time limits. Hosting, transfers, remote access and manual Blender sessions stay independent. The setting works offline and survives restarts. Switch it on again to accept new work. Existing installations default to on. If you see **Update pool worker**, update it when idle before relying on the switch. See [worker upgrades](scripts/render-offload/README.md#participation-and-upgrades).
-
-```sh
-cl pool participation off                        # finish current work, refuse new work here
-cl pool participation                            # local state, including finishing and worker_update_required
-cl pool participation on                         # accept new work again
-cl pool status                                   # machines, memory, GPU, running and waiting jobs
-cl pool submit --target room-pc --job my-scene --owner "my thread" \
-  --sync-in ./scene --out ./renders --timeout 3600 -- \
-  blender -b {in}/scene.blend -o {out}/f_#### -f 1
-cl pool wait <run_id> --json                     # ends when the job does; prints result paths
-cl pool jobs                                     # every job, with its owner and failure reason
-cl pool cancel <run_id>
-```
-
-- **Results belong to one run.** Each run writes to its own output folder, so two jobs with the same `--job` name never mix files. The job's `{in}` folder stays between runs, which keeps syncs and builds incremental. A second run that arrives while the first is still uploading, queued or running sends its inputs to a private folder; the worker moves them into `{in}` when its turn comes.
-- **`submit` remembers `--out`.** `cl pool wait <run_id>` collects into that folder, also when the job failed, and prints absolute paths plus a Markdown image tag for each picture.
-- **To be told when a job ends,** run `cl pool wait <run_id> --json` as a background command. It exits with the job's exit code. In T3 Code and Claude Code the end of a background command wakes the agent.
-- **Time limits.** `--timeout SECONDS` ends the command's whole process tree (exit code 124, status `timed_out`). `--wait SECONDS` is how long a job may queue for a busy lock or for memory: 300 for `run`, 86400 for `submit`.
-- **Changed inputs.** `--sync-in` compares size and modified time; add `--checksum` to compare SHA-256 as well. A file that is sent gets the current time on the worker, so a build there (Unreal, Cargo, Make) sees it as newer than its last output even when you edited it long ago or in another checkout.
-- **Heavy work never lands on a small PC by accident.** With `--target auto`, render, bake and Unreal jobs (`--kind render|bake|unreal`, Blender commands, `.blend` and `.uproject` arguments) wait for a remote worker or fail with a clear message when the local computer has 18 GB of memory or less. `--target local` runs them here when participation is on.
-- **Single Blender jobs only (no multi-machine pooling).** Single Blender jobs can still be delegated with `cl pool run`, `cl pool submit`, or `render-offload blender`. Multi-machine fan-out and splitting (`cl pool map`, `pool_map`, pipeline `map` stages, `render-offload blender --split`, `render-offload map`/`batch`) reject Blender jobs.
-- **Two heavy jobs at once.** On Windows and Linux hosts, whatever their memory, a build can run alongside a render, and a second render alongside the first, when what they reserve fits the free RAM and VRAM (`--reserve-ram-mib`, `--reserve-vram-mib`). A third heavy job waits. `--whole-gpu` still runs alone on the card, and a card whose memory cannot be measured runs one GPU job at a time. `--lock auto` uses the GPU lane for jobs that reserve VRAM or request the whole GPU. Use `--lock cpu` for a CPU import with a small VRAM reservation. It still waits for an exclusive capture. Macs and hosts with an explicit `ASSET_GALLERY_LOCK` keep one shared lock. Higher `--priority` values go first within a local lane, then earlier arrivals.
-- **Unreal and the GPU.** Pass `--whole-gpu` when a job needs the card to itself. Queued renders do not claim GPU memory or block the job ahead of them. A CPU job that needs no VRAM can still use the separate CPU lane.
-- **Failures say why.** `wait`, `jobs` and `pool_run` return the worker's reason (`error`): a missing program, a timeout, not enough memory. "unknown run_id" means the run really doesn't exist; an unreachable worker is reported as such.
-- **Cancel by run id.** A job name works only when one live run has it. With several, nothing is cancelled and they are listed with their owners (exit code 2).
-
-- **Desktop GUI Renders tab.** Open **Renders** in the launcher's Screen card to see every computer in the compute pool together: live load-guard RAM/VRAM status, running/queued/recent pool jobs with on-demand logs and cancel, detected host render/encode/build processes, and a lightweight grid of rendered images, 3D objects, and videos (small lazy thumbnails capped in memory and released when leaving the tab).
-
-- **Mac workers.** Pool jobs on a Mac run at background priority. Locked jobs run one at a time and wait for their RAM reservation plus 3 GiB for interactive use. Direct Blender commands default to half the CPU threads and the Python worker selects Metal when available. Choose a specific worker for jobs that depend on a particular operating system, installed program or GPU backend. Automatic scheduling also checks for common programs such as Blender on Python workers. It cannot infer every script’s dependencies or cap GPU utilization.
-
-The worker that runs jobs on Windows, Linux and macOS, `render-worker.py`, and the `render-offload` command live in [`scripts/render-offload/`](scripts/render-offload/README.md).
+Multi-machine render offload, compute pool scheduling (`pool`, `map`, `pipeline`, `pool_*` MCP tools), the load guard, the Renders monitor, and `scripts/render-offload/` have moved into the standalone **Render Link** repository (`render-link`), which uses Computer Link (`cl run`, `cl send`, `cl get`, `cl sync`, `cl devices`) as its LAN/Tailscale transport.
 
 ## FAQ & Troubleshooting
 

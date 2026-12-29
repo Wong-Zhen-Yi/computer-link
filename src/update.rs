@@ -2240,7 +2240,7 @@ fn run_cargo_build(
     // Protect memory-constrained machines (e.g. 16 GiB RAM with no swap) from
     // spawning parallel rustc jobs during `cl update`.
     if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        let (total_mib, free_mib) = crate::pool::local_memory_mib();
+        let (total_mib, free_mib) = crate::hardware::memory_mib();
         if total_mib.is_some_and(|t| t <= 18_432) || free_mib.is_some_and(|f| f < 6144) {
             command.env("CARGO_BUILD_JOBS", "1");
         }

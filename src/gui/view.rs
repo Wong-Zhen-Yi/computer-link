@@ -1709,7 +1709,6 @@ impl Gui {
                     self.phone_panel = Some(Default::default());
                 }
             });
-            self.pool_control.show(ui, !host_transfers.is_empty());
         });
     }
 
@@ -1789,7 +1788,7 @@ impl Gui {
         let mode = self.screen_mode_for(&target);
         let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
         // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, Transfers, Agents, Renders, and
+        // Choose Monitor on this computer, Transfers, Agents, and
         // Activity, which need the full well whether or not the computer is hosting.
         let height = if can_share
             || choose_local
@@ -1797,7 +1796,6 @@ impl Gui {
                 mode,
                 screen::ScreenMode::Transfers
                     | screen::ScreenMode::Agents
-                    | screen::ScreenMode::Renders
                     | screen::ScreenMode::Activity
             ) {
             (ui.available_height() - backups).max(240.0)
@@ -4811,13 +4809,12 @@ mod tests {
                 last_output
             };
 
-            // 1. Main workspace across all 6 Screen tabs.
+            // 1. Main workspace across all 5 Screen tabs.
             for (tab_name, tab_mode) in [
                 ("preview", screen::ScreenMode::Preview),
                 ("transfers", screen::ScreenMode::Transfers),
                 ("choose_monitor", screen::ScreenMode::ChooseMonitor),
                 ("agents", screen::ScreenMode::Agents),
-                ("renders", screen::ScreenMode::Renders),
                 ("activity", screen::ScreenMode::Activity),
             ] {
                 app.set_screen_mode_for("wong2014-ms-7d14", tab_mode);
@@ -4847,7 +4844,6 @@ mod tests {
                                         | "Transfers"
                                         | "Choose Monitor"
                                         | "Agents"
-                                        | "Renders"
                                         | "Activity"
                                 )
                             {

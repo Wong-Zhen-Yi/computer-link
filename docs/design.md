@@ -81,13 +81,11 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/setup.rs` | The Setup dialog (gear menu): runs `cl config --check`, `cl config --yes --keep-host` and `cl uninstall --yes` as child processes and shows their output by item, and the `askpass` window `sudo` asks through (`SUDO_ASKPASS` points at a temporary script that runs `computer-link askpass`; the child runs in its own session so `sudo` has no terminal) |
 | `src/gui/files/` | Split file browser (`mod.rs` core state and `TwoPaneBrowser`, `sync_panel.rs` self-contained `FolderSyncState` and 1-to-1 sync dialog, `view.rs` pane/row/queue rendering). On Windows, `transfer::list_dir` takes the size and date of ordinary non-empty files from the folder listing instead of opening each one, so a file that is open and growing can show its earlier size |
 | `src/gui/agents.rs` | The Screen card's **Agents** view: coding agents running `cl mcp` on the selected computer, whether Claude Code and Codex are registered (this computer only), and the tool calls that come from or go to it. See [Agent activity](#agent-activity) |
-| `src/gui/renders.rs` | The Screen card's **Renders** view: compute pool jobs (running, queued, recent, lazy logs, cancel), pool-wide load-guard overview (`Request::PoolGuard`), detected non-pool render/encode/build/compute processes, and a bounded-memory browser for rendered images, 3D objects, and videos (at most 12 lazily decoded 160×100 thumbnails released whenever leaving the tab) |
 | `src/gui/task.rs` | Shared `BgTask<T>` one-shot background task runner (`spawn`, `spawn_blocking`, `spawn_thread`, `poll_state`) with automatic egui repaint wakeups |
 | `src/gui/stopping.rs` | Session processes told to stop: a background thread gives a viewer two seconds to say goodbye, then forces it, so the window never waits; closing the launcher waits for all of them together |
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
-| `src/pool/`, `scripts/render-offload/` | `cl pool`: one command on the best computer, behind shared locks and the load guard (`exec.rs`, `jobs.rs`, `guard.rs`, `dag.rs`), and the Python worker and `render-offload` command that run jobs on remote workers. See "Compute pool jobs" |
 | `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
@@ -2002,12 +2000,12 @@ name is left alone, both when registering and on `cl uninstall`.
   `--delete`, remove them, so it trusts the other device as much as `cl send`
   does, plus read access to that folder.
 
-## Compute pool load guard and resource efficiency
+## Resource efficiency
 
 - **Bounded runtimes and lazy MCP:** `background-host`, `power-agent`, and
   short-lived CLI commands use a single-threaded Tokio runtime instead of
-  spawning one worker per CPU core. The launcher GUI, desktop client, file
-  transfers, and pool commands cap Tokio to 2 workers with a 10 s blocking-thread
+  spawning one worker per CPU core. The launcher GUI, desktop client, and file
+  transfers cap Tokio to 2 workers with a 10 s blocking-thread
   keep-alive. `cl mcp` answers synchronous methods (`initialize`, `tools/list`,
   `ping`, `resources/list`) on the stdin thread with zero Tokio workers and
   lazily starts a 1-worker runtime only when `tools/call` arrives.
@@ -2020,185 +2018,14 @@ name is left alone, both when registering and on `cl uninstall`.
   on-disk caches across `host`, `power-agent`, and `gui`, while
   `Settings::read_cached()` skips re-parsing `host.json` when its mtime and size
   are unchanged.
-- **Built-in two-PC load guard (`src/pool/guard.rs`):** runs inside `host --managed`
-  (5 s idle / 2 s active ticks) with no extra daemon. Tracks raw free RAM/VRAM,
-  unmaterialized running and waiting job reservations (`effective_ram_free_mib`),
-  and grouped non-pool heavy processes (`blender`, `python`, `unreal`, `cargo`,
-  `bob` — report-only, never killed or paused). Under sustained low RAM
-  (Ubuntu 16 GB: warn < 3 GiB, act < 1.5 GiB; Room-PC 32 GB: warn < 4 GiB,
-  act < 2.5 GiB), the guard holds new pool jobs and pauses the lowest-priority
-  pool-started job (`SIGSTOP` to `-pgid` on Unix, `NtSuspendProcess` on Windows),
-  resuming one at a time with hysteresis once RAM recovers. Pool jobs apply hard
-  per-job memory caps (`systemd-run --user --scope -p MemoryMax=... -p MemorySwapMax=0`
-  on Linux; `JOB_OBJECT_LIMIT_JOB_MEMORY` Job Objects on Windows) and coordinate
-  through `~/.local/share/Alterra/heavy.lock` and `active-jobs/*.json`.
-  Between ticks it remembers which `_runs/*.json` files are finished (by name,
-  mtime and size), so it reads only new, changed and unfinished ones.
-  `Request::PoolGuard` / `Reply::PoolGuard` (appended at the end of `src/proto.rs`)
-  exposes live guard snapshots to `cl pool status`, `cl pool watch`, MCP
-  `pool_status`/`pool_watch`, and the launcher's Agents view over authenticated
-  Tailscale QUIC.
-- `pool::gather_status` surveys only the devices of enabled, non-excluded workers,
-  at the same time as it asks those workers for their readings. The survey still
-  decides: a device it finds offline has its readings dropped, and one that only
-  it finds online is asked afterwards.
 
-## Compute pool jobs
+## Compute pool and render offload (moved to Render Link)
 
-`src/pool/` runs single commands on this computer or a pool worker. `exec.rs`
-holds target choice, input staging and `pool run`/`map`; `jobs.rs` holds
-detached jobs (`submit`, `jobs`, `logs`, `wait`, `cancel`); `guard.rs` the load
-guard; `dag.rs` pipelines. A worker with `uses_worker_script` runs jobs through
-`scripts/render-offload/render-worker.py`, which `render-offload deploy-worker`
-installs as `~/.local/bin/render-worker.py` there.
-
-- **Local scheduling.** Native foreground, detached and map jobs use one shared
-  `heavy.lock` on macOS and with a nonempty `ASSET_GALLERY_LOCK`. Windows and
-  Linux machines have one CPU and one GPU lane and two heavy slots, whatever
-  their memory. The size of the machine used to decide this: a 16 GB worker
-  ran one job at a time, and on 2026-12-28 its jobs waited 4630 s in the queue
-  for 2896 s of work, and up to 23 minutes for a 47 s render, while 11 GB of
-  RAM and VRAM were free. What the jobs reserve decides now (see
-  Reservations). Auto selects GPU for a VRAM reservation or whole-GPU
-  request. An explicit CPU job can reserve VRAM, but a whole-GPU request
-  always takes the GPU lane when locks are enabled. Native waiters in the
-  same lane sort by descending priority, arrival time and run ID.
-  Cancellation, participation and the original deadline apply throughout the
-  wait.
-- **Shared worker slots.** The two slots are the Python worker's `heavy.lock`
-  and `heavy-1.lock`. A native GPU job holds `gpu.lock` and `heavy.lock`, or
-  `heavy-1.lock` alone when the first slot is taken. A native CPU job holds
-  `cpu.lock` and occupies the second slot. A whole-GPU job also claims the
-  second slot. Only a CPU job without VRAM and an exclusive native capture
-  may share that lock with each other. So two GPU jobs, or a GPU job and a
-  CPU job, run at once, and a third heavy job waits. Older Python workers
-  require an exclusive lock on each slot they use. No attempt retains a
-  partial set of locks while it waits.
-- **Second slot.** A second native GPU job starts only when admission finds
-  room for its reservations, and never on a card whose memory cannot be
-  measured while another job reserves VRAM. The Python worker has no
-  reservation accounting, so it asks each time the second slot looks free
-  (`second_heavy_slot_fits`, at most every 2 s): 8 GiB of RAM free, the job
-  in the first slot has published what it reserves, the card has the job's
-  `reserved_vram_mib` free (at least 4200 MiB), and the card's total minus
-  every running job's reservation still covers it. A card that cannot be
-  measured is shared only by a job that asks with `gpu_slots: 2`. A job that
-  reserves no VRAM skips the card checks. A job refused after it got a slot
-  retries once a second instead of five times, because each try reads every
-  process.
-- **Reservations.** A job queued for a lane consumes no RAM, VRAM or GPU
-  exclusivity. Under `pool-launch.lock`, native admission reads current
-  reservations and available RAM, honors the monitor's pressure hold, and
-  publishes a starting reservation only if the job fits. Failed attempts
-  release all locks before sleeping. The starter publishes its active record
-  before retiring its reservation. The next admission reads waiting records
-  before active records and counts each run once, even between monitor ticks.
-- **Participation** is per account on the executing computer. The launcher and
-  `cl pool participation [off|on]` use `src/pool/participation.rs`. They atomically
-  replace `~/.local/share/Alterra/pool-participation.json` with an `enabled`
-  boolean and an increasing `generation`. Missing means enabled at generation 0
-  for compatibility. Unreadable or malformed records close admission. Neither
-  hosting nor the submitting computer's `pool.json` owns this setting.
-- **Drain on disable.** Queued jobs keep the generation they joined, including
-  across the detached supervisor handoff. Lock and memory waits check it.
-  Immediately before spawn, the worker checks it again under `pool-launch.lock`
-  (flock on Unix, overlapping byte locks on Windows). Changing participation
-  takes the same lock. A queued job that misses an off/on cycle fails without
-  running. A command that already started keeps its normal supervision.
-  The switch never signals processes or changes memory-pressure enforcement.
-  Native jobs hold a shared `pool-running.lock` through finalization. Python
-  publishes its active record under the launch lock and removes it after
-  saving the log and terminal state. The launcher checks these directly,
-  including the live supervisor while output is finalized. It withholds
-  the pack-up message for an outdated worker or an active host transfer.
-  Result collection remains possible while off and can happen later.
-- **Routing.** The host overlays fresh `pool_enabled` on cached guard JSON,
-  also setting `holding_new_jobs` for older clients. Worker status supplies
-  the same flag when the guard is old or unavailable. Off nodes stay online
-  for status, logs and results. Explicit dispatch, auto selection (including
-  busy fallbacks) and split maps exclude them. For known direct commands,
-  auto and map also consult the Python worker's tool inventory. Staged scripts
-  and arbitrary commands can still run. Updated Unix peers without Python
-  use `cl pool worker-exec` to supervise the staged command. An older bare
-  shell fallback is allowed only in the absence of a participation file.
-- **Remote macOS workers.** The Python worker reads `vm_stat` and `hw.memsize`
-  using the same accounting as `src/hardware.rs`. Apple silicon reports the
-  chip name without a second VRAM budget. CPU and GPU jobs share `heavy.lock`
-  unless the caller requests `--lock none`. Under the lock the worker waits
-  for the larger of the job minimum and reserved RAM plus 3072 MiB. A canceled
-  or expired wait never starts the command. It passes the smaller of the requested
-  limit (when set) and available RAM minus 3072 MiB to `taskpolicy -m` at launch.
-  `taskpolicy -b -c utility` applies background scheduling to the command and
-  children. This is a launch-time budget, not a GPU utilization limit.
-  Direct Blender commands default to half the logical CPUs, respect an explicit
-  thread count and select Metal through the Cycles hook unless
-  `RENDER_OFFLOAD_CPU=1`. Native Mac jobs use the same background priority,
-  desktop headroom and Blender thread default. The Cycles hook is Python-only.
-- **Folders of a job on the worker** (`~/cl-renders/<job>/`):
-  `in/` is kept between runs, so syncs and builds stay incremental;
-  `runs/<run_id>/out` is that run's `{out}`, and nothing else writes to it;
-  `runs/<run_id>/in_stage` exists only when the run arrived while another run
-  with the same job name was live. A spec without `out_subdir` comes from a
-  client that predates this layout and still gets `<job>/out`.
-- **Staging order.** `prepare-stage <job> <run_id>` answers in one round trip
-  with the folders to use. Under a short `.stage.lock` it checks whether the
-  job is busy (a running or queued run, a held `.job.lock`, or another run's
-  reservation in `.staging/` younger than 15 minutes) and leaves its own
-  reservation. A busy job gets `mode: staged`: the client syncs into
-  `in_stage`, and the worker moves those files into `in/` only after it has
-  taken `.job.lock`, so a waiting run never changes the inputs of the running
-  one. `pool map` passes `--direct`, because its chunks share one upload.
-  Staged mode uploads every input again; scripts that must avoid that keep
-  serialising their own runs (the Unreal helper already does, with `flock`).
-- **Changed inputs.** `cl sync --fresh-mtime` (always used for `--sync-in`)
-  stamps each file it sends with the newer of this computer's and the worker's
-  clock instead of the source's modified time. Build tools on the worker
-  compare a source's time with their last output; a source edited before that
-  output was made, for example in another checkout, would otherwise look
-  unchanged. Because the times then differ on purpose, the client remembers
-  what it sent in `~/.cache/computer-link/sync-times/<id>.json` (size and time
-  on both sides) and skips files that still match. `--checksum` adds the
-  SHA-256 pass of `cl sync --verify`.
-- **Run records.** The worker writes `_runs/<run_id>.json` (status, owner,
-  command, `out_rel`, `error`) and `active-jobs/<run_id>.json` while the
-  command runs. Statuses: `queued`, `running`, then `done`, `failed`,
-  `canceled`, `timed_out` or `lost`. `job-status` for an id it does not have
-  answers `not_found`; `wait` treats only that as an unknown run. This
-  computer keeps `~/.cache/computer-link/pool-submits/<run_id>.json` (worker,
-  owner, `--out`, `out_rel`), which lets `pool wait` collect without `--out`
-  and `pool jobs` list result files with absolute paths. Local detached runs
-  keep their state in `~/.cache/computer-link/pool-runs/`; a `queued` or
-  `waiting` run whose supervisor process is gone is reported `lost`.
-- **Finding queued runs.** The worker looks for queued runs several times per
-  job and every 250 ms while it waits for a lane, and finished records stay in
-  `_runs/` until `prune` removes them. `_runs/settled-runs.index` remembers the
-  name, modified time and size of records that were read and are not queued, so
-  only new or changed records are opened. The records decide: one that changes,
-  such as a run queued again under the same id, is read again. The index can be
-  deleted at any time, and older worker scripts ignore it.
-- **Time limits.** `timeout_secs` in the spec is enforced by the worker itself
-  (Job Object on Windows, process group on Unix), so the job ends even when
-  the client is gone. `wait_lock` is the queue wait: 300 s for `run`, 86400 s
-  for `submit`.
-- **Output reading.** The worker reads the command's output as UTF-8 with
-  replacement, reconfigures its own stdio to UTF-8, is started with
-  `py -3 -X utf8`, and keeps draining the pipe if writing to its own stdout
-  fails. A job can therefore not block on a full pipe because of the console
-  code page.
-- **Target `auto`.** `is_remote_only_in_auto` keeps render, bake and Unreal
-  jobs off a local computer with 18 GB of memory or less: they go to an online
-  remote worker and queue there, or the call fails. Other kinds still fall
-  back to the local computer when the load guard admits them.
-- **No Blender pooling/fan-out.** Single Blender jobs delegate normally via
-  `run_single`, `submit`, single-command pipeline stages, and `render-offload blender`.
-  Multi-machine pooling (`exec::run_map`, `dag::validate_dag` on `map` tasks,
-  `render-offload blender --split`, `render-offload map`, and `render-offload batch`)
-  rejects Blender workloads detected by `is_blender_job` (explicit `--kind blender`,
-  `blender`/`{blender}`/`blender-<ver>`/`blender-launcher` commands, `.blend`
-  arguments or staged files, or `bpy.ops.` expressions).
-- **Cancel.** `cancel_job` first lists live runs on every machine. A run id
-  cancels that run. A job name cancels only when one live run has it;
-  otherwise the report is `ambiguous` with the matching runs and their owners.
+Compute pool scheduling (`pool`, `map`, `pipeline`, `pool_*` MCP tools), the
+load guard, the Renders GUI view, and `scripts/render-offload/` were extracted
+into the standalone **Render Link** repository (`render-link`). `Request::PoolGuard`
+and `Reply::PoolGuard` remain reserved as `RetiredPoolGuard` in `src/proto.rs`
+so later protocol variants (`ComputerUse`) keep their postcard wire tags.
 
 ## Next steps
 

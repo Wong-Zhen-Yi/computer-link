@@ -175,17 +175,11 @@ pub(super) async fn propagate_updates(shared: Arc<Shared>) {
                 }
             }
 
-            let holding_new_jobs = tokio::task::spawn_blocking(|| {
-                crate::pool::guard::local_snapshot().holding_new_jobs
-            })
-            .await
-            .unwrap_or(false);
             if self_update.is_none()
                 && postponed_until.is_none_or(|until| Instant::now() >= until)
                 && !*shared.in_session.borrow()
                 && !update::streaming()
                 && crate::budget::Machine::here().updates_wait().is_none()
-                && !holding_new_jobs
                 && update::differs(Some(&upstream))
                 && !update::failed_before(&upstream)
                 && let Some(program) = shared.program.clone()

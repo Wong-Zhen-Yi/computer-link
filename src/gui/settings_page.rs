@@ -243,8 +243,6 @@ impl Gui {
                         }
                     }
 
-                    let transferring = !self.active_host_transfers().is_empty();
-                    self.pool_control.show(ui, transferring);
                     let mut enabled = self.settings.autostart;
                     ui.horizontal_wrapped(|ui| {
                         let toggle = widgets::switch(&mut enabled, "Host at sign-in");
