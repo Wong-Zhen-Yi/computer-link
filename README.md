@@ -156,6 +156,10 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 
 ## CLI and MCP controls
 
+If a computer stops responding, run `cl recover diagnose office` or use
+`recover_device` to check its SSH routes and load. [Recovery options](docs/reference.md#reach-a-computer-that-stopped-answering)
+include background checks and a timed pause for Computer Link's own update build.
+
 When you give `cl launch` or the `launch_app` MCP tool a computer name, it checks only matching computers for hosting. An IP address still triggers a full device survey. If the name is unknown, the error lists available computers.
 
 Use `cl activity` for local hardware readings or `cl activity --device office` for another computer. The launcher and phone panel show the same host measurements. Swap includes Windows page files. On macOS the startup disk includes its shared Data volume. GPU memory can be shared with the system, so some adapters report only bytes in use. Missing sensors stay unavailable, and estimated power is labeled.

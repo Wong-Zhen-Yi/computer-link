@@ -519,6 +519,55 @@ Without `--user` it signs in with the user name saved in the launcher's
 Terminal, or else your SSH configuration. It needs the same SSH setup as the
 Terminal.
 
+### Reach a computer that stopped answering
+
+A computer with little memory left can take minutes to answer.
+`cl recover` waits for it and reports what is using its resources.
+Pausing Computer Link's update build can reduce CPU load. A paused
+process still holds its memory.
+
+```sh
+cl recover diagnose box
+cl recover diagnose --banner-timeout 60 --total-timeout 600 --background box
+cl recover status <job-id>
+cl recover relieve --resume-after 180 box
+cl recover resume box
+```
+
+- `cl recover diagnose` changes nothing on the other computer. It tries the
+  direct cable, then other LAN addresses, then Tailscale. It makes one
+  connection at a time, because several at once add load to a computer that is
+  already short of memory. Each route waits up to `--banner-timeout` (15 s, at
+  most 120) for the SSH server to answer. While some route accepts the
+  connection without answering, it pauses 5 s and goes round again, until
+  `--total-timeout` (60 s, at most 900). The report distinguishes these states.
+
+  | State | Meaning |
+  | --- | --- |
+  | `working` | Signed in and ran the checks |
+  | `accepting_tcp_no_answer` | TCP connected but the SSH server did not answer in time. The computer may be overloaded |
+  | `login_refused` | SSH answered but refused the login or the host key |
+  | `unreachable` | Nothing accepted the connection |
+  | `not_tried` | An earlier route worked or the wait ended before this attempt |
+
+  Once in, a single SSH session reports load (CPU use on Windows), available
+  memory, swap, memory pressure, the largest processes, the builds running
+  and recent out-of-memory kills where available. It works for Linux, macOS and Windows
+  computers. `--background` starts the wait as a job and prints its ID at
+  once. `cl recover status <job-id>` shows the result. A job whose process
+  ended without a result shows as `abandoned`. Job records are kept for a day.
+- `cl recover relieve` pauses only the Computer Link updater's build. On Linux
+  and macOS, it checks the build's parent process and update directory before
+  pausing its build tools. On Windows, an updated Computer Link waits before
+  starting new compilers and lets active compilers finish. Windows builds
+  with a custom compiler, a compiler wrapper or included Cargo configuration
+  skip this feature. The update deadline still applies during a pause.
+  The destination resumes automatically after `--resume-after` seconds
+  (default 180, range 10–900), even if you disconnect.
+- `cl recover resume` resumes that paused build early.
+
+It uses the same SSH setup and strict host key checking as `cl run`.
+
 `cl config --check` shows the encoders and decoders found on this computer.
 
 ### Power controls
@@ -1109,6 +1158,7 @@ T3 Code can use it to work with your devices.
 | `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. Use Render Link for compute pool jobs |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session |
+| `recover_device` | Diagnoses a slow computer over SSH and can pause or resume its Computer Link update build. See [recovery](#reach-a-computer-that-stopped-answering). |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
 | `wake_device` | Sends a Wake-on-LAN magic packet using saved Power dialog MAC/relay settings (or explicit `mac`/`via`), with optional `wait_online_seconds` — useful for waking sleeping T3 Code linked environments |
 | `preview_screen` | Returns a JPEG from a hosting `device`. Optional arguments are `monitor`, `width` (320–2560), `via` and `port`. |
@@ -1269,6 +1319,17 @@ each hosting computer for its log every few seconds while the view is open.
 A computer that is offline, not hosting, or running an older Computer Link
 can't be asked, and its agents' calls are missing until it can.
 
+`recover_device` does what `cl recover` does.
+`{"action":"diagnose","device":"box"}` changes nothing on the device and
+returns each route's state with the device's load, memory and largest
+processes. A `total_timeout_seconds` above 60, or `"background":true`, returns
+a `job_id` at once, and `{"action":"status","job_id":"..."}` returns the
+result when it is ready, so a long wait never blocks a tool call.
+`{"action":"relieve","device":"box","resume_after_seconds":180}` pauses only
+the update build Computer Link started there and reports the result.
+`{"action":"resume","device":"box"}`
+resumes it early. Call `relieve` only when the user asks for it.
+
 `run_command` requires OpenSSH on the agent's computer and a working SSH
 login on the destination. Set up and verify that login using the destination's
 Tailscale IP before using the tool. The SSH host key must already be trusted,
@@ -1282,7 +1343,8 @@ starts Notepad on room-pc.
 For example, `{"device":"room-pc","command":"hostname","user":"sam"}` runs
 `hostname` as `sam`. Without `user`, the tool uses the user name saved
 for that computer in the launcher's Terminal, or else your SSH configuration for
-the Tailscale IP. `timeout_seconds` defaults to 120 and accepts 1–570. The tool
+the device name or Tailscale IP. A LAN connection retains the selected SSH
+identity, port and host key checks. `timeout_seconds` defaults to 120 and accepts 1–570. The tool
 returns up to 32 KiB each of stdout and stderr: the first 8 KiB and the last
 24 KiB, with flags indicating when anything between was left out. On timeout
 the tool returns the output so far and closes its SSH connection. The remote

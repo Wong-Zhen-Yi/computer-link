@@ -309,9 +309,11 @@ fn parse_via(raw: Option<&str>) -> Result<Route> {
 struct Remote {
     name: String,
     ip: IpAddr,
-    /// When connecting over a LAN address, pin the device's Tailscale IP as
-    /// `HostKeyAlias` so OpenSSH verifies the same trusted `known_hosts` key.
-    host_key_alias: Option<IpAddr>,
+    /// Host whose OpenSSH config applies even when the chosen route is a LAN IP.
+    ssh_host: String,
+    host_key_alias: Option<String>,
+    #[cfg(unix)]
+    mux_config: Option<ResolvedSshConfig>,
     user: Option<String>,
     port: Option<u16>,
     command: String,
@@ -321,6 +323,164 @@ struct Remote {
     powershell: bool,
     #[cfg(unix)]
     mux_socket: Option<PathBuf>,
+}
+
+/// Effective per-host fields extracted from `ssh -G <host>`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+struct ResolvedSshConfig {
+    user: Option<String>,
+    port: Option<u16>,
+    host_key_alias: Option<String>,
+    identity_files: Vec<String>,
+}
+
+/// Chosen OpenSSH config destination and host-key identity for a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SshIdentity {
+    pub(super) ssh_host: String,
+    pub(super) host_key_alias: Option<String>,
+    pub(super) configured_port: Option<u16>,
+}
+
+fn parse_ssh_config(output: &str) -> ResolvedSshConfig {
+    let mut cfg = ResolvedSshConfig::default();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some((key, value)) = trimmed.split_once(' ') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "user" => cfg.user = Some(value.to_owned()),
+            "port" => cfg.port = value.parse().ok().filter(|p| *p != 0),
+            "hostkeyalias" if !value.eq_ignore_ascii_case("none") => {
+                cfg.host_key_alias = Some(value.to_owned());
+            }
+            "identityfile" => cfg.identity_files.push(value.to_owned()),
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Only pass bare host names to OpenSSH, which otherwise also interprets
+/// user@host and URI forms as destinations.
+fn config_host(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+const DEFAULT_CONFIG_HOST: &str = "computer-link-default.invalid";
+
+/// Prefer a host-specific name entry. Otherwise keep the original IP-based
+/// config, including when the client does not support ssh -G.
+fn select_ssh_identity(
+    name: &str,
+    tailscale_ip: Option<IpAddr>,
+    port: Option<u16>,
+    baseline: Option<ResolvedSshConfig>,
+    named: Option<ResolvedSshConfig>,
+    addressed: Option<ResolvedSshConfig>,
+) -> (SshIdentity, Option<ResolvedSshConfig>) {
+    let (ssh_host, config) = if config_host(name)
+        && (tailscale_ip.is_none() || (baseline.is_some() && named.is_some() && named != baseline))
+    {
+        (name.to_owned(), named)
+    } else if let Some(ip) = tailscale_ip {
+        (ip.to_string(), addressed)
+    } else {
+        (DEFAULT_CONFIG_HOST.to_owned(), baseline)
+    };
+    let configured_port = config.as_ref().and_then(|cfg| cfg.port);
+    let host_key_alias = config
+        .as_ref()
+        .and_then(|cfg| cfg.host_key_alias.clone())
+        .or_else(|| {
+            // Match the entry OpenSSH saved on the Tailscale route, including
+            // the bracketed address for a nonstandard port.
+            let ip = tailscale_ip?;
+            Some(match port.or(configured_port).unwrap_or(22) {
+                22 => ip.to_string(),
+                p => format!("[{ip}]:{p}"),
+            })
+        });
+    (
+        SshIdentity {
+            ssh_host,
+            host_key_alias,
+            configured_port,
+        },
+        config,
+    )
+}
+
+async fn query_ssh_config(host: Option<&str>) -> Option<ResolvedSshConfig> {
+    let host = host?;
+    let mut cmd = Command::new("ssh");
+    cmd.arg("-G")
+        .arg("--")
+        .arg(host)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_ssh_config(&String::from_utf8_lossy(&out.stdout)))
+}
+
+async fn resolve_ssh_config(
+    name: &str,
+    tailscale_ip: Option<IpAddr>,
+    port: Option<u16>,
+) -> (SshIdentity, Option<ResolvedSshConfig>) {
+    let address = tailscale_ip.map(|ip| ip.to_string());
+    let named = config_host(name) && address.as_deref() != Some(name);
+    let (baseline, by_name, by_ip) = tokio::join!(
+        query_ssh_config(Some(DEFAULT_CONFIG_HOST)),
+        query_ssh_config(named.then_some(name)),
+        query_ssh_config(address.as_deref()),
+    );
+    select_ssh_identity(name, tailscale_ip, port, baseline, by_name, by_ip)
+}
+
+pub(super) async fn resolve_ssh_identity(
+    name: &str,
+    tailscale_ip: Option<IpAddr>,
+    port: Option<u16>,
+) -> SshIdentity {
+    resolve_ssh_config(name, tailscale_ip, port).await.0
+}
+
+/// An explicit Tailscale request never falls back to a saved LAN pairing.
+pub(super) async fn resolve_device_meta(
+    device: &str,
+    via: Route,
+) -> Result<(String, String, Option<IpAddr>)> {
+    let result = tailnet::status().await.and_then(|status| {
+        let (ip, node) = find(&status, device)?;
+        Ok((node.short_name().to_owned(), node.os.clone(), Some(ip)))
+    });
+    if result.is_err()
+        && via != Route::Tailscale
+        && let Some(saved) = lan::saved::find_host(device)
+    {
+        return Ok((saved.name, saved.os, saved.tailscale));
+    }
+    result
 }
 
 impl Remote {
@@ -339,31 +499,14 @@ impl Remote {
             check_user(user)?;
         }
 
-        let lookup_saved = || lan::saved::find_host(device);
-        let (name, os, tailscale_ip) = match tailnet::status().await {
-            Ok(status) => match find(&status, device) {
-                Ok((ip, node)) => (node.short_name().to_owned(), node.os.clone(), Some(ip)),
-                Err(err) if via == Route::Tailscale => return Err(err),
-                Err(err) => {
-                    if let Some(saved) = lookup_saved() {
-                        (saved.name.clone(), saved.os.clone(), saved.tailscale)
-                    } else {
-                        return Err(err);
-                    }
-                }
-            },
-            Err(err) if via == Route::Tailscale => return Err(err),
-            Err(err) => {
-                if let Some(saved) = lookup_saved() {
-                    (saved.name.clone(), saved.os.clone(), saved.tailscale)
-                } else {
-                    return Err(err);
-                }
-            }
-        };
-
-        let (ip, host_key_alias) =
+        let (name, os, tailscale_ip) = resolve_device_meta(device, via).await?;
+        let (identity, _config) = resolve_ssh_config(&name, tailscale_ip, port).await;
+        let port = port.or(identity.configured_port);
+        let (ip, lan_alias) =
             resolve_ssh_address(&name, device, tailscale_ip, port.unwrap_or(22), via).await?;
+        let host_key_alias = identity
+            .host_key_alias
+            .or_else(|| lan_alias.map(|alias| alias.to_string()));
 
         let user = match user {
             Some(user) => Some(user),
@@ -381,7 +524,10 @@ impl Remote {
         Ok(Self {
             name,
             ip,
+            ssh_host: identity.ssh_host,
             host_key_alias,
+            #[cfg(unix)]
+            mux_config: _config,
             user,
             port,
             command,
@@ -454,6 +600,24 @@ impl Remote {
     #[cfg(not(unix))]
     async fn maybe_enable_mux(&mut self) {}
 
+    /// A reused master bypasses authentication. Keep different host aliases,
+    /// configured logins, ports and keys separate even at the same LAN IP.
+    #[cfg(unix)]
+    fn mux_key(&self) -> Option<u64> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        (
+            self.ip,
+            &self.ssh_host,
+            &self.host_key_alias,
+            &self.user,
+            self.port,
+            self.mux_config.as_ref()?,
+        )
+            .hash(&mut hash);
+        Some(hash.finish())
+    }
+
     /// Reuses a short-lived background OpenSSH ControlMaster socket on Unix so
     /// bursts of `cl run` calls avoid repeating full TCP+SSH handshakes.
     /// Spawns the master with null stdio so piped `capture()` calls never hang.
@@ -462,7 +626,7 @@ impl Remote {
         if std::env::var_os("CL_NO_SSH_MUX").is_some() {
             return;
         }
-        let Some(sock) = mux_socket_path(self.user.as_deref(), self.ip, self.port) else {
+        let Some(sock) = self.mux_key().and_then(mux_socket_path) else {
             return;
         };
         if sock.exists() && self.check_mux(&sock).await {
@@ -495,7 +659,7 @@ impl Remote {
             ])
             .arg(format!("-oControlPath={}", sock.display()))
             .arg(format!("-oHostName={}", self.ip));
-        if let Some(alias) = self.host_key_alias {
+        if let Some(alias) = &self.host_key_alias {
             master.arg(format!("-oHostKeyAlias={alias}"));
         }
         if let Some(user) = &self.user {
@@ -506,7 +670,7 @@ impl Remote {
         }
         master
             .arg("--")
-            .arg(self.ip.to_string())
+            .arg(&self.ssh_host)
             .env("SSH_ASKPASS_REQUIRE", "never")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -525,7 +689,7 @@ impl Remote {
             .args(["-O", "check"])
             .arg(format!("-oControlPath={}", sock.display()))
             .arg("--")
-            .arg(self.ip.to_string())
+            .arg(&self.ssh_host)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -565,7 +729,7 @@ impl Remote {
         #[cfg(not(unix))]
         ssh.arg("-oControlPath=none");
         ssh.args(options).arg(format!("-oHostName={}", self.ip));
-        if let Some(alias) = self.host_key_alias {
+        if let Some(alias) = &self.host_key_alias {
             ssh.arg(format!("-oHostKeyAlias={alias}"));
         }
         if let Some(user) = &self.user {
@@ -575,7 +739,7 @@ impl Remote {
             ssh.arg("-p").arg(port.to_string());
         }
         // Pass the command as a single argument. SSH hands it to the remote shell.
-        ssh.arg("--").arg(self.ip.to_string()).arg(&self.command);
+        ssh.arg("--").arg(&self.ssh_host).arg(&self.command);
         ssh
     }
 
@@ -815,7 +979,7 @@ pub(super) fn mkdir_command(os: &str, remote_dir: &str) -> Result<String> {
 }
 
 /// Windows account names can hold spaces, and domain ones a backslash.
-fn check_user(user: &str) -> Result<()> {
+pub(super) fn check_user(user: &str) -> Result<()> {
     ensure!(
         !user.trim().is_empty()
             && !user.starts_with('-')
@@ -1049,19 +1213,13 @@ async fn probe_best_reachable(routes: &[lan::RankedRoute], port: u16) -> Option<
 }
 
 #[cfg(unix)]
-fn mux_socket_path(user: Option<&str>, ip: IpAddr, port: Option<u16>) -> Option<PathBuf> {
+fn mux_socket_path(hash: u64) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let dir = settings::data_dir().ok()?.join("ssh-mux");
     if std::fs::create_dir_all(&dir).is_err() {
         return None;
     }
     let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    let key = format!("{}@{}:{}", user.unwrap_or(""), ip, port.unwrap_or(22));
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in key.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
     Some(dir.join(format!("cl-{hash:016x}")))
 }
 
@@ -1162,7 +1320,9 @@ mod tests {
         let remote = Remote {
             name: "pc".into(),
             ip: "100.64.0.2".parse().unwrap(),
+            ssh_host: "pc".into(),
             host_key_alias: None,
+            mux_config: None,
             user: Some("sam".into()),
             port: None,
             command: "ls".into(),
@@ -1189,7 +1349,10 @@ mod tests {
         let remote = Remote {
             name: "room-pc".into(),
             ip: "10.77.0.2".parse().unwrap(),
-            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            ssh_host: "room-pc".into(),
+            host_key_alias: Some("100.84.147.92".into()),
+            #[cfg(unix)]
+            mux_config: Some(ResolvedSshConfig::default()),
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
@@ -1206,6 +1369,62 @@ mod tests {
             .collect();
         assert!(args.contains(&"-oHostName=10.77.0.2".to_owned()));
         assert!(args.contains(&"-oHostKeyAlias=100.84.147.92".to_owned()));
+        assert!(args.contains(&"-oStrictHostKeyChecking=yes".to_owned()));
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&args[sep + 1..], ["room-pc", "echo hi"]);
+    }
+
+    #[test]
+    fn ssh_config_precedence_keeps_the_right_host_and_port_over_lan() {
+        let baseline =
+            parse_ssh_config("user desk user\nport 22\nidentityfile ~/.ssh/id_ed25519\n");
+        assert_eq!(baseline.user.as_deref(), Some("desk user"));
+        let by_name = parse_ssh_config("user desk user\nport 22\nidentityfile ~/.ssh/home_key\n");
+        let by_ip = parse_ssh_config("user work\nport 2222\nhostkeyalias work-host\n");
+        let ts = Some("100.64.0.2".parse().unwrap());
+        let choose = |name, config| {
+            select_ssh_identity(
+                name,
+                ts,
+                None,
+                Some(baseline.clone()),
+                Some(config),
+                Some(by_ip.clone()),
+            )
+            .0
+        };
+        let id = choose("desk", by_name.clone());
+        assert_eq!(id.ssh_host, "desk");
+        assert_eq!(id.host_key_alias.as_deref(), Some("100.64.0.2"));
+        let ip = choose("desk", baseline.clone());
+        assert_eq!(ip.ssh_host, "100.64.0.2");
+        assert_eq!(ip.host_key_alias.as_deref(), Some("work-host"));
+        assert_eq!(ip.configured_port, Some(2222));
+        for label in ["user@desk", "ssh://desk", "-desk", "display name"] {
+            assert_eq!(choose(label, by_name.clone()), ip);
+        }
+    }
+
+    #[test]
+    fn host_key_alias_tracks_the_chosen_port_without_overriding_a_custom_alias() {
+        let ip = Some("100.64.0.2".parse().unwrap());
+        let choose = |port, config| {
+            select_ssh_identity(
+                "desk",
+                ip,
+                port,
+                Some(ResolvedSshConfig::default()),
+                Some(parse_ssh_config(config)),
+                None,
+            )
+            .0
+            .host_key_alias
+            .unwrap()
+        };
+        assert_eq!(choose(None, "port 2222"), "[100.64.0.2]:2222");
+        assert_eq!(choose(Some(22), "port 2222"), "100.64.0.2");
+        assert_eq!(choose(Some(2200), "port 2222"), "[100.64.0.2]:2200");
+        assert_eq!(choose(Some(2200), "hostkeyalias my-pc"), "my-pc");
     }
 
     #[cfg(unix)]
@@ -1214,7 +1433,9 @@ mod tests {
         let mut remote = Remote {
             name: "room-pc".into(),
             ip: "10.77.0.2".parse().unwrap(),
-            host_key_alias: Some("100.84.147.92".parse().unwrap()),
+            ssh_host: "room-pc".into(),
+            host_key_alias: Some("100.84.147.92".into()),
+            mux_config: Some(ResolvedSshConfig::default()),
             user: Some("sam".into()),
             port: None,
             command: "echo hi".into(),
@@ -1222,6 +1443,16 @@ mod tests {
             powershell: false,
             mux_socket: Some(PathBuf::from("/tmp/cl-test-mux")),
         };
+        let key = remote.mux_key().unwrap();
+        remote
+            .mux_config
+            .as_mut()
+            .unwrap()
+            .identity_files
+            .push("~/.ssh/work".into());
+        assert_ne!(remote.mux_key(), Some(key));
+        remote.mux_config = None;
+        assert_eq!(remote.mux_key(), None);
         assert!(remote.using_mux());
         let mux_args: Vec<String> = remote
             .ssh(BATCH)

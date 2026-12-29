@@ -11,6 +11,7 @@ mod cli;
 mod launch;
 mod log;
 mod powershell;
+pub mod recover;
 pub mod ssh;
 
 use std::collections::HashMap;
@@ -59,6 +60,7 @@ and GUI launch/desktop (`launch_app`, `start_session`, `list_monitors`). \
 For heavy compute pool jobs (renders, bakes, Unreal, encodes, builds, test runs, sweeps), use the \
 standalone Render Link app (`render-link`). \
 Call `list_devices` for tailnet devices and hosting status. \
+Use `recover_device` to diagnose an overloaded computer. Pause its update build only when asked. \
 For PowerShell on Windows pass `shell: \"powershell\"` and the bare script to `run_command`, never \
 `powershell -Command \"...\"`. For a script file on this computer pass `script_file`. Python on Windows is \
 `py -3`; `python` there is usually only the Microsoft Store shortcut. \
@@ -738,6 +740,57 @@ fn tools() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
         {
+            "name": "recover_device",
+            "title": "Reach and recover a device over LAN or Tailscale",
+            "description": "Diagnose an overloaded computer over SSH, trying one route at a time. \
+                Diagnose is read-only and reports reachability, memory, load and processes. Set \
+                background or a timeout over 60 seconds to get a job_id for status. Only when \
+                explicitly asked, use relieve to pause Computer Link's own update build with \
+                automatic resume, or resume to continue it early.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["diagnose", "status", "relieve", "resume"],
+                        "default": "diagnose",
+                    },
+                    "device": device_schema(),
+                    "job_id": {
+                        "type": "string",
+                        "description": "Job ID returned by a background diagnose call (for action `status`).",
+                    },
+                    "user": { "type": "string", "description": "Optional SSH login override." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "banner_timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": recover::MAX_BANNER_TIMEOUT_SECS,
+                        "default": recover::DEFAULT_BANNER_TIMEOUT_SECS,
+                    },
+                    "total_timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": recover::MAX_TOTAL_TIMEOUT_SECS,
+                        "default": recover::DEFAULT_TOTAL_TIMEOUT_SECS,
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Start a background diagnose job and return its job_id immediately.",
+                    },
+                    "resume_after_seconds": {
+                        "type": "integer",
+                        "minimum": recover::MIN_RESUME_AFTER_SECS,
+                        "maximum": recover::MAX_RESUME_AFTER_SECS,
+                        "default": recover::DEFAULT_RESUME_AFTER_SECS,
+                        "description": "Seconds before a paused update build automatically resumes.",
+                    },
+                },
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true },
+        },
+        {
             "name": "wake_device",
             "title": "Wake a sleeping computer",
             "description": "Send a non-destructive Wake-on-LAN magic packet to wake a sleeping \
@@ -825,6 +878,7 @@ async fn call(params: &Value) -> Result<Value, (i64, String)> {
         "start_session" => with(args, start_session).await,
         "open_launcher" => parse(args).and_then(|NoArgs {}| open_launcher()),
         "list_monitors" => with(args, list_monitors).await,
+        "recover_device" => with(args, recover::run_mcp).await,
         "wake_device" => with(args, wake_device).await,
         "preview_screen" => match preview_screen(args).await {
             Ok(bytes) => {
@@ -1708,6 +1762,32 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_invalid_actions_before_connecting() {
+        let runtime = rt();
+        for (args, message) in [
+            (json!({"action": "status"}), "job_id"),
+            (
+                json!({"action": "relieve", "device": "desk", "resume_after_seconds": 0}),
+                "resume",
+            ),
+            (json!({"action": "resume"}), "device"),
+            (json!({"action": "stop"}), "unknown action"),
+        ] {
+            let answer = runtime
+                .block_on(call(&json!({"name":"recover_device","arguments":args})))
+                .unwrap();
+            assert_eq!(answer["isError"], true);
+            assert!(
+                answer["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(message),
+                "{answer}"
+            );
+        }
+    }
+
+    #[test]
     fn tools_have_object_schemas() {
         let tools = tools();
         let names: Vec<&str> = tools
@@ -1726,6 +1806,7 @@ mod tests {
             "start_session",
             "open_launcher",
             "list_monitors",
+            "recover_device",
             "wake_device",
             "computer_use_start",
             "computer_use_step",

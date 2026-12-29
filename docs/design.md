@@ -87,6 +87,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
 | `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through the optional foreground adapter or Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
+| `src/mcp/recover.rs` | `cl recover` and `recover_device` try SSH routes in sequence, report host load and update builds, and manage recovery jobs and timed pauses. |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1906,8 +1907,18 @@ Windows). When the host was asked but didn't answer (`LaunchError::Unknown`), it
 doesn't fall back, which could start the program twice. Argument structs deny
 unknown fields, so a misspelled `dry_run` is an error.
 
+`cl recover` and `recover_device` try one SSH route at a time. Diagnostics
+omit process arguments from replies and job records. On Linux and macOS,
+a waiter checks the update build's identity before pausing and resuming it.
+On Windows, the updater holds a temporary file for one Cargo invocation.
+A compiler wrapper checks its pause deadline before starting each compiler.
+The file disappears when the updater closes it, including on process exit.
+
 `run_command` resolves a device from the same owned, untagged computers that
-`list_devices` surveys, then invokes OpenSSH with its Tailscale IP. SSH handles
+`list_devices` surveys. The SSH destination selects the device's OpenSSH
+configuration while `HostName` selects the actual LAN or Tailscale address.
+The caller's user and port overrides take precedence. A saved Terminal user
+takes precedence over the OpenSSH user. SSH handles
 host-key verification and user authentication. The command is passed as one
 argument for the remote shell. PowerShell needs help on both ways
 (`mcp/powershell.rs`). `shell: "powershell"` sends the script as

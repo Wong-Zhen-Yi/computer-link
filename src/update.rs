@@ -2444,7 +2444,7 @@ fn prune_stale_update_artifacts(
                 let _ = fs::remove_dir_all(stale);
             }
             if !build_script_hashes.is_empty() {
-                build_script_hashes.sort_by(|a, b| b.0.cmp(&a.0));
+                build_script_hashes.sort_by_key(|entry| std::cmp::Reverse(entry.0));
                 let skip = usize::from(!saw_live_build_script);
                 for (_, stale, _) in build_script_hashes.into_iter().skip(skip) {
                     let _ = fs::remove_dir_all(stale);
@@ -2503,7 +2503,7 @@ fn prune_stale_update_artifacts(
         }
         let crate_name = crate::PROGRAM.replace('-', "_");
         for (prefix, mut dirs) in by_prefix {
-            dirs.sort_by(|a, b| b.0.cmp(&a.0));
+            dirs.sort_by_key(|entry| std::cmp::Reverse(entry.0));
             let max_keep = if prefix == crate_name { 2 } else { 1 };
             let any_fresh_this_build = dirs.iter().any(|(t, _)| *t >= cutoff);
             for (idx, (mtime, path)) in dirs.into_iter().enumerate() {
@@ -2556,6 +2556,8 @@ fn run_cargo_build(
         .stdin(Stdio::null());
     #[cfg(target_os = "macos")]
     augment_macos_build_path(&mut command);
+    #[cfg(windows)]
+    let _pause = crate::update_pause::attach(&mut command, src);
     let (status, artifacts, first_error) = if let Some(deadline) = deadline {
         let timeout = deadline.saturating_duration_since(Instant::now());
         ensure!(!timeout.is_zero(), "update build time limit reached");

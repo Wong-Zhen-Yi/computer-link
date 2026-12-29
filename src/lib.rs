@@ -61,6 +61,8 @@ mod transfer;
 mod tray;
 mod trust;
 mod update;
+#[cfg(windows)]
+mod update_pause;
 #[cfg(any(windows, test))]
 mod usbip;
 
@@ -409,6 +411,26 @@ enum Command {
         )]
         command: Vec<String>,
     },
+    /// Diagnose an overloaded computer or pause and resume its Computer Link update build.
+    Recover {
+        #[command(subcommand)]
+        command: mcp::recover::RecoverCommand,
+    },
+    /// Internal worker for `cl recover diagnose --background`.
+    #[command(hide = true)]
+    RecoverJob {
+        #[arg(long)]
+        job_id: String,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        banner_timeout: u64,
+        #[arg(long)]
+        total_timeout: u64,
+        device: String,
+    },
     /// Stage this executable and the GStreamer plugins used on this machine.
     BundlePlugins { directory: std::path::PathBuf },
     /// Print available local GStreamer codecs as JSON for the launcher GUI, so
@@ -450,6 +472,8 @@ enum Command {
 
 /// Runs the command line.
 pub fn main() {
+    #[cfg(windows)]
+    update_pause::run_if_wrapper();
     #[cfg(windows)]
     keep_std_handles();
     env_logger::Builder::from_env(
@@ -710,6 +734,24 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Mcp { command } => mcp::main(command),
         Command::ComputerUse { action } => computer_use::main(action),
         Command::Devices { port, json } => single_thread_runtime()?.block_on(devices(port, json)),
+        Command::Recover { command } => {
+            single_thread_runtime()?.block_on(mcp::recover::run_cli(command))
+        }
+        Command::RecoverJob {
+            job_id,
+            user,
+            port,
+            banner_timeout,
+            total_timeout,
+            device,
+        } => single_thread_runtime()?.block_on(mcp::recover::run_background_job_file(
+            &job_id,
+            &device,
+            user,
+            port,
+            banner_timeout,
+            total_timeout,
+        )),
         Command::Run {
             user,
             port,

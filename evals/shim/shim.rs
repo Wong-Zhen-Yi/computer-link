@@ -29,6 +29,11 @@ fn log(root: &Path, line: &str) {
 
 fn ssh(root: &Path) -> ! {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // OpenSSH config lookups stay local and do not count as login attempts.
+    if args.first().is_some_and(|arg| arg == "-G") {
+        println!("user sam\nport 22");
+        exit(0);
+    }
     let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let user = args.iter().position(|a| a == "-l").map(|i| args[i + 1].clone());
     let ip = args.get(split + 1).cloned().unwrap_or_default();
