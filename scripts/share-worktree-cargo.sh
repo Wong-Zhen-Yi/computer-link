@@ -21,6 +21,11 @@ if [[ ! -f "$worktree/.git" || "$checkout" -ef "$worktree" ]]; then
     exit 0
 fi
 
+# Reclaim stale artifacts from older deleted/idle worktrees in the shared cache.
+if [[ -f "$worktree/scripts/prune-target.sh" ]]; then
+    bash "$worktree/scripts/prune-target.sh" --target-dir "$checkout/target/t3-worktrees" --quiet || true
+fi
+
 target="$checkout/target/t3-worktrees"
 # Git emits forward-slash paths on Windows. Escape TOML basic-string syntax.
 target=${target//\\/\\\\}

@@ -30,8 +30,14 @@ check() {
 }
 
 check cargo fmt --check
-check cargo clippy --locked --all-targets
+# Clippy only typechecks and lints (no LLVM codegen); disabling incremental
+# avoids ~400 MB of separate clippy incremental caches per worktree.
+check env CARGO_INCREMENTAL=0 cargo clippy --locked --all-targets
 check cargo test --locked --no-fail-fast "$@"
+
+# Reclaim stale worktree, updater, and dependency build caches without
+# disturbing active or recently written artifacts.
+bash scripts/prune-target.sh --quiet || true
 
 if ((${#failed[@]})); then
     printf 'FAILED: %s\n' "${failed[@]}" >&2

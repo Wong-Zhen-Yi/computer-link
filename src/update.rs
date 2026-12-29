@@ -2110,7 +2110,7 @@ fn build(
         wipe_program_artifacts(&target);
     }
     let began = Instant::now();
-    let mut exe = None;
+    let mut built = None;
     for attempt in 0..2 {
         if attempt == 1 {
             let message = "Retrying with a clean Computer Link build cache.";
@@ -2120,9 +2120,10 @@ fn build(
             }
             wipe_program_artifacts(&target);
         }
+        let build_started = SystemTime::now();
         match run_cargo_build(&src, &target, commit, output, deadline) {
-            Ok(path) if binary_reports_commit(&path, commit) => {
-                exe = Some(path);
+            Ok((path, artifacts)) if binary_reports_commit(&path, commit) => {
+                built = Some((path, artifacts, build_started));
                 break;
             }
             // Stale incremental objects can fail to link. Stale build-script
@@ -2132,11 +2133,12 @@ fn build(
             Err(error) => return Err(error),
         }
     }
-    let exe = exe.with_context(|| format!(
+    let (exe, artifacts, build_started) = built.with_context(|| format!(
         "{} built, but the program did not report the expected commit. Delete {} and run `cl update` again",
         short(commit),
         target.display()
     ))?;
+    prune_stale_update_artifacts(&target, &artifacts, build_started);
     println!("       Built in {} s.", began.elapsed().as_secs());
     Ok(exe)
 }
@@ -2216,13 +2218,314 @@ fn is_link_failure(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains("linking with `")
 }
 
+/// Live artifacts reported by Cargo's JSON build stream for one update build.
+#[derive(Default)]
+struct BuildArtifacts {
+    executable: Option<PathBuf>,
+    /// Live `(package_dir, unit_hash)` pairs under `<profile>/build/<pkg>/<hash>/`.
+    live_units: HashMap<String, HashSet<String>>,
+    /// Live 16-hex-char hashes seen in any build/deps path (legacy and new layouts).
+    live_hashes: HashSet<String>,
+    /// True when Cargo recompiled at least one unit of this crate (not fresh).
+    recompiled_program: bool,
+}
+
+impl BuildArtifacts {
+    fn record_message(&mut self, message: &str) {
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(message) else {
+            return;
+        };
+        match msg["reason"].as_str() {
+            Some("compiler-artifact") => {
+                if msg["target"]["name"] == crate::PROGRAM {
+                    if msg["target"]["kind"]
+                        .as_array()
+                        .is_some_and(|kinds| kinds.iter().any(|k| k == "bin"))
+                        && let Some(exe) = msg["executable"].as_str()
+                    {
+                        self.executable = Some(PathBuf::from(exe));
+                    }
+                    if msg["fresh"].as_bool() == Some(false) {
+                        self.recompiled_program = true;
+                    }
+                }
+                if let Some(files) = msg["filenames"].as_array() {
+                    for file in files.iter().filter_map(|v| v.as_str()) {
+                        self.record_path(Path::new(file));
+                    }
+                }
+                if let Some(exe) = msg["executable"].as_str() {
+                    self.record_path(Path::new(exe));
+                }
+            }
+            Some("build-script-executed") => {
+                if let Some(out_dir) = msg["out_dir"].as_str() {
+                    self.record_path(Path::new(out_dir));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn record_path(&mut self, path: &Path) {
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+            .collect();
+        for (i, part) in parts.iter().enumerate() {
+            if part != UPDATE_PROFILE {
+                continue;
+            }
+            match parts.get(i + 1).map(String::as_str) {
+                Some("build") => {
+                    if let (Some(pkg), Some(hash)) = (parts.get(i + 2), parts.get(i + 3))
+                        && is_unit_hash(hash)
+                    {
+                        self.live_units
+                            .entry(pkg.clone())
+                            .or_default()
+                            .insert(hash.clone());
+                        self.live_hashes.insert(hash.clone());
+                    } else if let Some(legacy) = parts.get(i + 2)
+                        && let Some(hash) = trailing_unit_hash(legacy)
+                    {
+                        self.live_hashes.insert(hash.to_owned());
+                    }
+                }
+                Some("deps") => {
+                    if let Some(file) = parts.get(i + 2)
+                        && let Some(hash) = trailing_unit_hash(file)
+                    {
+                        self.live_hashes.insert(hash.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn is_unit_hash(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Extracts a 16-hex-char Cargo metadata hash from a legacy artifact name such as
+/// `libgstreamer-1f92cfc38d412881.rlib` or `ring-227512ee8fa2b616`.
+fn trailing_unit_hash(name: &str) -> Option<&str> {
+    let stem = name.split('.').next()?;
+    let (_, hash) = stem.rsplit_once('-')?;
+    is_unit_hash(hash).then_some(hash)
+}
+
+/// Newest modification time of `path` or any immediate child (including
+/// `fingerprint/invoked.timestamp` when present), used so files written by the
+/// current build are never pruned.
+fn recent_mtime(path: &Path) -> Option<SystemTime> {
+    let mut newest = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    if let Ok(invoked) =
+        fs::metadata(path.join("fingerprint").join("invoked.timestamp")).and_then(|m| m.modified())
+    {
+        newest = Some(newest.map_or(invoked, |cur| cur.max(invoked)));
+    }
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
+                newest = Some(newest.map_or(modified, |cur| cur.max(modified)));
+            }
+        }
+    }
+    newest
+}
+
+/// Removes stale historical unit hashes, obsolete dependency crates, obsolete
+/// profile directories, and old incremental caches left behind in
+/// `target/update/build/` after previous `Cargo.lock` or `rustc` updates.
+/// Keeps all live dependencies and the current incremental cache warm so the
+/// next one-commit update stays fast without unbounded SSD growth.
+fn prune_stale_update_artifacts(
+    target: &Path,
+    artifacts: &BuildArtifacts,
+    build_started: SystemTime,
+) {
+    let cutoff = build_started
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    // 1. Remove obsolete profile directories (e.g. an old `release/` profile).
+    if let Ok(entries) = fs::read_dir(target) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if path.is_dir() && name != UPDATE_PROFILE && !name.starts_with('.') {
+                let _ = fs::remove_dir_all(&path);
+            }
+        }
+    }
+
+    let release = target.join(UPDATE_PROFILE);
+    if !release.is_dir() {
+        return;
+    }
+
+    // 2. Prune Cargo's per-package build-dir layout (`build/<pkg>/<hash>`) and
+    //    legacy build-script directories (`build/<pkg>-<hash>`).
+    if (!artifacts.live_units.is_empty() || !artifacts.live_hashes.is_empty())
+        && let Ok(entries) = fs::read_dir(release.join("build"))
+    {
+        for entry in entries.flatten() {
+            let pkg_path = entry.path();
+            if !pkg_path.is_dir() {
+                continue;
+            }
+            let pkg_name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(hash) = trailing_unit_hash(&pkg_name) {
+                if !artifacts.live_hashes.is_empty()
+                    && !artifacts.live_hashes.contains(hash)
+                    && recent_mtime(&pkg_path).is_none_or(|t| t < cutoff)
+                {
+                    let _ = fs::remove_dir_all(&pkg_path);
+                }
+                continue;
+            }
+            if artifacts.live_units.is_empty() {
+                continue;
+            }
+            let Some(live_for_pkg) = artifacts.live_units.get(&pkg_name) else {
+                // Package is no longer in the build graph at all.
+                let touched_now = fs::read_dir(&pkg_path).ok().is_some_and(|subs| {
+                    subs.flatten()
+                        .any(|s| recent_mtime(&s.path()).is_some_and(|t| t >= cutoff))
+                });
+                if !touched_now {
+                    let _ = fs::remove_dir_all(&pkg_path);
+                }
+                continue;
+            };
+            // Keep the newest build-script binary hash if Cargo's JSON stream
+            // omitted a fresh custom-build unit for this package.
+            let mut build_script_hashes: Vec<(SystemTime, PathBuf, String)> = Vec::new();
+            let mut other_stale: Vec<PathBuf> = Vec::new();
+            let mut saw_live_build_script = false;
+            if let Ok(subs) = fs::read_dir(&pkg_path) {
+                for sub in subs.flatten() {
+                    let hash_path = sub.path();
+                    if !hash_path.is_dir() {
+                        continue;
+                    }
+                    let hash = sub.file_name().to_string_lossy().into_owned();
+                    if !is_unit_hash(&hash) {
+                        continue;
+                    }
+                    let is_build_script = fs::read_dir(hash_path.join("fingerprint"))
+                        .ok()
+                        .is_some_and(|fps| {
+                            fps.flatten().any(|f| {
+                                let n = f.file_name().to_string_lossy().into_owned();
+                                n.starts_with("build-script-") && n.ends_with(".json")
+                            })
+                        });
+                    if live_for_pkg.contains(&hash) {
+                        if is_build_script {
+                            saw_live_build_script = true;
+                        }
+                        continue;
+                    }
+                    let mtime = recent_mtime(&hash_path).unwrap_or(SystemTime::UNIX_EPOCH);
+                    if mtime >= cutoff {
+                        continue;
+                    }
+                    if is_build_script {
+                        build_script_hashes.push((mtime, hash_path, hash));
+                    } else {
+                        other_stale.push(hash_path);
+                    }
+                }
+            }
+            for stale in other_stale {
+                let _ = fs::remove_dir_all(stale);
+            }
+            if !build_script_hashes.is_empty() {
+                build_script_hashes.sort_by(|a, b| b.0.cmp(&a.0));
+                let skip = usize::from(!saw_live_build_script);
+                for (_, stale, _) in build_script_hashes.into_iter().skip(skip) {
+                    let _ = fs::remove_dir_all(stale);
+                }
+            }
+        }
+    }
+
+    // 3. Prune legacy `deps/` and `.fingerprint/` entries whose unit hash is no
+    //    longer part of the build.
+    if !artifacts.live_hashes.is_empty() {
+        for dir in ["deps", ".fingerprint"] {
+            let Ok(entries) = fs::read_dir(release.join(dir)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(hash) = trailing_unit_hash(&name) else {
+                    continue;
+                };
+                if artifacts.live_hashes.contains(hash) {
+                    continue;
+                }
+                let path = entry.path();
+                if recent_mtime(&path).is_some_and(|t| t >= cutoff) {
+                    continue;
+                }
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    // 4. Prune stale `incremental/<crate>-<hash>` directories. Keep at most
+    //    two newest per crate prefix (e.g. lib + bin for `computer_link`), and
+    //    when this crate was recompiled, drop any older than `cutoff`.
+    if let Ok(entries) = fs::read_dir(release.join("incremental")) {
+        let mut by_prefix: HashMap<String, Vec<(SystemTime, PathBuf)>> = HashMap::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((prefix, _)) = name.rsplit_once('-') else {
+                continue;
+            };
+            let mtime = recent_mtime(&path).unwrap_or(SystemTime::UNIX_EPOCH);
+            by_prefix
+                .entry(prefix.to_owned())
+                .or_default()
+                .push((mtime, path));
+        }
+        let crate_name = crate::PROGRAM.replace('-', "_");
+        for (prefix, mut dirs) in by_prefix {
+            dirs.sort_by(|a, b| b.0.cmp(&a.0));
+            let max_keep = if prefix == crate_name { 2 } else { 1 };
+            let any_fresh_this_build = dirs.iter().any(|(t, _)| *t >= cutoff);
+            for (idx, (mtime, path)) in dirs.into_iter().enumerate() {
+                let stale_after_recompile =
+                    artifacts.recompiled_program && any_fresh_this_build && mtime < cutoff;
+                if idx >= max_keep || stale_after_recompile {
+                    let _ = fs::remove_dir_all(path);
+                }
+            }
+        }
+    }
+}
+
 fn run_cargo_build(
     src: &Path,
     target: &Path,
     commit: &str,
     output: &Output,
     deadline: Option<Instant>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, BuildArtifacts)> {
     let cargo = cargo().context("cargo is not installed. Install Rust from https://rustup.rs")?;
     let mut command = Command::new(cargo);
     // The launcher builds in the background, perhaps while this computer
@@ -2255,14 +2558,14 @@ fn run_cargo_build(
         .stdin(Stdio::null());
     #[cfg(target_os = "macos")]
     augment_macos_build_path(&mut command);
-    let (status, exe, first_error) = if let Some(deadline) = deadline {
+    let (status, artifacts, first_error) = if let Some(deadline) = deadline {
         let timeout = deadline.saturating_duration_since(Instant::now());
         ensure!(!timeout.is_zero(), "update build time limit reached");
         let (status, stdout, stderr) =
             capture_timed(&mut command, timeout).context("waiting for cargo")?;
         (
             status,
-            cargo_artifact(stdout)?,
+            cargo_build_artifacts(stdout)?,
             cargo_errors(stderr, output),
         )
     } else {
@@ -2272,15 +2575,18 @@ fn run_cargo_build(
             .spawn()
             .context("could not start cargo")?;
         let stdout = child.stdout.take().context("missing cargo output")?;
-        let (exe, first_error) = std::thread::scope(|scope| {
+        let (artifacts, first_error) = std::thread::scope(|scope| {
             let reader = child
                 .stderr
                 .take()
                 .map(|stderr| scope.spawn(|| cargo_errors(BufReader::new(stderr), output)));
-            let exe = cargo_artifact(BufReader::new(stdout));
-            (exe, reader.and_then(|reader| reader.join().ok().flatten()))
+            let artifacts = cargo_build_artifacts(BufReader::new(stdout));
+            (
+                artifacts,
+                reader.and_then(|reader| reader.join().ok().flatten()),
+            )
         });
-        (child.wait()?, exe?, first_error)
+        (child.wait()?, artifacts?, first_error)
     };
     if !status.success() {
         match first_error {
@@ -2291,7 +2597,11 @@ fn run_cargo_build(
             ),
         }
     }
-    exe.context("cargo did not report the built program")
+    let exe = artifacts
+        .executable
+        .clone()
+        .context("cargo did not report the built program")?;
+    Ok((exe, artifacts))
 }
 
 /// Whether `exe --version` names `commit` (full or short form).
@@ -2316,14 +2626,12 @@ fn version_mentions_commit(version: &str, commit: &str) -> bool {
         .is_some_and(|(_, reported)| reported == commit || reported == short(commit))
 }
 
-fn cargo_artifact(stdout: impl BufRead) -> io::Result<Option<PathBuf>> {
-    let mut exe = None;
+fn cargo_build_artifacts(stdout: impl BufRead) -> io::Result<BuildArtifacts> {
+    let mut artifacts = BuildArtifacts::default();
     for message in stdout.lines() {
-        if let Some(path) = artifact(&message?) {
-            exe = Some(path);
-        }
+        artifacts.record_message(&message?);
     }
-    Ok(exe)
+    Ok(artifacts)
 }
 
 fn cargo_errors(stderr: impl BufRead, output: &Output) -> Option<String> {
@@ -2548,12 +2856,11 @@ fn mark_update_commit(src: &Path, commit: &str) -> Result<()> {
 }
 
 /// The program path in a cargo `compiler-artifact` message for [`crate::PROGRAM`].
+#[cfg(test)]
 fn artifact(message: &str) -> Option<PathBuf> {
-    let msg: serde_json::Value = serde_json::from_str(message).ok()?;
-    let is_program = msg["reason"] == "compiler-artifact"
-        && msg["target"]["name"] == crate::PROGRAM
-        && msg["target"]["kind"].as_array()?.iter().any(|k| k == "bin");
-    is_program.then(|| msg["executable"].as_str().map(PathBuf::from))?
+    let mut artifacts = BuildArtifacts::default();
+    artifacts.record_message(message);
+    artifacts.executable
 }
 
 fn cargo() -> Option<PathBuf> {
@@ -3003,6 +3310,133 @@ mod tests {
             None
         );
         assert_eq!(artifact("not json"), None);
+    }
+
+    #[test]
+    fn pruning_update_cache_removes_stale_hashes_and_keeps_live_build() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path();
+        let release = target.join(UPDATE_PROFILE);
+        let old_time = SystemTime::now() - Duration::from_secs(3600);
+        let build_started = SystemTime::now() + Duration::from_secs(10);
+
+        let create_old_file = |rel: &str| -> Result<PathBuf> {
+            let path = target.join(rel);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = File::create(&path)?;
+            file.set_modified(old_time)?;
+            Ok(path)
+        };
+
+        // Obsolete profile directory and tag file.
+        create_old_file("release/computer-link")?;
+        create_old_file("CACHEDIR.TAG")?;
+
+        // New build-dir layout: live + stale hashes, plus a removed crate.
+        let live_gst = create_old_file(
+            "release-update/build/gstreamer/1f92cfc38d412881/out/libgstreamer-1f92cfc38d412881.rlib",
+        )?;
+        create_old_file(
+            "release-update/build/gstreamer/4af0320105a41114/out/libgstreamer-4af0320105a41114.rlib",
+        )?;
+        create_old_file("release-update/build/removed-crate/aaaaaaaaaaaaaaaa/out/libremoved.rlib")?;
+        // Build script omitted from JSON: newest should stay, older should be removed.
+        create_old_file(
+            "release-update/build/ring/1111111111111111/fingerprint/build-script-build-script-build.json",
+        )?;
+        create_old_file(
+            "release-update/build/ring/1111111111111111/fingerprint/invoked.timestamp",
+        )?;
+        create_old_file(
+            "release-update/build/ring/2222222222222222/fingerprint/build-script-build-script-build.json",
+        )?;
+        let newer_ts = create_old_file(
+            "release-update/build/ring/2222222222222222/fingerprint/invoked.timestamp",
+        )?;
+        File::options()
+            .write(true)
+            .open(&newer_ts)?
+            .set_modified(build_started - Duration::from_secs(5))?;
+        let live_ring_run = create_old_file("release-update/build/ring/3333333333333333/out/x")?;
+
+        // Legacy layout files.
+        let live_dep = create_old_file("release-update/deps/libfoo-1234567890abcdef.rlib")?;
+        create_old_file("release-update/deps/libfoo-fedcba0987654321.rlib")?;
+        create_old_file("release-update/deps/unhashed.txt")?;
+        create_old_file("release-update/.fingerprint/foo-1234567890abcdef/lib-foo")?;
+        create_old_file("release-update/.fingerprint/foo-fedcba0987654321/lib-foo")?;
+        create_old_file("release-update/build/bar-1234567890abcdef/out/x")?;
+        create_old_file("release-update/build/bar-fedcba0987654321/out/x")?;
+
+        // Incremental caches: 1 fresh + 2 stale for computer_link.
+        create_old_file("release-update/incremental/computer_link-old1/s-1/dep-graph.bin")?;
+        create_old_file("release-update/incremental/computer_link-old2/s-2/dep-graph.bin")?;
+        let live_inc =
+            target.join("release-update/incremental/computer_link-new1/s-3/dep-graph.bin");
+        fs::create_dir_all(live_inc.parent().unwrap())?;
+        let live_inc_file = File::create(&live_inc)?;
+        live_inc_file.set_modified(build_started + Duration::from_secs(1))?;
+        let live_inc_lock = target.join("release-update/incremental/computer_link-new1/s-3.lock");
+        File::create(&live_inc_lock)?.set_modified(build_started + Duration::from_secs(1))?;
+
+        let mut artifacts = BuildArtifacts::default();
+        let json = format!(
+            concat!(
+                "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"lib\"],\"name\":\"gstreamer\"}},\"filenames\":[{}],\"fresh\":true}}\n",
+                "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"lib\"],\"name\":\"foo\"}},\"filenames\":[{}],\"fresh\":true}}\n",
+                "{{\"reason\":\"build-script-executed\",\"out_dir\":{}}}\n",
+                "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"bin\"],\"name\":\"computer-link\"}},\"executable\":{},\"filenames\":[],\"fresh\":false}}\n",
+            ),
+            serde_json::to_string(&live_gst.to_string_lossy())?,
+            serde_json::to_string(&live_dep.to_string_lossy())?,
+            serde_json::to_string(&live_ring_run.parent().unwrap().to_string_lossy())?,
+            serde_json::to_string(&release.join("computer-link").to_string_lossy())?,
+        );
+        for line in json.lines() {
+            artifacts.record_message(line);
+        }
+
+        prune_stale_update_artifacts(target, &artifacts, build_started);
+
+        assert!(!target.join("release").exists());
+        assert!(target.join("CACHEDIR.TAG").exists());
+        assert!(live_gst.exists());
+        assert!(!release.join("build/gstreamer/4af0320105a41114").exists());
+        assert!(!release.join("build/removed-crate").exists());
+        assert!(!release.join("build/ring/1111111111111111").exists());
+        assert!(release.join("build/ring/2222222222222222").exists());
+        assert!(release.join("build/ring/3333333333333333").exists());
+        assert!(live_dep.exists());
+        assert!(!release.join("deps/libfoo-fedcba0987654321.rlib").exists());
+        assert!(release.join("deps/unhashed.txt").exists());
+        assert!(release.join(".fingerprint/foo-1234567890abcdef").exists());
+        assert!(!release.join(".fingerprint/foo-fedcba0987654321").exists());
+        assert!(release.join("build/bar-1234567890abcdef").exists());
+        assert!(!release.join("build/bar-fedcba0987654321").exists());
+        assert!(live_inc.exists());
+        assert!(!release.join("incremental/computer_link-old1").exists());
+        assert!(!release.join("incremental/computer_link-old2").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_update_cache_does_nothing_when_json_reported_no_units() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let release = dir.path().join(UPDATE_PROFILE);
+        let kept = release.join("build/gstreamer/1f92cfc38d412881/out/lib.rlib");
+        fs::create_dir_all(kept.parent().unwrap())?;
+        fs::write(&kept, b"x")?;
+
+        prune_stale_update_artifacts(
+            dir.path(),
+            &BuildArtifacts::default(),
+            SystemTime::now() + Duration::from_secs(60),
+        );
+
+        assert!(kept.exists());
+        Ok(())
     }
 
     #[cfg(unix)]

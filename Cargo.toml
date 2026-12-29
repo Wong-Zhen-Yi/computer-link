@@ -85,17 +85,23 @@ png = "0.18.1"
 tray-icon = { version = "0.27.0", default-features = false }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_Media", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_XboxController", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
-# Backtraces keep file names and line numbers. Full debug info, the default,
-# makes the compiler use far more memory and the target folder far larger. For a
-# debugger that shows variables, set CARGO_PROFILE_DEV_DEBUG=full.
+# Backtraces keep file names and line numbers for this crate. Full debug info
+# and dependency debug tables bloat target/ by gigabytes and slow down linking.
+# For a debugger that shows variables, set CARGO_PROFILE_DEV_DEBUG=full.
 [profile.dev]
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 debug = 1
 # Incremental so a small edit doesn't recompile the whole crate. The updater's
 # profile below already builds installed copies this way.
 incremental = true
+
+[profile.release.package."*"]
+debug = false
 
 # Updater builds. Incremental so a one-commit update does not recompile the
 # whole crate. No debug info, unlike a manual `cargo build --release`.

@@ -1271,7 +1271,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    directory is also never locked by a running Computer Link, which matters on
    Windows. A worktree already at the commit is left as it is, so an
    unchanged commit costs only cargo's freshness check.
-   `release` is incremental, so a small edit doesn't recompile the whole crate. `release-update` inherits it and sets `debug = false`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch.
+   `release` is incremental, so a small edit doesn't recompile the whole crate. `release-update` inherits it and sets `debug = false`. Both `dev` and `release` set `debug = false` for third-party dependencies so line tables stay on `computer-link` without bloating `target/`. The installed program's path comes from cargo's JSON `executable` field, under `target/update/build/release-update`. The first build there compiles dependencies from scratch. After each successful update build, the updater prunes stale unit hashes, removed crates, obsolete profile directories, and old incremental caches in `target/update/build` using the live artifacts reported in cargo's JSON output so the update cache stays bounded across `Cargo.lock` and `rustc` upgrades.
    Before starting any automatic or background update build (background host
    self-update, remote `Request::Update`, automatic launcher build, or plain
    `cl`), the updater checks host headroom and competing work:

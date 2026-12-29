@@ -15,7 +15,8 @@ Install Rust and the GStreamer development packages listed in the README’s Bui
 - `cargo build --release` builds the executable at `target/release/computer-link`.
 - `./target/release/computer-link config --check` reports dependency, encoder, and network diagnostics.
 - `cargo fmt --check` checks formatting. Run `cargo fmt` to apply fixes.
-- `bash scripts/check.sh [TEST FILTER]` runs formatting, clippy and the tests, one after another, with the dev profile. Run it before a commit.
+- `bash scripts/check.sh [TEST FILTER]` runs formatting, clippy (with `CARGO_INCREMENTAL=0` so lints do not leave separate incremental caches), and the tests, one after another, with the dev profile, then prunes stale worktree and dependency build artifacts via `scripts/prune-target.sh`. Run it before a commit.
+- `bash scripts/prune-target.sh [--now]` removes stale worktree, updater, and dependency build hashes and old incremental caches without forcing a clean dependency rebuild.
 - `cargo test --lib MODULE` checks one module while you work.
 
 Don't add `--release` to `clippy` or `test`. It costs several times the CPU and shares nothing with the dev build. Keep it for a program you will run, install or time. One compiler for this crate uses several GB of memory, so never run cargo commands in parallel.
