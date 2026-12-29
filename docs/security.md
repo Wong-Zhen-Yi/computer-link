@@ -55,6 +55,7 @@ Opening the launcher GUI on a fresh machine does **not** silently install binari
 | **CLI & PATH** | `cl config` installs `~/.local/bin/cl` (Unix) or `cl.cmd` + user `PATH` entry (Windows). Opening the GUI never modifies `PATH` or copies binaries. |
 | **Integrations** | If installed, `cl config` registers the `cl mcp` server for Claude Code / Codex. |
 | **Computer use by agents** | Defaults to **off**. `cl computer-use allow APP` (or `--all`) lets coding agents, on this computer and on your other computers while it hosts, see and operate that app through Freefall. The agent's model provider gets the screenshots. |
+| **Foreground control** | Requires `cl computer-use allow APP --foreground` separately for each app. It moves the real pointer and sends real keystrokes without Freefall’s safety checks. The window crop may contain sensitive fields or overlays. Focus can change during input. Only grant access to agents you trust. |
 | **Automatic updates** | Defaults to **off** (`auto_update: false`) on fresh installs. When enabled in **Settings → Diagnostics & app**, builds from a git clone check GitHub `main`, rebuild locally, and accept update requests from trusted computers. If it is off, check for updates locally in the launcher or run `cl update`. |
 
 ## Sensitive Data & Logs

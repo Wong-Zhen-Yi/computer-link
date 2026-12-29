@@ -47,6 +47,70 @@ fn config(home: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn local_computer_use_session_checks_app_permission_without_a_device() {
+    let home = tempfile::tempdir().unwrap();
+    let output = cli(home.path(), BIN)
+        .args(["computer-use", "session", "gedit"])
+        .output()
+        .unwrap();
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["failed"], true);
+    assert!(
+        answer["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not allowed agents to use gedit"),
+        "{answer}"
+    );
+}
+
+#[test]
+fn background_grants_do_not_allow_real_input_and_deny_revokes_both_modes() {
+    use serde_json::json;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("data/computer-link");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("host.json");
+    fs::write(&path, json!({"computer_use_apps":["*"]}).to_string()).unwrap();
+    let run = |args: &[&str]| {
+        cli(home.path(), BIN)
+            .arg("computer-use")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let denied = run(&["session", "gedit", "--foreground"]);
+    let answer: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert!(
+        answer["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("foreground access to gedit is off")
+    );
+    assert!(
+        !run(&["allow", "--all", "--foreground", "--yes"])
+            .status
+            .success()
+    );
+    fs::write(
+        &path,
+        json!({"computer_use_apps":["gedit","other"],"foreground_apps":["gedit","other"]})
+            .to_string(),
+    )
+    .unwrap();
+    let settings =
+        || serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_success(run(&["deny", "gedit"]));
+    let updated = settings();
+    assert_eq!(updated["computer_use_apps"], json!(["other"]));
+    assert_eq!(updated["foreground_apps"], json!(["other"]));
+    assert_success(run(&["off"]));
+    let updated = settings();
+    assert_eq!(updated["computer_use_apps"], json!([]));
+    assert_eq!(updated["foreground_apps"], json!([]));
+}
+
+#[test]
 fn mcp_answers_over_stdio() {
     use std::io::Write;
     let home = tempfile::tempdir().unwrap();
