@@ -99,7 +99,7 @@ fn register_path() -> Result<PathBuf> {
     Ok(config.join("autostart").join(ENTRY))
 }
 
-/// The per-user copy that startup, the terminal command and Chrome run.
+/// The per-user copy that startup and the terminal command run.
 pub fn binary_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("bin").join(crate::PROGRAM))
 }

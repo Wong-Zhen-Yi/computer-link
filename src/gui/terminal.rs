@@ -79,13 +79,13 @@ impl Target {
     }
 }
 
-enum Backend {
+pub(crate) enum Backend {
     Local(Box<PtyBackend>),
     Remote(RemoteTerminal),
 }
 
 impl Backend {
-    fn try_wait(&mut self) -> Result<Option<u32>, TerminalIoError> {
+    pub(crate) fn try_wait(&mut self) -> Result<Option<u32>, TerminalIoError> {
         match self {
             Self::Local(pty) => pty.try_wait(),
             Self::Remote(remote) => remote.try_wait(),
@@ -674,7 +674,7 @@ pub(super) fn terminal_ip(node: &Node) -> Option<IpAddr> {
         .find(|&ip| is_tailnet_ip(ip))
 }
 
-fn ssh_config(ip: IpAddr, user: Option<&str>) -> PtyConfig {
+pub(crate) fn ssh_config(ip: IpAddr, user: Option<&str>) -> PtyConfig {
     let ip = ip.to_string();
     let mut args: Vec<_> = [
         "-tt",

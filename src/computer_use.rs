@@ -93,6 +93,14 @@ const BRAIN_READY: &str = "computer-link: brain ready";
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Operate an allowed app. Read one JSON array of step lines per turn from stdin.
+    Session {
+        app: String,
+        #[arg(long)]
+        device: Option<String>,
+        #[arg(long,default_value_t=proto::DEFAULT_PORT,value_parser=clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
     /// Show which apps agents may use, and whether Freefall is installed.
     Status,
     /// Let coding agents see and operate an app on this computer.
@@ -119,6 +127,15 @@ pub enum Action {
 
 pub fn main(action: Option<Action>) -> Result<()> {
     match action.unwrap_or(Action::Status) {
+        Action::Session { app, device, port } => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            let result = session(&rt, json!({"app":app,"device":device,"port":port}));
+            rt.block_on(end());
+            result
+        }
         Action::Status => status(&Settings::read()?),
         Action::Allow {
             app,
@@ -146,6 +163,28 @@ pub fn main(action: Option<Action>) -> Result<()> {
             println!("Agents can no longer use any app on this computer.");
             Ok(())
         }
+    }
+}
+
+fn session(rt: &tokio::runtime::Runtime, args: Value) -> Result<()> {
+    use std::io::{BufRead, Write};
+    let mut input = std::io::stdin().lock().lines();
+    let mut answer = rt.block_on(call("computer_use_start", args)).unwrap();
+    loop {
+        println!("{}", serde_json::to_string(&answer)?);
+        std::io::stdout().flush()?;
+        ensure!(!answer.failed, "computer use failed");
+        if answer.over {
+            return Ok(());
+        }
+        let Some(line) = input.next() else {
+            return Ok(());
+        };
+        let lines: Vec<String> =
+            serde_json::from_str(&line?).context("expected an array of command lines")?;
+        answer = rt
+            .block_on(call("computer_use_step", json!({"lines":lines})))
+            .unwrap();
     }
 }
 

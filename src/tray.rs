@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::display_topology::{self, DisplayCommand};
 use crate::hosting::State;
 
-const ICON: &[u8] = include_bytes!("../chrome-extension/icons/32.png");
+const ICON: &[u8] = include_bytes!("../assets/icons/32.png");
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 const NEXT_PRESET_HOTKEY_ID: i32 = 0x4d43; // 'MC'
 /// Virtual-key code for M.

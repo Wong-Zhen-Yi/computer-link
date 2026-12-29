@@ -6,12 +6,11 @@ mod agents;
 mod backup;
 mod benchmark;
 mod budget;
-#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-mod chrome;
 mod client;
 mod clipboard;
 mod computer_use;
 mod config;
+mod controls;
 mod cursor;
 mod display_topology;
 mod displays;
@@ -97,6 +96,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Controls(controls::Command),
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    ClipboardOwner,
     /// Show running and installed revisions, failures and Tailscale reachability.
     Health {
         /// Request an update on this named Tailscale host.
@@ -423,10 +427,6 @@ enum Command {
         /// version. Restarting it would end its sessions.
         #[arg(long)]
         keep_host: bool,
-        /// Chrome user data directory, when Chrome doesn't use the default.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, value_name = "DIR")]
-        chrome_user_data_dir: Option<std::path::PathBuf>,
     },
     /// Stop hosting and remove what `cl config` set up for this account.
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -434,27 +434,12 @@ enum Command {
         /// Remove system settings, such as firewall rules, without asking.
         #[arg(long, short)]
         yes: bool,
-        /// Chrome user data directory, when Chrome doesn't use the default.
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        #[arg(long, value_name = "DIR")]
-        chrome_user_data_dir: Option<std::path::PathBuf>,
     },
     /// Asks for a password in a window and prints it, for `sudo` when the
     /// app runs setup (SUDO_ASKPASS).
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     Askpass { prompt: Option<String> },
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[command(hide = true)]
-    ChromeNative { origin: String },
-    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-    #[command(hide = true)]
-    ChromeLaunch {
-        address: std::net::Ipv4Addr,
-        port: std::num::NonZeroU16,
-        #[arg(long)]
-        view_only: bool,
-    },
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     #[command(hide = true)]
     BackgroundHost {
@@ -472,7 +457,7 @@ pub fn main() {
     )
     .format_target(false)
     .init();
-    if let Err(e) = entry() {
+    if let Err(e) = run(Cli::parse()) {
         eprintln!("[cl ERROR] {e:#}");
         std::process::exit(1);
     }
@@ -493,18 +478,6 @@ fn keep_std_handles() {
         // SAFETY: both calls accept any value; a missing handle just fails.
         unsafe { SetHandleInformation(GetStdHandle(id), HANDLE_FLAG_INHERIT, 0) };
     }
-}
-
-fn entry() -> Result<()> {
-    #[cfg(windows)]
-    if let Some(origin) = std::env::args_os().nth(1)
-        && let Some(origin) = origin
-            .to_str()
-            .filter(|s| s.starts_with("chrome-extension://"))
-    {
-        return chrome::run(origin);
-    }
-    run(Cli::parse())
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -530,6 +503,9 @@ fn run(cli: Cli) -> Result<()> {
 
 fn dispatch(command: Command) -> Result<()> {
     match command {
+        #[cfg(target_os = "linux")]
+        Command::ClipboardOwner => clipboard::own_selection(),
+        Command::Controls(command) => single_thread_runtime()?.block_on(command.run()),
         Command::BundlePlugins { directory } => media::bundle::stage(&directory),
         Command::ProbeCodecs => {
             let caps = media::Capabilities::detect()?;
@@ -587,19 +563,6 @@ fn dispatch(command: Command) -> Result<()> {
             runtime.shutdown_timeout(std::time::Duration::from_secs(1));
             std::process::exit(code);
         }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Command::Config {
-            check,
-            yes,
-            keep_host,
-            chrome_user_data_dir,
-        } => single_thread_runtime()?.block_on(config::run(config::Options {
-            check_only: check,
-            yes,
-            keep_host,
-            chrome_user_data_dir,
-        })),
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Command::Config {
             check,
             yes,
@@ -613,24 +576,11 @@ fn dispatch(command: Command) -> Result<()> {
         Command::Uninstall {
             // Nothing it removes on Linux or macOS needs asking.
             yes: _,
-            chrome_user_data_dir,
-        } => single_thread_runtime()?.block_on(config::uninstall(chrome_user_data_dir)),
+        } => single_thread_runtime()?.block_on(config::uninstall()),
         #[cfg(windows)]
         Command::Uninstall { yes } => config::uninstall(yes),
         #[cfg(target_os = "linux")]
         Command::Askpass { prompt } => gui::askpass(prompt.as_deref().unwrap_or_default()),
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Command::ChromeNative { origin } => chrome::run(&origin),
-        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-        Command::ChromeLaunch {
-            address,
-            port,
-            view_only,
-        } => gui::run(gui::Launch {
-            address: address.to_string(),
-            port: port.get(),
-            view_only,
-        }),
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Command::BackgroundHost { login } => {
             single_thread_runtime()?.block_on(hosting::supervise(login))

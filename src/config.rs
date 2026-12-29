@@ -1,7 +1,7 @@
 //! `cl config`: checks what Computer Link needs on this computer and sets up what it can.
 //!
-//! Computer Link's own per-user files (the installed copy, terminal command, startup
-//! entry and Chrome companion) are set up without asking. System changes, such
+//! Computer Link's own per-user files (the installed copy, terminal command and startup
+//! entry) are set up without asking. System changes, such
 //! as installing packages, signing in to Tailscale or opening the firewall,
 //! are shown first and run only after a yes, or with `--yes`.
 
@@ -32,8 +32,6 @@ pub struct Options {
     pub yes: bool,
     /// Never restart a running background host, which would end its sessions.
     pub keep_host: bool,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub chrome_user_data_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -226,8 +224,18 @@ pub async fn run(options: Options) -> Result<()> {
     os::fans(&mut setup);
     tailscale(&mut setup).await;
     lan(&mut setup);
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    if setup.may_change()
+        && let Err(error) = remove_legacy_companion()
+    {
+        setup.report(
+            Mark::Warning,
+            "Legacy companion cleanup",
+            format!("{error:#}"),
+        );
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    os::finish(&mut setup, options.chrome_user_data_dir).await?;
+    os::finish(&mut setup).await?;
     #[cfg(windows)]
     os::finish(&mut setup)?;
     #[cfg(windows)]
@@ -263,9 +271,64 @@ pub use macos::uninstall;
 #[cfg(windows)]
 pub use windows::{add_to_path, uninstall};
 
-/// Registers Computer Link's MCP server (`cl mcp`) with Claude Code and Codex. Like
-/// the Chrome companion, this changes only per-user files, so it is done
-/// without asking.
+/// Older versions installed a native messaging host. Remove only its own files.
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+fn remove_legacy_companion() -> Result<()> {
+    use anyhow::Context;
+    const HOST: &str = "com.computer_link.companion";
+
+    fn remove_file(path: &Path) -> Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result.with_context(|| format!("could not remove {}", path.display())),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn chrome_data_dir() -> Result<PathBuf> {
+        if let Some(dir) = absolute_env("CHROME_USER_DATA_DIR") {
+            return Ok(dir);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let home = std::env::home_dir().context("could not find your home directory")?;
+            Ok(home.join("Library/Application Support/Google/Chrome"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let config = absolute_env("CHROME_CONFIG_HOME")
+                .or_else(|| absolute_env("XDG_CONFIG_HOME"))
+                .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+                .context("could not find Chrome's configuration directory")?;
+            Ok(config.join("google-chrome"))
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn absolute_env(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+    }
+
+    #[cfg(windows)]
+    let dir = {
+        let key = format!(r"Software\Google\Chrome\NativeMessagingHosts\{HOST}");
+        match windows_registry::CURRENT_USER.remove_tree(&key) {
+            Err(e) if e.code().0 as u32 == 0x80070002 => (), // Already absent
+            result => result.context("could not remove Computer Link's old Chrome registration")?,
+        }
+        crate::settings::data_dir()?.join("chrome")
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let dir = chrome_data_dir()?.join("NativeMessagingHosts");
+    remove_file(&dir.join(format!("{HOST}.json")))?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    remove_file(&dir.join(format!("{HOST}.sh")))?;
+    Ok(())
+}
+
+/// Registers Computer Link's MCP server (`cl mcp`) with Claude Code and Codex.
 fn agents(setup: &mut Setup, exe: &Path) {
     use crate::agents::Status;
     for agent in crate::agents::Agent::ALL {
@@ -628,33 +691,6 @@ fn output(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Option<String>
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// The unpacked Chrome extension, next to the Computer Link program or its build folder.
-#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-fn chrome_extension() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
-        .skip(1)
-        .take(4)
-        .map(Path::to_path_buf)
-        .chain(std::env::current_dir().ok())
-        .map(|dir| dir.join("chrome-extension"))
-        .find(|dir| dir.join("manifest.json").is_file())
-}
-
-#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
-fn chrome_steps(setup: &Setup) {
-    match chrome_extension() {
-        Some(dir) => {
-            setup.say("To add the extension: open chrome://extensions, turn on Developer mode,");
-            setup.say(format!("click Load unpacked and select {}", dir.display()));
-        }
-        None => setup.say(
-            "To add the extension: open chrome://extensions, turn on Developer mode, click \
-             Load unpacked and select Computer Link's chrome-extension folder.",
-        ),
-    }
-}
-
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()> {
     use crate::{hosting, phone};
@@ -693,13 +729,11 @@ fn configure_phone_power(setup: &mut Setup, exe: &std::path::Path) -> Result<()>
 mod linux {
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use std::path::{Path, PathBuf};
     use std::process::Command;
 
     use anyhow::Result;
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
-    use crate::chrome::Registration;
     use crate::hosting;
     use crate::settings::Settings;
 
@@ -1101,17 +1135,12 @@ mod linux {
     }
 
     /// The rest of the setup, after the system checks.
-    pub async fn finish(setup: &mut Setup, chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+    pub async fn finish(setup: &mut Setup) -> Result<()> {
         let settings = Settings::read()?;
         firewall(setup, settings.port);
         let updated = install(setup).await?;
         host(setup, &settings, updated).await;
         super::configure_phone_power(setup, &hosting::binary_path()?)?;
-        chrome(
-            setup,
-            &Registration::new(chrome_user_data_dir)?,
-            &hosting::binary_path()?,
-        )?;
         Ok(())
     }
 
@@ -1806,13 +1835,8 @@ mod linux {
         super::unix_host(setup, updated, stopped_note).await;
     }
 
-    fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
-        super::unix_chrome(setup, registration, exe)
-    }
-
-    pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+    pub async fn uninstall() -> Result<()> {
         super::unix_uninstall(
-            chrome_user_data_dir,
             "Removed Computer Link's installed copy, terminal command and startup entry.",
         )
         .await
@@ -2453,7 +2477,6 @@ mod windows {
     use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
-    use crate::chrome::Registration;
     use crate::settings::Settings;
 
     pub const HARDWARE_HINT: &str =
@@ -2601,7 +2624,6 @@ mod windows {
         firewall(setup, Settings::read()?.port, &exe);
         input_helper(setup, &exe)?;
         super::configure_phone_power(setup, &exe)?;
-        chrome(setup, &Registration::new()?, &exe)?;
         Ok(())
     }
 
@@ -2692,7 +2714,7 @@ mod windows {
             .unwrap_or_default()
     }
 
-    /// The folders on the Path that new programs, such as Chrome, start with.
+    /// The folders on the Path that new programs start with.
     fn saved_path() -> Vec<String> {
         let system = LOCAL_MACHINE
             .open(SYSTEM_ENVIRONMENT)
@@ -2725,8 +2747,8 @@ mod windows {
                 setup,
                 NAME,
                 &dir,
-                "so Chrome and shortcuts can't start Computer Link",
-                "Reopen Chrome to use it",
+                "so shortcuts can't start Computer Link",
+                "Sign out and back in to refresh shortcuts",
             ),
             None => {
                 setup.report(Mark::Ready, NAME, "found next to computer-link.exe");
@@ -2998,36 +3020,10 @@ mod windows {
         }
     }
 
-    fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
-        const NAME: &str = "Chrome companion";
-        if !registration.chrome_found() {
-            setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
-            return Ok(());
-        }
-        if registration.points_to(exe) {
-            setup.report(Mark::Ready, NAME, registration.location());
-            return Ok(());
-        }
-        if !setup.may_change() {
-            setup.report(Mark::Warning, NAME, "not registered with Chrome");
-            return Ok(());
-        }
-        registration.install(exe)?;
-        setup.report(Mark::Ready, NAME, registration.location());
-        super::chrome_steps(setup);
-        if setup.interactive {
-            let _ = std::process::Command::new("cmd")
-                .args(["/c", "start", "", "chrome.exe", "chrome://extensions"])
-                .status();
-        }
-        Ok(())
-    }
-
     pub fn uninstall(yes: bool) -> Result<()> {
         crate::single_thread_runtime()?.block_on(crate::hosting::uninstall())?;
         println!("Stopped hosting and removed Computer Link from Task Manager's Startup apps.");
-        Registration::new()?.uninstall()?;
-        println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+        super::remove_legacy_companion()?;
         super::unregister_agents();
         let port = Settings::read()?.port;
         let exe = crate::hosting::binary_path()?;
@@ -3097,7 +3093,6 @@ mod macos {
     use anyhow::Result;
 
     use super::{Fix, Mark, Setup, Tailscale, find_program};
-    use crate::chrome::Registration;
     use crate::hosting;
     use crate::profile::Profile;
     use crate::settings::Settings;
@@ -3271,17 +3266,12 @@ mod macos {
     }
 
     /// The rest of the setup, after the system checks.
-    pub async fn finish(setup: &mut Setup, chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+    pub async fn finish(setup: &mut Setup) -> Result<()> {
         let settings = Settings::read()?;
         firewall(setup);
         let updated = install(setup).await?;
         host(setup, &settings, updated).await;
         super::configure_phone_power(setup, &hosting::binary_path()?)?;
-        chrome(
-            setup,
-            &Registration::new(chrome_user_data_dir)?,
-            &hosting::binary_path()?,
-        )?;
         Ok(())
     }
 
@@ -3298,13 +3288,8 @@ mod macos {
         super::unix_host(setup, updated, stopped_note).await;
     }
 
-    fn chrome(setup: &mut Setup, registration: &Registration, exe: &Path) -> Result<()> {
-        super::unix_chrome(setup, registration, exe)
-    }
-
-    pub async fn uninstall(chrome_user_data_dir: Option<PathBuf>) -> Result<()> {
+    pub async fn uninstall() -> Result<()> {
         super::unix_uninstall(
-            chrome_user_data_dir,
             "Removed Computer Link's installed copy, terminal command and LaunchAgents.",
         )
         .await
@@ -3384,37 +3369,10 @@ async fn unix_host(setup: &mut Setup, updated: bool, stopped_note: &str) {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn unix_chrome(
-    setup: &mut Setup,
-    registration: &crate::chrome::Registration,
-    exe: &std::path::Path,
-) -> Result<()> {
-    const NAME: &str = "Chrome companion";
-    if !registration.chrome_found() {
-        setup.report(Mark::Note, NAME, "Chrome not found. Skipped");
-        return Ok(());
-    }
-    if registration.points_to(exe) {
-        setup.report(Mark::Ready, NAME, registration.location());
-        return Ok(());
-    }
-    if !setup.may_change() {
-        setup.report(Mark::Warning, NAME, "not registered with Chrome");
-        return Ok(());
-    }
-    registration.install(exe)?;
-    setup.report(Mark::Ready, NAME, registration.location());
-    chrome_steps(setup);
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-async fn unix_uninstall(chrome_user_data_dir: Option<PathBuf>, removed_msg: &str) -> Result<()> {
+async fn unix_uninstall(removed_msg: &str) -> Result<()> {
     crate::hosting::uninstall().await?;
     println!("{removed_msg}");
-    let registration = crate::chrome::Registration::new(chrome_user_data_dir)?;
-    registration.uninstall()?;
-    println!("Removed the Chrome companion. Remove the extension in chrome://extensions.");
+    remove_legacy_companion()?;
     unregister_agents();
     println!("Your preferences and shared folders are kept.");
     Ok(())

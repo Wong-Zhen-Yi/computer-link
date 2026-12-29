@@ -115,7 +115,7 @@ fn power_plist_path() -> Result<PathBuf> {
     Ok(launch_agents_dir()?.join(format!("{POWER_LABEL}.plist")))
 }
 
-/// The per-user copy that LaunchAgents, the `cl` terminal command, Chrome and
+/// The per-user copy that LaunchAgents, the `cl` terminal command and
 /// coding agents run. Keeping one stable path lets macOS Screen Recording and
 /// Accessibility grants survive updates.
 pub fn binary_path() -> Result<PathBuf> {

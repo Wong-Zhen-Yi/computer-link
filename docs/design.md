@@ -17,7 +17,7 @@ traversal, support sessions for other people, and native phone or tablet apps.
 | 2. Control: keyboard, mouse, device list, tailnet identity check | Done on Linux X11 |
 | 3. Sound and desktop presets | Done on Linux |
 | 4. Windows host and client | Implemented, including background hosting with a tray icon; experimental and untested |
-| 5. macOS host and client | Full macOS hosting support: LaunchAgent background host (`ProcessType=Interactive`), phone power agent, `cl config` / `cl uninstall`, Chrome companion, VideoToolbox encode/decode, CoreGraphics input, Mach CPU load, `pmset`/`osascript` power controls, ScreenCaptureKit desktop audio on macOS 13+. Runtime verification on physical Mac hardware pending |
+| 5. macOS host and client | Full macOS hosting support: LaunchAgent background host (`ProcessType=Interactive`), phone power agent, `cl config` / `cl uninstall`, VideoToolbox encode/decode, CoreGraphics input, Mach CPU load, `pmset`/`osascript` power controls, ScreenCaptureKit desktop audio on macOS 13+. Runtime verification on physical Mac hardware pending |
 | 6. Clipboard, file transfer, controllers, Wayland | Desktop text clipboard sync, viewer-to-host file transfer, one-way folder sync (push and pull), and Game-mode controller forwarding with rumble implemented (Linux/Windows hosts; Linux/Windows/macOS viewers). Wayland pending |
 | App window (launcher GUI) | Done on Linux X11 |
 | Background hosting | Implemented for Linux X11, with two-device verification pending |
@@ -40,7 +40,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/client/fullscreen_bar.rs` | The floating **Exit fullscreen** / **Send Alt+Tab** bar for uncaptured fullscreen sessions |
 | `src/client/stats_border.rs`, `src/client/stats_hud.rs` | Displays live streaming statistics in the Linux viewer's right video border when pillarbox space exists, plus a cross-platform `Ctrl+Alt+S` toggleable input-transparent stats HUD (reusing `fullscreen_bar::OverlaySurface` on Linux X11, Windows Win32, and macOS AppKit) |
 | `src/gui/terminal.rs` | The Terminal pane and its interactive OpenSSH process |
-| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor**, **Agents**, and **Renders** (`screen.rs`, `choose_monitor.rs`, `agents.rs`, `renders.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination bar with **Choose folder…** remote folder picker modal, **Default** reset, inline progress with Retry on failed sends, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`, which the Chrome extension's `popup.css` copies), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
+| `src/gui/` | Launcher window: layout, the device list and its keyboard navigation, outgoing sessions in the sidebar gap under that list, the narrow window's filter + Device menu (grouped like the sidebar, closed value shows hosting state, **This computer** hosting controls under an open heading) and the activity bar's error headlines (`view.rs`), the Screen card with **Preview**, **Transfers**, **Choose Monitor**, **Agents**, and **Renders** (`screen.rs`, `choose_monitor.rs`, `agents.rs`, `renders.rs`; Preview is the live JPEG, Choose Monitor shows the host's display layout—click a numbered panel or its row label to set capture, same store as the connection-row Monitor combo—plus on/off, resolution, Hz, presets, Identify, Keep/Undo chrome, and pauses the preview; this machine is listed under **READY** with peers and runs topology commands locally via `displays::report` when selected), the selection-first Transfers tab (`transfers.rs`: combined drop area and pickers, staged file list, destination bar with **Choose folder…** remote folder picker modal, **Default** reset, inline progress with Retry on failed sends, activity and a local receive folder row), two-pane file browser (`files/`), Host settings modal (`dialogs.rs`), Check for updates (`updates.rs`; **Update to** the new commit, quiet automatic up-to-date checks), colours and fonts (`theme.rs`), painted controls and icons, and the dialog frame and title row every dialog shares (`widgets.rs`); connection-card primary is **Connect** / **Show** / **Take over** |
 | `src/display_topology/` | Choose Monitor topology (Monitor Chooser port): state/commands on Windows, Linux, and macOS; preset store + Monitor Chooser XML import (Windows); countdown helper; `cl monitors status|refresh|identify|keep|revert`; `Request::Displays` / `Reply::DisplayState`; probe `choose_monitor` capability. `engine.rs` holds the Keep/Undo, preset and wake rules once; its `Desktop` trait is the seam, with adapters in `windows/` (CCD), `linux.rs` (RandR), `read_only.rs` (macOS) and an in-memory one in its tests. Windows and Linux apply selection, modes, drag-to-arrange (`DisplayCommand::Arrange`, modes/Hz unchanged), remembered layout (saved on Keep; `order.rs` holds preset places, kept in the preset file and not sent to viewers, and the Linux store, which `background-host --login` puts back at a new sign-in), and 5s/15s Keep/Undo (`mutable=true`; the host's timer thread is parked unless a countdown or wake restore is running, and the launcher counts down on its own clock and polls `Status` every 5 s); Windows also has Identify overlays and wake restore, and turns a display on without its remembered place if Windows refuses the two together. macOS stays read-only (`mutable=false`) with Identify/Open display settings |
 | `src/randr.rs` | Linux: the one reader of the X server's outputs (monitors, modes, EDIDs), used by capture and Choose Monitor, and the native RandR layout writer in `src/randr/change.rs` |
 | `src/budget.rs` | What a laptop on battery or with a slow screen does less of: automatic updates wait for mains power, background builds use half the cores, and Auto FPS asks for 60 |
@@ -1312,8 +1312,7 @@ still refuses builds that are ahead of upstream. The plain `cl` steps:
    and restarts onto it once no session from it is open (below). Unix renames a copy
    over the old file. Windows renames the running `computer-link.exe` to `computer-link.exe.old`
    (or `.old-N` while an old copy still runs) and deletes those copies on a
-   later update. The path stays the same, so the firewall rule, Path entry
-   and Chrome registration still apply.
+   later update. The path stays the same, so the firewall rule and Path entry still apply.
 5. Start the new program with the same arguments and `COMPUTER_LINK_UPDATED_FROM` set
    (`exec` on Unix, wait-and-exit on Windows). The new process skips the
    update check.
@@ -1342,7 +1341,7 @@ the restart.
 Every install, from a terminal or the launcher, then runs `cl config` from
 the installed program (`update::reconfigure`) with stdin closed, so
 `Setup::can_ask` is false: it refreshes Computer Link's own per-user files (installed
-copy, `cl` link, startup entry, Chrome companion, MCP registrations, Windows
+copy, `cl` link, startup entry, MCP registrations, Windows
 Path), prints the system changes it would make, and never offers the host
 restart. Its output goes to the terminal or the Activity log, and a
 failure only warns. Without a terminal, setup's output goes to files and
@@ -1354,7 +1353,7 @@ puts setup in no longer kills what setup started once setup exits.
 
 The launcher checks and builds updates by itself when automatic updates are
 enabled (`gui/updates.rs`, `Watch`), because
-autostart, the tray and the Chrome extension open it without a terminal, so
+autostart and the tray open it without a terminal, so
 `on_launch` never runs for them. Every 3 s (`LOOK_EVERY`) it looks at its
 program file and, with automatic updates enabled, the checkout's remote
 branch. Builds can run while sessions are active.
@@ -1877,6 +1876,16 @@ request. The log keeps arguments (up to 16 KiB), exit codes, and errors.
 Each agent session is its own process, so appends and rotation hold a lock
 file. A log that can't be written is a warning on stderr and never fails the
 request. `cl mcp log` pairs the lines up and prints them.
+
+### Public commands over MCP
+
+The `cl_*` tools are derived from visible top-level Clap commands. Each accepts an argument vector without a shell. The server parses it before spawning its own executable, rejects internal flags and recursive MCP startup, and keeps app permission grants in the local CLI. The child owns its runtime, main-thread GUI and stdout. Its exit code, stdout, stderr and truncation flag are returned as JSON. Help is rendered in the server. Command logs omit the separate `stdin` field, so clipboard and terminal input stay out of the activity view.
+
+A background call returns a process-local job ID. Each server allows 16 outstanding jobs and drains stdout and stderr concurrently, retaining up to 1 MiB per stream between reads. `cl_job` consumes the buffered output and retires a finished job. Its input queue handles eight writes of up to 64 KiB each. Cancellation of a foreground call, explicit job stop and server shutdown drop the owned child. Detached services and remote processes have their own lifetimes. Viewer jobs use the launcher's existing newline commands and typed events. The viewer also accepts `toggle-stats`, `toggle-capture`, `toggle-system-keys` and `toggle-fullscreen`.
+
+The launcher controls in `controls.rs` reuse the host's authenticated preview, clipboard, load, fan, process, terminal and display requests. No new wire tags are needed. The X11 clipboard owner stays alive until another owner takes the selection. Schedule writes take the launcher instance lock because the launcher caches its backup list. The CLI uses the same sync engine and outcome format as the launcher. Display changes go to a running host so the rollback timer survives CLI exit. The layout command accepts a serialized `DisplayCommand`, including `Selection` with `paths`, `Arrange` with `positions` (path, x, y), `Mode` with path, width, height, hz and interlaced, and `SavePreset` with name and replace.
+
+### Dedicated MCP tools
 
 Most tools add no new listener. `list_devices`, `send_files` and `sync_folder`
 call the same code as `cl devices`, `cl send` and `cl sync`

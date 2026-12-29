@@ -130,10 +130,15 @@ fn request_record(call: &str, now: Duration, client: Option<&str>, message: &Val
     }
     if method == "tools/call" {
         record["tool"] = params["name"].clone();
-        record["arguments"] = capped(&crate::computer_use::loggable(
-            &params["name"],
-            &params["arguments"],
-        ));
+        let mut args = crate::computer_use::loggable(&params["name"], &params["arguments"]);
+        if params["name"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("cl_"))
+            && let Some(fields) = args.as_object_mut()
+        {
+            fields.remove("stdin");
+        }
+        record["arguments"] = capped(&args);
     } else if !params.is_null() {
         record["params"] = capped(params);
     }

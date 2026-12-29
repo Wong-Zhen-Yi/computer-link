@@ -24,7 +24,7 @@ use crate::mcp::{NAME, is_program};
 /// can take to send.
 const CODEX_TOOL_TIMEOUT_SECS: i64 = 600;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Agent {
     Claude,
     Codex,

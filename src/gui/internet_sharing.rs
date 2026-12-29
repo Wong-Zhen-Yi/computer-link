@@ -17,6 +17,7 @@ mod windows;
 use windows as os;
 
 /// An Ethernet port that can share this computer's internet connection.
+#[derive(serde::Serialize)]
 struct Port {
     name: String,
     /// Sharing is switched on and saved for this port.
@@ -187,4 +188,15 @@ impl Sharing {
             self.refresh(ctx, change);
         }
     }
+}
+
+pub(crate) fn cli(change: Option<(String, bool)>) -> Result<serde_json::Value> {
+    if let Some((name, enabled)) = change {
+        anyhow::ensure!(
+            os::ports()?.iter().any(|p| p.name == name),
+            "unknown Ethernet port"
+        );
+        os::set_sharing(&name, enabled)?;
+    }
+    Ok(serde_json::to_value(os::ports()?)?)
 }

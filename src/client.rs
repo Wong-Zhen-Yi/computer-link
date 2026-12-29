@@ -1812,6 +1812,10 @@ enum UserEvent {
     /// Mute (`Some(true)`), unmute or toggle (`None`) the sound.
     Mute(Option<bool>),
     ShareMic(bool),
+    ToggleStats,
+    ToggleCapture,
+    ToggleFullscreen,
+    ToggleSystemKeys,
     MicStatus(tokio::task::Id, Microphone),
     /// Contrast and color from the launcher, applied on the video sink.
     Picture(media::Picture),
@@ -1847,6 +1851,10 @@ fn command_event(line: &str) -> Option<UserEvent> {
         "unmute" => Some(UserEvent::Mute(Some(false))),
         "mic-on" => Some(UserEvent::ShareMic(true)),
         "mic-off" => Some(UserEvent::ShareMic(false)),
+        "toggle-stats" => Some(UserEvent::ToggleStats),
+        "toggle-capture" => Some(UserEvent::ToggleCapture),
+        "toggle-fullscreen" => Some(UserEvent::ToggleFullscreen),
+        "toggle-system-keys" => Some(UserEvent::ToggleSystemKeys),
         "toggle-mute" => Some(UserEvent::Mute(None)),
         "show" => Some(UserEvent::Show(None)),
         other => {
@@ -2984,6 +2992,29 @@ impl App {
         video_fraction(pos, size, vw, vh)
     }
 
+    fn toggle_stats(&mut self) {
+        let on = self.stats_hud.toggle();
+        log::info!("stats HUD {}", if on { "on" } else { "off" });
+        #[cfg(target_os = "linux")]
+        if let Some(media) = &mut self.media {
+            if on {
+                media.ensure_stats_border(self.proxy.clone(), self.conn.stable_id());
+                if let Some(window) = &self.window {
+                    media.update_stats_border(window.inner_size(), None);
+                }
+            } else {
+                media.hide_stats_border();
+            }
+        }
+    }
+
+    fn toggle_capture(&mut self) {
+        if let Some(on) = self.capture.toggle() {
+            self.return_to = None;
+            self.set_captured(on);
+        }
+    }
+
     /// Handles Ctrl+Alt shortcuts. Returns true if the key was ours.
     fn shortcut(&mut self, event_loop: &ActiveEventLoop, code: KeyCode) -> bool {
         if !(self.modifiers.control_key() && self.modifiers.alt_key()) {
@@ -3000,10 +3031,7 @@ impl App {
         match code {
             KeyCode::KeyG => {
                 release_mods(self);
-                if let Some(on) = self.capture.toggle() {
-                    self.return_to = None;
-                    self.set_captured(on);
-                }
+                self.toggle_capture();
             }
             KeyCode::KeyF => {
                 release_mods(self);
@@ -3023,19 +3051,7 @@ impl App {
             }
             KeyCode::KeyS => {
                 release_mods(self);
-                let on = self.stats_hud.toggle();
-                log::info!("stats HUD {}", if on { "on" } else { "off" });
-                #[cfg(target_os = "linux")]
-                if let Some(media) = &mut self.media {
-                    if on {
-                        media.ensure_stats_border(self.proxy.clone(), self.conn.stable_id());
-                        if let Some(window) = &self.window {
-                            media.update_stats_border(window.inner_size(), None);
-                        }
-                    } else {
-                        media.hide_stats_border();
-                    }
-                }
+                self.toggle_stats();
             }
             KeyCode::KeyQ => {
                 self.sent_shortcut_mods.clear();
@@ -3221,6 +3237,14 @@ impl ApplicationHandler<UserEvent> for App {
                 Ok(connected) => self.resume_connection(event_loop, connected),
                 Err(e) => self.fail(event_loop, e),
             },
+            UserEvent::ToggleStats => self.toggle_stats(),
+            UserEvent::ToggleCapture => self.toggle_capture(),
+            UserEvent::ToggleFullscreen => self.toggle_fullscreen(),
+            UserEvent::ToggleSystemKeys => {
+                if !self.opts.view_only {
+                    self.toggle_system_keys();
+                }
+            }
             UserEvent::Mute(on) => self.set_muted(on.unwrap_or(!self.muted)),
             UserEvent::ShareMic(on) => self.share_mic(on),
             UserEvent::MicStatus(id, status) => {

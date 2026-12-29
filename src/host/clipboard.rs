@@ -237,6 +237,33 @@ async fn push_clipboard_lan(
     Err(last_err)
 }
 
+/// Pushes plain text to one hosting device over the chosen route (auto/LAN/Tailscale).
+pub(crate) async fn send_to_device(
+    device: &str,
+    port: u16,
+    route: lan::Route,
+    text: String,
+) -> Result<()> {
+    anyhow::ensure!(
+        text.len() <= clipboard::MAX_TEXT,
+        "clipboard text is too large (max {} bytes)",
+        clipboard::MAX_TEXT
+    );
+    let opened = crate::peer::open_route(device, port, route, net::Traffic::Desktop).await?;
+    let request = match opened.ticket {
+        Some(ticket) => Request::LanClipboard { ticket, text },
+        None => Request::Clipboard { text },
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        send_clipboard_request(&opened.conn, request),
+    )
+    .await
+    .map_err(|_| anyhow!("timed out pushing clipboard to {device}"))?;
+    opened.close_gracefully(b"clipboard sent").await;
+    result
+}
+
 async fn send_clipboard_request(conn: &quinn::Connection, request: Request) -> Result<()> {
     let (mut send, mut recv) = conn.open_bi().await?;
     proto::write_msg(

@@ -6,7 +6,7 @@ Every feature must work on Windows, Linux, and macOS unless the user explicitly 
 
 ## Project Structure
 
-Computer Link (formerly Open Remote Desktop, ORD) is a Rust 2024 project that builds one `computer-link` binary, installed as `cl`, plus a legacy `ord` binary that only exists so copies from before the rename keep updating. Linux X11 is the primary target. `src/lib.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. Chrome extension code and icons live in `chrome-extension/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
+Computer Link (formerly Open Remote Desktop, ORD) is a Rust 2024 project that builds one `computer-link` binary, installed as `cl`, plus a legacy `ord` binary that only exists so copies from before the rename keep updating. Linux X11 is the primary target. `src/lib.rs` dispatches CLI commands, `src/gui/` contains launcher UI modules. App icons live in `assets/icons/`, and launcher mockups live in `design-prototypes/`. Consult `docs/design.md` for connection and protocol changes and `docs/always-on-hosting.md` for background host changes.
 
 ## Build and Development
 
@@ -25,7 +25,7 @@ In a linked T3 Code worktree, `scripts/check.sh` first runs `scripts/share-workt
 
 ## Coding Conventions
 
-Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functions, and `PascalCase` for Rust types. Match the surrounding JavaScript style in the Chrome extension. Append protocol variants in `src/proto.rs` and preserve existing discriminant positions because postcard encodes variants by index.
+Use rustfmt’s four-space indentation, `snake_case` for Rust modules and functions, and `PascalCase` for Rust types. Append protocol variants in `src/proto.rs` and preserve existing discriminant positions because postcard encodes variants by index.
 
 ## Testing
 

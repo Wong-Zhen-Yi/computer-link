@@ -1,6 +1,6 @@
 # Computer Link Reference Manual
 
-Detailed CLI, setup, LAN, file transfer, coding agent, Chrome extension, and build/test reference. For the overview, feature matrix, and quick start, see [README.md](../README.md).
+Detailed CLI, setup, LAN, file transfer, coding agent, and build/test reference. For the overview, feature matrix, and quick start, see [README.md](../README.md).
 
 ## Set up
 
@@ -20,10 +20,9 @@ or `FAIL` (Computer Link needs it).
 | Background host (macOS, Linux and Windows) | Reports its state. After an update, offers to restart it on the new version |
 | Phone power (macOS, Linux and Windows) | Registers a separate power service at sign-in (`LaunchAgent` on macOS, XDG autostart on Linux, Run key on Windows) and starts it |
 | Background host (Windows) | Adds Computer Link to Task Manager's Startup apps (unless Host at sign-in is off), starts it and reports its state |
-| Chrome companion | Registers the Chrome extension's companion when Chrome is installed |
 | Claude Code, Codex | Registers Computer Link's MCP server (`cl mcp`) with each coding agent that is installed. See [Coding agents](#coding-agents) |
 | cl on Path (Windows) | Writes `cl.cmd` next to `computer-link.exe` and adds that folder to your user Path so `cl` works in a new terminal |
-| GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so Chrome and shortcuts can start Computer Link |
+| GStreamer on Path (Windows) | Adds GStreamer to your Windows Path so shortcuts can start Computer Link |
 | Game controllers | Checks `/dev/uinput` access on Linux (offers a udev rule and `modprobe uinput`) and usbip-win2 or ViGEmBus on Windows |
 | Desktop session, kernel, encoders, decoders, LAN addresses | Reports what it finds |
 
@@ -44,8 +43,6 @@ leaves a running background host alone instead of offering to restart it.
   added when the launcher opens.
 - **MCP registrations**: Computer Link's MCP server in Claude Code and Codex,
   when they are installed.
-- **Chrome native host**: the companion registration for the Chrome extension,
-  when Chrome is installed.
 - **Firewall rules**: ufw rules on Linux and a Windows Firewall rule, after
   asking.
 - **Input helper (Windows)**: `computer-link-input.exe` in Program Files and the
@@ -59,7 +56,7 @@ The launcher does the same from its window: the gear at the top right opens
 with its status. **Set up** runs `cl config --yes --keep-host`, so it never ends
 a session. On Linux, system changes ask for your password in a Computer Link
 window (as `sudo`'s askpass helper); on Windows they ask for administrator
-permission. The dialog also takes Chrome's user data folder (Linux) and has
+permission. The dialog also has
 **Uninstall…**, which runs `cl uninstall --yes` after you confirm.
 
 Clicking the Tailscale pill in the top bar (or **Tailscale…** in the gear menu)
@@ -105,8 +102,7 @@ from where it is, so keep it in place. The host's log is
 `%APPDATA%\computer-link\data\host.log`.
 Rerunning `cl config` keeps your saved port, encoder and startup preference.
 Sign in to Tailscale with the same user on every device. `cl uninstall` stops
-the installed host and removes the executable, startup entry and Chrome
-companion, and Computer Link's MCP server from Claude Code and Codex. It keeps your
+the installed host and removes the executable, startup entry, and Computer Link's MCP server from Claude Code and Codex. It keeps your
 preferences. The background host log is in
 `${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/host.log`, and the phone
 power service's log, which records why a phone couldn't open a desktop, is
@@ -122,13 +118,12 @@ builds and runs `cargo build --release`. The first build can take half an hour.
 A build from a git clone updates itself afterwards (see [Updates](#updates)).
 If GStreamer is missing, Computer Link cannot start, so the setup
 file offers to install it with `winget` first, then runs `cl config`. Install
-and sign in to Tailscale and load the Chrome extension yourself. Use the
-same Windows account you use for Chrome. Windows asks for administrator
+and sign in to Tailscale on this computer. Windows asks for administrator
 permission only to add the firewall rule. Setup adds the folder holding
 `computer-link.exe` to your user Path, so open a new Command Prompt or PowerShell window
 and run `cl` to open the launcher. Keep `computer-link.exe` in place after setup. If you
-move it, run the setup file again. `.\computer-link.exe uninstall` removes the
-Chrome companion and Computer Link's MCP server from Claude Code and Codex, and offers to
+move it, run the setup file again. `.\computer-link.exe uninstall` removes
+Computer Link's MCP server from Claude Code and Codex, and offers to
 remove the firewall rule.
 
 ## Updates
@@ -168,7 +163,7 @@ When `origin/main` is ahead, the same command builds and installs, then the new 
    `~/.local/bin/cl` and background hosting use. On Windows the old `computer-link.exe`
    is renamed to `computer-link.exe.old` and deleted by a later update.
 4. It runs `cl config` from the new program, so the setup that points at Computer Link
-   (the `cl` command, the startup entry, the Chrome companion, the Claude Code
+   (the `cl` command, the startup entry, the Claude Code
    and Codex MCP registrations, the Windows Path entry) follows the new
    version. It runs without asking anything: changes that need `sudo` or an
    administrator are only printed, and hosting isn't restarted by it.
@@ -180,7 +175,7 @@ after sessions and transfers finish. Builds with commits outside
 `origin/main` are kept.
 
 If automatic updates are enabled, the launcher keeps itself current without a click, because it's usually
-opened without a terminal (sign-in, the tray, the Chrome extension), where
+opened without a terminal (sign-in or the tray), where
 `cl`'s check doesn't run:
 
 - It fetches GitHub when it opens, every 10 minutes after, and within a few
@@ -1111,20 +1106,14 @@ T3 Code can use it to work with your devices.
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `create_dirs`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
-| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. For quick commands: builds, tests and renders belong in `pool_submit` |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. Use Render Link for compute pool jobs |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session |
 | `open_launcher` | Opens the Computer Link window, or brings it to the front |
 | `wake_device` | Sends a Wake-on-LAN magic packet using saved Power dialog MAC/relay settings (or explicit `mac`/`via`), with optional `wait_online_seconds` — useful for waking sleeping T3 Code linked environments |
-| `pool_status` | One-shot overview of local and remote compute peers: hosting state, commit, direct/relay route, Wake-on-LAN availability, CPU/RAM, GPU/VRAM, locks, shared mount, and active jobs |
-| `pool_run` | Runs a command on the best machine (`auto`, `local`, or peer) with workspace sync (`sync_in`, `exclude`, `sync_delete`, `out`, `shared_dir`), returning exit code, bounded stdout/stderr, and output files |
-| `pool_submit` | Submits a detached async job (`run_id`) to `auto`, `local`, or a peer that survives SSH drops and tool timeouts |
-| `pool_jobs` | Lists active and recent detached pool jobs across local and online remote workers |
-| `pool_logs` | Reads bounded tail log output for a detached `run_id` |
-| `pool_wait` | Waits for a detached `run_id` to finish (up to `timeout_seconds`), optionally pulling `{out}` and returning output files and log tail |
-| `pool_cancel` | Cancels a running or queued detached job by `run_id` or `job` name |
-| `pool_map` | Fans out a non-Blender command template across pool machines with dynamic work-stealing (`items`, `items_file`, `glob`, `range`, `exclude`, `sync_delete`); Blender jobs must use single-job `pool_run` / `pool_submit` |
-| `pool_pipeline` | Executes a multi-stage parallel DAG pipeline across pool machines |
+| `preview_screen` | Returns a JPEG from a hosting `device`. Optional arguments are `monitor`, `width` (320–2560), `via` and `port`. |
+| `cl_<command>` | Runs a public command with a string array in `args`. See [CLI and MCP controls](../README.md#cli-and-mcp-controls). |
+| `cl_job` | Reads, sends input to or stops a background command by ID within this MCP connection. |
 | `computer_use_start` | Shows the agent one open app, on this computer or on a hosting `device`: a screenshot of that app's windows and its controls as numbered elements. See [Computer use](#computer-use) |
 | `computer_use_step` | Types and presses controls in that app (`lines`, such as `type #1 "text"` or `press #3`), then shows the result |
 | `computer_use_stop` | Ends the task |
@@ -1154,7 +1143,7 @@ pairing), the same as the terminal commands, so hosts still accept only your
 own devices. A session started by an agent logs to
 `agent-session-<device>.log` in Computer Link's data directory.
 
-Everything an agent sends to `cl mcp` is logged on the agent's computer. Run
+Computer Link records tool calls on the agent’s computer. Run
 `cl mcp log` to see the newest 50 tool calls: the UTC time, the agent, the tool
 and its arguments, and whether it worked. `-n 200` shows more, `--all` adds
 messages that run no tool, such as `tools/list`, and `--json` prints JSON. A
@@ -1166,7 +1155,7 @@ On Linux and macOS only your account can read the file. Command output isn't
 logged. Terminal commands an agent runs itself, such as `cl send`, don't go
 through `cl mcp` and aren't in the log.
 
-Text an agent types with `computer_use_step` is the exception: the log keeps only its length.
+For `computer_use_step`, the log keeps only the length of typed text. The `cl_*` tools omit `stdin` from the log. Other arguments can appear in full.
 
 ### Computer use
 
@@ -1304,8 +1293,7 @@ computer. The choice is shared with that computer: the other launcher shows
 it and uses it to connect back, so picking **LAN only** on either computer
 means LAN only in both directions. The newer choice wins. It reaches the other
 computer at the next device refresh (within about 15 seconds) when either
-computer is hosting. Backups use the choice for their computer, and Chrome
-sessions use the launcher's last choice. **Sessions** and the **Screen**
+computer is hosting. Backups use the choice for their computer. **Sessions** and the **Screen**
 preview show **Tailscale** for tunneled connections. For direct connections,
 they show the viewer's interface type (**Wi-Fi** or **Ethernet**), or **Local
 network** when the interface type is unknown.
@@ -1418,39 +1406,6 @@ When the check can't tell whether a rule applies, it reports the traffic as
 blocked rather than allowed. A `DENY` or `REJECT` row it can't read counts as
 blocking everything, and an `ALLOW` or `LIMIT` row it can't read doesn't
 count.
-
-## Chrome extension on Linux and Windows
-
-The [Chrome extension](chrome-extension/) lists your Tailscale devices, opens
-desktop sessions in the native Computer Link app. Chrome and Computer Link run on the client
-computer. Start Computer Link hosting on the remote computer and
-sign in to Tailscale with the same user on both.
-
-1. Set up Computer Link on the computer running Chrome. On Windows, double-click
-   **Setup Computer Link.cmd**. On Linux, run `cl config`. Both register the companion
-   Chrome uses to reach Computer Link. Administrator access is unnecessary.
-2. On `chrome://extensions`, enable **Developer mode**, then click **Load
-   unpacked** and select the `chrome-extension` folder. Windows setup opens
-   this page the first time.
-3. Open **Computer Link** from Chrome's Extensions menu. Choose
-   **Connect** for a desktop session. Use **View only** to watch a desktop
-   without sending keyboard or mouse input. Set **Remote port** to match the host.
-
-The extension talks to Computer Link through Chrome's native messaging API. It requests
-native messaging and local storage permissions. Chrome stores the remote port
-and view-only setting locally. Device status in the popup comes from Tailscale.
-
-Keep the Computer Link executable and extension folder in place after setup. If you
-move either one, set up Computer Link again or load the extension from its new location,
-respectively.
-
-On Linux, if Chrome uses a custom user data directory, pass
-`cl config --chrome-user-data-dir /path/to/user-data`. Find it in
-`chrome://version` as the parent directory of **Profile Path**. To remove the
-companion, run `cl uninstall` (with the same directory option, if you set one)
-or `.\computer-link.exe uninstall` on Windows, or use **Uninstall…** in the
-launcher's Setup dialog, then remove the extension from Chrome. The Setup
-dialog has a field for the user data directory too.
 
 ## Build
 

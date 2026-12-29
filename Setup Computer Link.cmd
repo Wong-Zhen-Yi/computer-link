@@ -9,8 +9,7 @@ rem it builds Computer Link from source first: it installs Git, the Visual
 rem Studio C++ build tools, Rust, GStreamer with its development files and
 rem pkg-config with winget when they are missing, gets the source from GitHub
 rem (or uses the git clone this file is in) and runs cargo. A build from a git
-rem clone updates itself later. Tailscale and the Chrome extension are left to
-rem you.
+rem clone updates itself later. Install Tailscale separately.
 
 set "repo_url=https://github.com/Wong-Zhen-Yi/computer-link.git"
 set "app=%~dp0computer-link.exe"
@@ -34,8 +33,6 @@ echo.
 echo Left for you:
 echo  - Tailscale: install it from https://tailscale.com/download/windows and sign
 echo    in with the same user as your other computers.
-echo  - Chrome extension (optional): on chrome://extensions turn on Developer mode,
-echo    click Load unpacked and select the chrome-extension folder.
 
 :finish
 pause
@@ -233,7 +230,7 @@ set "found=1"
 exit /b 0
 
 rem Puts an installed GStreamer on this window's Path, even before Windows
-rem reloads the Path. `computer-link config` then saves it for Chrome and shortcuts.
+rem reloads the Path. `computer-link config` then saves it for shortcuts.
 rem The winget installer puts GStreamer under %LOCALAPPDATA%\Programs for one
 rem user, or under Program Files for everyone, and records the folder in the
 rem registry. Older installers set GSTREAMER_1_0_ROOT_MSVC_X86_64 instead.

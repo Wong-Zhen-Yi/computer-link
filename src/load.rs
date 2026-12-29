@@ -431,38 +431,9 @@ async fn watch(
     shared: &Mutex<Shared>,
     repaint: &Repaint,
 ) -> Result<()> {
-    let opened = peer::open_route(device, port, route, Traffic::Desktop).await?;
-    let request = match opened.ticket {
-        Some(ticket) => Request::LanLoad { ticket },
-        None => Request::Load,
-    };
-    let (_send, mut recv) = peer::open_control_stream(&opened.conn, request).await?;
-    const OLD_HOST: &str = "this host doesn't report its load; update Computer Link on it";
-    let reply = tokio::time::timeout(Duration::from_secs(10), proto::read_msg(&mut recv))
-        .await
-        .context("the host did not answer")?
-        .context(OLD_HOST)?;
-    match reply {
-        Some(Reply::Load) => {}
-        Some(Reply::Refused(why)) => bail!("{why}"),
-        _ => bail!(OLD_HOST),
-    }
+    let (opened, _send, mut recv) = open_load(device, port, route).await?;
     loop {
-        let Some((load, hardware, activity, fans, activity_precision, jobs)) =
-            tokio::time::timeout(STALL, proto::read_load(&mut recv))
-                .await
-                .context("the host stopped sending its load")??
-        else {
-            bail!("the host stopped sending its load");
-        };
-        let reading = Reading {
-            load,
-            hardware,
-            activity,
-            fans,
-            activity_precision,
-            jobs,
-        };
+        let reading = next_reading(&mut recv).await?;
         let snap = snapshot_from(&reading);
         let idle = {
             let mut shared = shared.lock().unwrap();
@@ -475,6 +446,101 @@ async fn watch(
         }
         repaint();
     }
+}
+
+/// Takes one hardware, process, job, and fan snapshot from this computer
+/// (`device = None`) or a hosting device (`device = Some(...)`).
+pub(crate) async fn read_once(
+    device: Option<&str>,
+    port: u16,
+    route: Route,
+) -> Result<(String, Reading)> {
+    let Some(device) = device else {
+        let mut meter = Meter::new().await;
+        tokio::time::sleep(FIRST_AFTER).await;
+        let reading = meter.read().await;
+        return Ok(("this computer".into(), reading));
+    };
+    let (opened, _send, mut recv) = open_load(device, port, route).await?;
+    let reading = next_reading(&mut recv).await?;
+    opened.close_gracefully(b"load done").await;
+    Ok((device.to_owned(), reading))
+}
+
+async fn open_load(
+    device: &str,
+    port: u16,
+    route: Route,
+) -> Result<(peer::PeerConn, quinn::SendStream, quinn::RecvStream)> {
+    let opened = peer::open_route(device, port, route, Traffic::Desktop).await?;
+    let request = match opened.ticket {
+        Some(ticket) => Request::LanLoad { ticket },
+        None => Request::Load,
+    };
+    let (send, mut recv) = peer::open_control_stream(&opened.conn, request).await?;
+    const OLD_HOST: &str = "this host doesn't report its load; update Computer Link on it";
+    let reply = tokio::time::timeout(Duration::from_secs(10), proto::read_msg(&mut recv))
+        .await
+        .context("the host did not answer")?
+        .context(OLD_HOST)?;
+    match reply {
+        Some(Reply::Load) => {}
+        Some(Reply::Refused(why)) => bail!("{why}"),
+        _ => bail!(OLD_HOST),
+    }
+    Ok((opened, send, recv))
+}
+
+async fn next_reading(recv: &mut quinn::RecvStream) -> Result<Reading> {
+    let Some((load, hardware, activity, fans, activity_precision, jobs)) =
+        tokio::time::timeout(STALL, proto::read_load(recv))
+            .await
+            .context("the host stopped sending its load")??
+    else {
+        bail!("the host stopped sending its load");
+    };
+    Ok(Reading {
+        load,
+        hardware,
+        activity,
+        fans,
+        activity_precision,
+        jobs,
+    })
+}
+
+pub(crate) fn reading_to_json(target: &str, reading: &Reading) -> serde_json::Value {
+    let processes: Vec<serde_json::Value> = reading
+        .activity
+        .processes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let cpu_pct = reading
+                .activity_precision
+                .cpu_tenths
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|t| f64::from(t) / 10.0)
+                .or_else(|| p.cpu_percent.map(f64::from));
+            serde_json::json!({
+                "pid": p.pid,
+                "name": p.name,
+                "cpu_percent": cpu_pct,
+                "memory_bytes": p.memory,
+                "own": p.own,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "target": target,
+        "load": reading.load,
+        "hardware": reading.hardware,
+        "processes": processes,
+        "fans": reading.fans.fans,
+        "jobs": reading.jobs.jobs,
+    })
 }
 
 #[cfg(test)]

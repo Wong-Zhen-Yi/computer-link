@@ -318,6 +318,71 @@ impl Watcher {
     }
 }
 
+/// One-shot clipboard commands run in their own process.
+pub fn get_local() -> Result<String> {
+    match Clipboard::new()?.get_text() {
+        Ok(text) => Ok(text),
+        Err(Error::ContentNotAvailable) => Ok(String::new()),
+        Err(e) => Err(e).context("could not read the local clipboard"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_local(text: &str) -> Result<()> {
+    Clipboard::new()?
+        .set_text(text.to_owned())
+        .context("could not write to the local clipboard")
+}
+
+// X11 asks the owner for the text on each paste. Keep a detached owner
+// until the next copy, including on desktops without a clipboard manager.
+#[cfg(target_os = "linux")]
+pub fn set_local(text: &str) -> Result<()> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(std::env::current_exe()?);
+    crate::launcher::detach(&mut command);
+    let mut owner = command
+        .arg("clipboard-owner")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    owner.stdin.take().unwrap().write_all(text.as_bytes())?;
+    let mut ready = [0];
+    if owner.stdout.take().unwrap().read_exact(&mut ready).is_err() {
+        let _ = owner.wait();
+        anyhow::bail!("could not take ownership of the X11 clipboard");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn own_selection() -> Result<()> {
+    use std::io::Read;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    let mut text = String::new();
+    io::stdin()
+        .take(MAX_TEXT as u64 + 1)
+        .read_to_string(&mut text)?;
+    ensure!(text.len() <= MAX_TEXT, "clipboard text is too large");
+    let conn = ChangeDetector::open_x11().context("XFixes is unavailable")?;
+    let mut clipboard = Clipboard::new()?;
+    clipboard.set_text(text)?;
+    let mut ready = false;
+    loop {
+        if let Event::XfixesSelectionNotify(_) = conn.wait_for_event()? {
+            if ready {
+                return Ok(());
+            }
+            io::stdout().write_all(b"1")?;
+            io::stdout().flush()?;
+            ready = true;
+        }
+    }
+}
+
 /// Applies plain text received from another device to the local clipboard and
 /// records its digest in the shared origin file so local watchers and sessions
 /// do not relay it back.

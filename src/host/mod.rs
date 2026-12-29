@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 mod capture_timer;
-mod clipboard;
+pub(crate) mod clipboard;
 mod input;
 mod launch;
 mod updates;

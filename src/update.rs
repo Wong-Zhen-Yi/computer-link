@@ -11,7 +11,7 @@
 //!    don't matter, and the installed program is always a pushed commit;
 //! 3. replaces the program that is running (and the per-user copy on Linux);
 //! 4. runs `cl config` from the new program ([`reconfigure`]), without a
-//!    terminal, so per-user setup such as the Chrome companion and the MCP
+//!    terminal, so per-user setup such as the MCP
 //!    registrations follows the new version;
 //! 5. starts the new version in its place.
 //!
@@ -239,8 +239,6 @@ pub fn on_launch() -> Option<PathBuf> {
                     check_only: false,
                     yes: false,
                     keep_host: false,
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
-                    chrome_user_data_dir: None,
                 };
                 if let Err(e) = runtime.block_on(crate::config::run(options)) {
                     log::warn!("Computer Link setup: {e:#}");
@@ -1774,7 +1772,7 @@ pub fn failed_before(commit: &str) -> bool {
 
 /// Runs `cl config` from `exe`, the program an update just installed, so
 /// per-user setup (the installed copy and `cl` command, the startup entry,
-/// the Chrome companion, the MCP registrations, the Windows Path entry)
+/// the MCP registrations, the Windows Path entry)
 /// matches the new version.
 ///
 /// It runs without a terminal, so setup can't ask: it changes only Computer Link's

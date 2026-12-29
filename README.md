@@ -154,6 +154,32 @@ Keep the host's sound output separate from the virtual cable. **Mute** only sile
 - In the default **Transfers** view, drop files or folders anywhere in the launcher, use **Files** or **Folder**, or paste copied items. Review names and sizes, remove individual items, pick a destination folder on the host with **Choose folder…** (or reset with **Default**), then click **Send** beside the selected computer. In the folder picker, click the current folder to type a path, then use **Go** to check it before saving. Failed sends can be retried after fixing the destination, and **Browse and sync files** opens the two-pane browser. The optional **Detailed** layout keeps its quick-send behavior.
 - In **Choose Monitor**, click a numbered screen or its name to choose what the next connection captures. A checkmark marks the selection. **Primary** identifies the host’s main display. On supported Windows and Linux X11 hosts, drag screens to rearrange them or click a resolution to edit the display mode. Use **Keep changes** or **Undo** before the countdown ends. macOS hosts support capture selection with a read-only layout.
 
+## CLI and MCP controls
+
+Run `cl --help` for the command list. Each public command has an MCP tool named `cl_<command>`, with hyphens changed to underscores. For example, call `cl_activity` with `{"args":["--device","office"]}` for the same reading as `cl activity --device office`. Pass each argument separately, including paths with spaces. Use `{"args":["--help"]}` or `{"args":["start","--help"]}` for options. The original typed tools such as `start_session`, `send_files` and `run_command` remain available.
+
+| Task | CLI examples |
+| --- | --- |
+| View or control a desktop | `cl connect office --profile game --fps 120 --fullscreen`, `cl preview office screen.jpg --monitor 0` |
+| Check the host and end a session | `cl hosting status`, `cl hosting start office`, `cl hosting disconnect office`, `cl hosting autostart true` |
+| Inspect hardware and processes | `cl activity`, `cl activity --device office`, `cl stop-process PID NAME --device office` |
+| Adjust fans | `cl fan 65 --id FAN_ID --device office`, `cl fan auto --all --device office` |
+| Browse and transfer files | `cl files`, `cl files --device office`, `cl transfers`, `cl send --help`, `cl get --help`, `cl sync --help` |
+| Copy text | `cl clipboard get`, `printf hello \| cl clipboard set`, `printf hello \| cl clipboard send office`. The receiving host must enable clipboard sync. |
+| Schedule backups | `cl schedule add office ./work --every day`, `cl schedule list`, `cl schedule run 1`, `cl schedule every 1 week`, `cl schedule remove 1` |
+| Open a shell or app | `cl terminal --local`, `cl terminal office --ssh-fallback`, `cl launch office PROGRAM` |
+| Configure networking | `cl routes office lan`, `cl tailscale status`, `cl tailscale shields-up true`, `cl sharing`, `cl sharing PORT true` |
+| Manage services and preferences | `cl phone start`, `cl phone status`, `cl settings --clipboard-sync true`, `cl settings --auto-update true` |
+| Inspect coding agents | `cl agents`, `cl agents codex status`, `cl mcp log`, `cl computer-use session APP` |
+
+Use `cl preview office screen.jpg --watch` to refresh the same file as the desktop changes. MCP clients can call `preview_screen` with `{"device":"office"}` for an inline JPEG.
+
+Schedules run automatically while the launcher is open. Close it before editing schedules or running one manually so the two writers cannot overwrite one another. Internet sharing uses NetworkManager on Linux and ICS on Windows. macOS has read-only display layouts. Use `cl layout office` to get stable display paths, then pass a JSON command as one argument. For example, `cl layout office '{"Preset":{"name":"Desk"}}'` selects a preset. Use `cl monitors keep office` or `cl monitors revert office` during the host's countdown.
+
+For interactive MCP calls, start `cl_terminal` or `cl_connect` with `{"args":["office"],"background":true}`. Use the returned ID with `cl_job`. For example, `{"id":1,"stdin":"toggle-stats\n"}` toggles the viewer HUD, `{"id":1}` drains output and `{"id":1,"stop":true}` stops the local job. For clipboard writes, pass the actual text in `stdin`. For example, use `cl_clipboard` with `{"args":["send","office"],"stdin":"hello"}`.
+
+Only connect trusted MCP clients. These tools can open a local shell, read the clipboard, access files, change settings and control power. Computer-use grants are managed locally with `cl computer-use allow`. The CLI session prints JSON and reads one array of step strings per line until completion or EOF. MCP clients use `computer_use_start`, `computer_use_step` and `computer_use_stop` for this interaction.
+
 ## Compute pool & render offload
 
 Multi-machine render offload, compute pool scheduling (`pool`, `map`, `pipeline`, `pool_*` MCP tools), the load guard, the Renders monitor, and `scripts/render-offload/` have moved into the standalone **Render Link** repository (`render-link`), which uses Computer Link (`cl run`, `cl send`, `cl get`, `cl sync`, `cl devices`) as its LAN/Tailscale transport.
@@ -181,7 +207,7 @@ Multi-machine render offload, compute pool scheduling (`pool`, `map`, `pipeline`
 
 ## Documentation
 
-- [docs/reference.md](docs/reference.md) — Complete CLI, setup, LAN sessions, file transfer, coding agents (`cl mcp`), Chrome extension, and build/test manual
+- [docs/reference.md](docs/reference.md) — Complete CLI, setup, LAN sessions, file transfer, coding agents (`cl mcp`), and build/test manual
 - [docs/security.md](docs/security.md) & [SECURITY.md](SECURITY.md) — Threat model, setup changes, and vulnerability reporting
 - [docs/uninstall-and-support.md](docs/uninstall-and-support.md) — Full per-OS uninstall checklist, log locations, and issue reporting
 - [docs/design.md](docs/design.md) — Protocol and architecture design

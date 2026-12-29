@@ -47,6 +47,16 @@ struct Choices {
     peers: HashMap<String, Choice>,
 }
 
+/// All saved per-peer route choices, sorted by device name.
+pub fn list() -> Vec<(String, Choice)> {
+    let Ok(path) = path() else {
+        return Vec::new();
+    };
+    let mut items: Vec<(String, Choice)> = read(&path).peers.into_iter().collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    items
+}
+
 /// The choice saved for `peer`, a device's short name.
 pub fn get(peer: &str) -> Option<Choice> {
     get_in(&path().ok()?, peer)

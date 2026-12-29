@@ -19,6 +19,8 @@ fn cli(home: &Path, program: &str) -> Command {
         .env("RUST_LOG", "computer_link=info")
         // `cl config` checks/registers Computer Link with Claude Code, Codex, and T3 Code.
         // Keep all of them in the temporary home.
+        .env_remove("CHROME_CONFIG_HOME")
+        .env_remove("CHROME_USER_DATA_DIR")
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CODEX_HOME")
         .env_remove("T3_HOME")
@@ -210,31 +212,28 @@ fn config_installs_a_stable_terminal_command() {
 }
 
 #[test]
-fn config_registers_and_uninstall_removes_the_chrome_companion() {
+fn setup_and_uninstall_clean_up_only_the_legacy_companion() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
     fs::set_permissions(home, fs::Permissions::from_mode(0o700)).unwrap();
-    let chrome = home.join("chrome");
-    fs::create_dir_all(&chrome).unwrap();
-    let dir = chrome.to_str().unwrap();
-    let manifest = chrome.join("NativeMessagingHosts/com.computer_link.companion.json");
-
-    config(home, &["--chrome-user-data-dir", dir]);
-    let registered: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    let wrapper = fs::read_to_string(registered["path"].as_str().unwrap()).unwrap();
-    let installed = home.join("data/computer-link/bin/computer-link");
-    assert!(wrapper.contains(installed.to_str().unwrap()), "{wrapper}");
-    let rerun = config(home, &["--check", "--chrome-user-data-dir", dir]);
-    assert!(String::from_utf8_lossy(&rerun.stdout).contains("[ ok ] Chrome companion"));
-
-    assert_success(
-        cli(home, BIN)
-            .args(["uninstall", "--chrome-user-data-dir", dir])
-            .output()
-            .unwrap(),
-    );
-    assert!(!manifest.exists());
+    let dir = home.join("config/google-chrome/NativeMessagingHosts");
+    fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("com.computer_link.companion.json");
+    let wrapper = dir.join("com.computer_link.companion.sh");
+    let other = dir.join("other.json");
+    fs::write(&other, "other").unwrap();
+    for command in ["config", "uninstall"] {
+        fs::write(&manifest, "{}").unwrap();
+        fs::write(&wrapper, "#!/bin/sh").unwrap();
+        config(home, &["--check"]);
+        assert!(manifest.exists() && wrapper.exists());
+        let result = cli(home, BIN).arg(command).output().unwrap();
+        if command == "uninstall" {
+            assert_success(result);
+        }
+        assert!(!manifest.exists() && !wrapper.exists());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+    }
 }
 
 #[test]
@@ -493,4 +492,135 @@ fn trust_cli_toggles_require_approval_and_manages_pending_devices() {
     assert_success(list.clone());
     let stdout = String::from_utf8(list.stdout).unwrap();
     assert!(stdout.contains("Approved devices: none"), "{stdout}");
+}
+
+#[test]
+fn mcp_terminal_accepts_input_and_retires_completed_jobs() {
+    use serde_json::{Value, json};
+    let home = tempfile::tempdir().unwrap();
+    with_mcp(home.path(), |call| {
+        let mut invoke = |name: &str, args: Value| {
+            let reply = call(name, args);
+            assert_eq!(reply["isError"], false, "{reply}");
+            serde_json::from_str::<Value>(reply["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let job = invoke("cl_terminal", json!({"args":["--local"],"background":true}));
+        let mut output = String::new();
+        let mut result = invoke(
+            "cl_job",
+            json!({"id":job["id"],"stdin":"echo answer-$((6*7))\nexit\n"}),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            output.push_str(result["stdout"].as_str().unwrap());
+            if result["running"] == false {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{output}");
+            std::thread::sleep(Duration::from_millis(50));
+            result = invoke("cl_job", job.clone());
+        }
+        assert_eq!(result["exit_code"], 0);
+        assert!(output.contains("answer-42"), "{output}");
+        assert_eq!(call("cl_job", job)["isError"], true);
+    });
+}
+
+fn with_mcp(
+    home: &Path,
+    run: impl FnOnce(&mut dyn FnMut(&str, serde_json::Value) -> serde_json::Value),
+) {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    let mut child = cli(home, BIN)
+        .env("SHELL", "/bin/sh")
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |name: &str, arguments: Value| {
+        let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        writeln!(stdin, "{msg}").unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+    };
+    run(&mut call);
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn cli_and_mcp_share_preferences_and_validate_before_writing() {
+    use serde_json::{Value, json};
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = cli(home.path(), BIN).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    with_mcp(home.path(), |call| {
+        let set = call("cl_settings", json!({"args":["--clipboard-sync","true"]}));
+        assert_eq!(set["isError"], false, "{set}");
+        assert_eq!(run(&["settings"])["clipboard_sync"], true);
+        let invalid = call(
+            "cl_settings",
+            json!({"args":["--clipboard-sync","false","--port","0"]}),
+        );
+        assert_eq!(invalid["isError"], true);
+        assert_eq!(run(&["settings"])["clipboard_sync"], true);
+        let saved = run(&["routes", "office", "lan"]);
+        let read = call("cl_routes", json!({"args":["office"]}));
+        let reply: Value =
+            serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(reply["stdout"].as_str().unwrap()).unwrap(),
+            saved
+        );
+        let invalid = call(
+            "cl_clipboard",
+            json!({"args":["get"],"stdin":"never-log-this-value"}),
+        );
+        assert_eq!(invalid["isError"], true);
+        assert_eq!(
+            call("cl_host", json!({"args":["--managed"]}))["isError"],
+            true
+        );
+        assert_eq!(
+            call("cl_computer_use", json!({"args":["allow","--all","--yes"]}))["isError"],
+            true
+        );
+    });
+    let log =
+        fs::read_to_string(home.path().join("data/computer-link/mcp-commands.jsonl")).unwrap();
+    assert!(!log.contains("never-log-this-value"));
+}
+
+#[test]
+fn schedule_preserves_other_entries_and_rejects_unknown_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let schedule = |args: &[&str]| {
+        cli(home.path(), BIN)
+            .arg("schedule")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let folder = home.path().to_str().unwrap();
+    assert_success(schedule(&["add", "one", folder]));
+    assert_success(schedule(&["add", "two", folder, "--every", "week"]));
+    assert_success(schedule(&["every", "1", "hour"]));
+    assert!(!schedule(&["remove", "99"]).status.success());
+    assert_success(schedule(&["remove", "1"]));
+    let list: serde_json::Value = serde_json::from_slice(&schedule(&["list"]).stdout).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["device"], "two");
+    assert_eq!(list[0]["every"], "Week");
 }

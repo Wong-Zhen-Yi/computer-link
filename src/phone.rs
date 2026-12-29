@@ -584,7 +584,7 @@ impl Site {
             (&Method::GET, "/power/icon.png") => response(
                 StatusCode::OK,
                 "image/png",
-                include_bytes!("../chrome-extension/icons/128.png").as_slice(),
+                include_bytes!("../assets/icons/128.png").as_slice(),
             ),
             (&Method::GET, "/power/desktop") => response(
                 StatusCode::OK,

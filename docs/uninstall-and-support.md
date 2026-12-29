@@ -2,12 +2,14 @@
 
 ## Complete Removal Checklist
 
-Running `cl uninstall` (or clicking **Uninstall…** in **Setup and diagnostics…**) stops hosting and the phone power service, removes startup entries, and unregisters the Chrome native host and Claude Code and Codex MCP servers. It keeps your preferences, LAN keys, and received files. On Linux and macOS it also removes the installed copy and the managed `cl` link. Close the launcher before removing remaining files.
+Running `cl uninstall` (or clicking **Uninstall…** in **Setup and diagnostics…**) stops hosting and the phone power service, removes startup entries, and unregisters the Claude Code and Codex MCP servers. It keeps your preferences, LAN keys, and received files. On Linux and macOS it also removes the installed copy and the managed `cl` link. Close the launcher before removing remaining files.
+
+If you used the old Chrome extension, remove Computer Link from `chrome://extensions`. Setup and uninstall clean up the old native messaging registration. For a custom Chrome data directory on Linux or macOS, set `CHROME_USER_DATA_DIR` to its absolute path when running `cl config`.
 
 To remove **everything** from your computer, follow the checklist for your OS:
 
 ### Linux
-1. Run `cl uninstall` (stops the background host and removes `~/.local/share/computer-link/bin/`, `~/.local/bin/cl`, XDG autostart entries, Chrome companion, and MCP entries).
+1. Run `cl uninstall` (stops the background host and removes `~/.local/share/computer-link/bin/`, `~/.local/bin/cl`, XDG autostart entries, and MCP entries).
 2. Remove saved preferences, LAN keys, and logs:
    ```bash
    rm -rf "${XDG_DATA_HOME:-$HOME/.local/share}/computer-link"
@@ -20,7 +22,7 @@ To remove **everything** from your computer, follow the checklist for your OS:
    - **Shell profile:** remove the `# Added by Computer Link` `PATH` block from `~/.profile` / `~/.bashrc` / `~/.zshrc` if present.
 
 ### Windows
-1. Run `.\computer-link.exe uninstall` (removes Startup apps registration, Chrome companion, MCP entries, and offers to remove the Windows Firewall rule and the input helper).
+1. Run `.\computer-link.exe uninstall` (removes Startup apps registration, MCP entries, and offers to remove the Windows Firewall rule and the input helper).
 2. Remove the `computer-link.exe` and `cl.cmd` files you installed. If you built from source, remove the clone once you have saved any local work.
 3. Remove saved preferences, LAN keys, and logs:
    - Delete `%APPDATA%\computer-link`.
@@ -31,7 +33,7 @@ To remove **everything** from your computer, follow the checklist for your OS:
    - **Windows Firewall:** verify that the `Computer Link` and `Computer Link phone app` rules are gone. They use UDP and TCP respectively, on the configured host port.
 
 ### macOS
-1. Run `cl uninstall` (removes `~/.local/bin/cl`, `LaunchAgent` plists under `~/Library/LaunchAgents/`, Chrome companion, and MCP entries).
+1. Run `cl uninstall` (removes `~/.local/bin/cl`, `LaunchAgent` plists under `~/Library/LaunchAgents/`, and MCP entries).
 2. Remove saved preferences, LAN keys, and logs:
    ```bash
    rm -rf "$HOME/Library/Application Support/computer-link"

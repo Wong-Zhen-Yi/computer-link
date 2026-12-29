@@ -43,9 +43,6 @@ pub(super) struct Setup {
     confirm_uninstall: bool,
     /// Set by the Uninstall menu item, for `open_setup`.
     ask_uninstall: bool,
-    /// Chrome's user data directory, when it isn't the default.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    chrome_dir: String,
 }
 
 /// A line of `cl config` output.
@@ -208,15 +205,6 @@ impl Gui {
             Job::Fix => vec!["config".into(), "--yes".into(), "--keep-host".into()],
             Job::Uninstall => vec!["uninstall".into(), "--yes".into()],
         };
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        let args = {
-            let mut args = args;
-            let dir = self.setup.chrome_dir.trim();
-            if !dir.is_empty() {
-                args.push(format!("--chrome-user-data-dir={dir}"));
-            }
-            args
-        };
         match spawn(&args, ctx.clone()) {
             Ok(run) => {
                 let run = Run { job, ..run };
@@ -336,31 +324,6 @@ impl Gui {
                     start = Some(Job::Check);
                 }
             });
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            egui::CollapsingHeader::new(
-                RichText::new("Chrome companion")
-                    .small()
-                    .color(theme::MUTED),
-            )
-            .id_salt("setup_chrome")
-            .show(ui, |ui| {
-                let chrome_label = ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Chrome's user data folder, when Chrome doesn't use the default one.",
-                        )
-                        .small()
-                        .weak(),
-                    )
-                    .wrap(),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.setup.chrome_dir)
-                        .hint_text("Default")
-                        .desired_width(f32::INFINITY),
-                )
-                .labelled_by(chrome_label.id);
-            });
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             {
                 ui.add_space(4.0);
@@ -368,8 +331,8 @@ impl Gui {
                 ui.add_space(4.0);
                 if self.setup.confirm_uninstall {
                     let text = "Stop hosting and remove what setup added for this account: the \
-                                installed copy, the terminal command, the startup entry, the \
-                                Chrome companion and the coding agent tools. Your preferences \
+                                installed copy, the terminal command, the startup entry and \
+                                the coding agent tools. Your preferences \
                                 and shared folders are kept.";
                     ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap());
                     ui.horizontal(|ui| {

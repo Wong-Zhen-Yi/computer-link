@@ -2,8 +2,7 @@
 //! installs a newer commit in the background, then restarts the launcher on it.
 //!
 //! When automatic updates are enabled, the launcher keeps itself current without a click, because it is
-//! usually opened without a terminal (autostart, the tray, the Chrome
-//! extension), where a plain `cl`'s check doesn't run:
+//! usually opened without a terminal (autostart or the tray), where a plain `cl`'s check doesn't run:
 //!
 //! - It fetches when it opens, every [`CHECK_EVERY`] after, and as soon as
 //!   the source checkout's copy of the remote branch moves (a push or pull

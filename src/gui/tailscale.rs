@@ -469,6 +469,70 @@ fn computer_link_blocker(snapshot: &Snapshot) -> String {
     }
 }
 
+#[derive(clap::Subcommand)]
+pub(crate) enum Cli {
+    Status,
+    Configure,
+    Login,
+    Logout,
+    Running {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    ShieldsUp {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    AcceptDns {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    AcceptRoutes {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    ExitNodeAllowLan {
+        #[arg(action=clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    ClearExitNode,
+}
+
+impl Cli {
+    pub(crate) async fn run(self) -> Result<serde_json::Value> {
+        let result = execute(match self {
+            Self::Status => Action::Refresh,
+            Self::Configure => Action::ConfigureForComputerLink,
+            Self::Login => Action::Login,
+            Self::Logout => {
+                run_write(&["logout"]).await?;
+                Action::Refresh
+            }
+            Self::Running { enabled } => Action::SetRunning(enabled),
+            Self::ShieldsUp { enabled } => Action::SetShieldsUp(enabled),
+            Self::AcceptDns { enabled } => Action::SetAcceptDns(enabled),
+            Self::AcceptRoutes { enabled } => Action::SetAcceptRoutes(enabled),
+            Self::ExitNodeAllowLan { enabled } => Action::SetExitNodeAllowLan(enabled),
+            Self::ClearExitNode => Action::ClearExitNode,
+        })
+        .await;
+        let note = result.outcome?;
+        let state = result.snapshot?;
+        let prefs = state.prefs.as_ref();
+        Ok(serde_json::json!({
+            "state": state.backend_state,
+            "health": state.health,
+            "shields_up": state.shields_up(),
+            "accept_dns": prefs.map(|p|p.corp_dns),
+            "accept_routes": prefs.map(|p|p.route_all),
+            "exit_node": prefs.and_then(|p|p.exit_node()),
+            "exit_node_allow_lan": prefs.map(|p|p.exit_node_allow_lan_access),
+            "note": note,
+            "login_url": result.login_url
+        }))
+    }
+}
+
 async fn execute(action: Action) -> JobResult {
     let mut login_url = None;
     let (changed, outcome) = match action {

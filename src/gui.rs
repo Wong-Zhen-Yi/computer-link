@@ -12,21 +12,21 @@ use anyhow::{Context, Result};
 use eframe::egui;
 
 mod agents;
-mod backups;
+pub(crate) mod backups;
 mod choose_monitor;
 mod files;
 mod hardware;
 #[cfg(any(target_os = "linux", windows))]
-mod internet_sharing;
+pub(crate) mod internet_sharing;
 mod phone;
 mod power;
 mod screen;
 mod settings_page;
 mod setup;
 mod stopping;
-mod tailscale;
+pub(crate) mod tailscale;
 mod task;
-mod terminal;
+pub(crate) mod terminal;
 mod theme;
 mod tools;
 mod transfers;
@@ -60,12 +60,6 @@ const LOCAL_NETWORK_LABEL: &str = "Local network";
 /// Fallback selection key when Tailscale has not reported this machine's name yet.
 const THIS_COMPUTER: &str = "this computer";
 
-pub struct Launch {
-    pub address: String,
-    pub port: u16,
-    pub view_only: bool,
-}
-
 #[cfg(target_os = "linux")]
 pub fn display_configured() -> bool {
     ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
@@ -80,13 +74,6 @@ pub fn check_display() -> Result<()> {
         "the Computer Link window needs a graphical session. Run it from your desktop, or use `cl --help` for terminal commands"
     );
     Ok(())
-}
-
-/// Opens a window for one session. It does not count as the launcher.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-pub fn run(launch: Launch) -> Result<()> {
-    check_display()?;
-    open_window(Some(launch), None)
 }
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
@@ -112,7 +99,7 @@ pub fn open_launcher(signals: launcher::Signals) -> Result<()> {
             ensure_power_agent_running();
         }
     }
-    open_window(None, Some(signals))
+    open_window(signals)
 }
 
 /// Whether this user already has saved host settings or an installed copy of
@@ -148,12 +135,9 @@ fn clamp_initial_viewport(mut vb: egui::ViewportBuilder) -> egui::ViewportBuilde
     vb
 }
 
-fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Result<()> {
-    // A launcher an update restarted opens without taking focus, perhaps
-    // from a game, and stays minimized if the old one was.
-    let quiet = signals
-        .as_ref()
-        .and_then(|_| std::env::var(crate::update::QUIET_START_ENV).ok());
+fn open_window(signals: launcher::Signals) -> Result<()> {
+    // Preserve focus and minimization when an update restarts the launcher.
+    let quiet = std::env::var(crate::update::QUIET_START_ENV).ok();
     let minimized = quiet.as_deref() == Some("minimized");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -163,7 +147,7 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
             .with_min_inner_size(MIN_WINDOW_SIZE)
             .with_drag_and_drop(true)
             .with_active(quiet.is_none()),
-        persist_window: launch.is_none(),
+        persist_window: true,
         window_builder: Some(Box::new(clamp_initial_viewport)),
         ..Default::default()
     };
@@ -177,10 +161,7 @@ fn open_window(launch: Option<Launch>, signals: Option<launcher::Signals>) -> Re
                     .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
             let wake_ctx = cc.egui_ctx.clone();
-            app.launcher = signals.map(|s| s.start_background(move || wake_ctx.request_repaint()));
-            if let Some(launch) = launch {
-                app.launch(&cc.egui_ctx, launch);
-            }
+            app.launcher = Some(signals.start_background(move || wake_ctx.request_repaint()));
             Ok(Box::new(app))
         }),
     )
@@ -1131,7 +1112,6 @@ struct Gui {
     log: Log,
     show_log: bool,
     debug_logs: bool,
-    save_preferences: bool,
     notice: Option<String>,
     /// "Check for updates" and the update it may be installing.
     tools: tools::Tools,
@@ -1290,22 +1270,12 @@ impl Gui {
             log: Arc::default(),
             show_log: false,
             debug_logs: stored("debug_logs").as_deref() == Some("true"),
-            save_preferences: true,
             notice,
             tools: tools::Tools::default(),
             updates: updates::Updates::default(),
             remote_updates: Vec::new(),
             update_watch: updates::Watch::default(),
         })
-    }
-
-    fn launch(&mut self, ctx: &egui::Context, launch: Launch) {
-        self.save_preferences = false;
-        self.remote_port = launch.port;
-        self.manual_target = true;
-        self.selection.device = launch.address.clone();
-        self.view_only = launch.view_only;
-        self.connect(ctx, launch.address.clone(), launch.address);
     }
 
     /// Reloads the device list from Tailscale and asks each online device
@@ -2644,14 +2614,7 @@ impl eframe::App for Gui {
         }
     }
 
-    fn persist_egui_memory(&self) -> bool {
-        self.save_preferences
-    }
-
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if !self.save_preferences {
-            return;
-        }
         storage.set_string("view_only", self.view_only.to_string());
         storage.set_string("game_fullscreen", self.game_fullscreen.to_string());
         storage.set_string("system_keys", self.system_keys.as_arg().into());

@@ -475,6 +475,15 @@ fn data_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub(crate) fn lock_for_schedule() -> Result<File> {
+    let file = lock_file(&data_dir()?, INSTANCE)?;
+    anyhow::ensure!(
+        try_lock(&file)?,
+        "close the launcher before editing or running scheduled backups"
+    );
+    Ok(file)
+}
+
 fn lock_file(dir: &Path, name: &str) -> Result<File> {
     OpenOptions::new()
         .read(true)

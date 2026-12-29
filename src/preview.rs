@@ -66,7 +66,7 @@ pub async fn serve(
     let Ok(_slot) = SLOTS.try_acquire() else {
         return refuse(&mut send, "too many screen previews are open".into()).await;
     };
-    let max_width = max_width.clamp(320, 3840);
+    let max_width = max_width.clamp(320, MAX_WIDTH);
     let resting = RESTS.lock().unwrap().refusal(monitor, Instant::now());
     if let Some(why) = resting.filter(|_| !*paused.borrow()) {
         log::debug!("refused a screen preview without trying: {why}");
@@ -621,59 +621,30 @@ async fn write_preview_hello(
     }
 }
 
-/// One JPEG of a host's screen, over Tailscale. Fails when the host can't show
-/// it, as while somebody is using its desktop.
-pub async fn still(address: std::net::SocketAddr, monitor: Option<u32>) -> Result<Vec<u8>> {
-    let endpoint = crate::net::client()?;
-    let conn = crate::client::open(&endpoint, address).await?;
-    let picture = tokio::time::timeout(Duration::from_secs(12), async {
-        let (mut send, mut recv) = conn.open_bi().await?;
-        let request = Request::Preview { max_width: 1280 };
-        write_preview_hello(&mut send, request, monitor).await?;
-        match proto::read_msg(&mut recv).await? {
-            Some(Reply::Preview) => {}
-            Some(Reply::Refused(why)) => bail!(Refused(why)),
-            _ => bail!("this host can't show its screen yet; update Computer Link on it"),
-        }
-        let mut len = [0u8; 4];
-        recv.read_exact(&mut len).await?;
-        let len = u32::from_le_bytes(len) as usize;
-        ensure!(len > 0, "its desktop is in use");
-        ensure!(
-            len <= proto::MAX_FRAME,
-            "the host sent a picture of {len} bytes"
-        );
-        let mut jpeg = vec![0; len];
-        recv.read_exact(&mut jpeg).await?;
-        Ok(jpeg)
-    })
-    .await;
-    conn.close(0u32.into(), b"preview closed");
-    picture.context("the host did not send a picture")?
-}
-
-/// One preview connection. Returns `Ok` when the launcher stopped showing it.
-async fn watch(
+/// Open the same preview stream for the launcher, CLI and MCP.
+async fn open_preview(
     device: &str,
     port: u16,
     route: Route,
     monitor: Option<u32>,
-    shared: &Mutex<Shared>,
-    repaint: &Repaint,
-) -> Result<()> {
+    max_width: u32,
+) -> Result<(PreviewConnection, quinn::SendStream, quinn::RecvStream)> {
     let connection =
         PreviewConnection(peer::open_route(device, port, route, Traffic::Desktop).await?);
-    let opened = &connection.0;
-    let request = match opened.ticket {
-        Some(ticket) => Request::LanPreview {
-            ticket,
-            max_width: MAX_WIDTH,
-        },
-        None => Request::Preview {
-            max_width: MAX_WIDTH,
-        },
+    let request = match connection.0.ticket {
+        Some(ticket) => Request::LanPreview { ticket, max_width },
+        None => Request::Preview { max_width },
     };
-    let (mut send, mut recv) = opened.conn.open_bi().await?;
+    let (send, recv) = begin_preview(&connection.0.conn, request, monitor).await?;
+    Ok((connection, send, recv))
+}
+
+async fn begin_preview(
+    conn: &quinn::Connection,
+    request: Request,
+    monitor: Option<u32>,
+) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+    let (mut send, mut recv) = conn.open_bi().await?;
     write_preview_hello(&mut send, request, monitor).await?;
     const OLD_HOST: &str = "this host can't show its screen yet; update Computer Link on it";
     let reply = tokio::time::timeout(Duration::from_secs(15), proto::read_msg(&mut recv))
@@ -685,26 +656,96 @@ async fn watch(
         Some(Reply::Refused(why)) => bail!(Refused(why)),
         _ => bail!(OLD_HOST),
     }
+    Ok((send, recv))
+}
+
+/// A zero-length keepalive means the picture has not changed.
+async fn next_picture(recv: &mut quinn::RecvStream) -> Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    tokio::time::timeout(STALL, recv.read_exact(&mut len))
+        .await
+        .context("the host stopped sending pictures")??;
+    let len = u32::from_le_bytes(len) as usize;
+    ensure!(
+        len <= proto::MAX_FRAME,
+        "the host sent a picture of {len} bytes"
+    );
+    if len > 0 {
+        let mut jpeg = vec![0; len];
+        tokio::time::timeout(STALL, recv.read_exact(&mut jpeg))
+            .await
+            .context("the host stopped sending pictures")??;
+        Ok(Some(jpeg))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) async fn capture_frame(
+    device: &str,
+    port: u16,
+    route: Route,
+    monitor: Option<u32>,
+    max_width: u32,
+) -> Result<Vec<u8>> {
+    let (_connection, _send, mut recv) =
+        open_preview(device, port, route, monitor, max_width).await?;
+    next_picture(&mut recv)
+        .await?
+        .context("the host sent no picture")
+}
+
+pub(crate) async fn watch_file(
+    device: &str,
+    port: u16,
+    route: Route,
+    monitor: Option<u32>,
+    max_width: u32,
+    path: &std::path::Path,
+) -> Result<()> {
+    use std::io::Write;
+    let (_connection, _send, mut recv) =
+        open_preview(device, port, route, monitor, max_width).await?;
+    loop {
+        if let Some(jpeg) = next_picture(&mut recv).await? {
+            crate::settings::atomic_write(path, |file| Ok(file.write_all(&jpeg)?))?;
+        }
+    }
+}
+
+/// One JPEG of a host's screen, over Tailscale. Fails when the host can't show
+/// it, as while somebody is using its desktop.
+pub async fn still(address: std::net::SocketAddr, monitor: Option<u32>) -> Result<Vec<u8>> {
+    let endpoint = crate::net::client()?;
+    let conn = crate::client::open(&endpoint, address).await?;
+    let (_send, mut recv) =
+        begin_preview(&conn, Request::Preview { max_width: 1280 }, monitor).await?;
+    let picture = next_picture(&mut recv)
+        .await?
+        .context("the host sent no picture");
+    conn.close(0u32.into(), b"preview closed");
+    picture
+}
+
+/// One preview connection. Returns `Ok` when the launcher stopped showing it.
+async fn watch(
+    device: &str,
+    port: u16,
+    route: Route,
+    monitor: Option<u32>,
+    shared: &Mutex<Shared>,
+    repaint: &Repaint,
+) -> Result<()> {
+    let (connection, _send, mut recv) =
+        open_preview(device, port, route, monitor, MAX_WIDTH).await?;
+    let opened = &connection.0;
     shared.lock().unwrap().status = Status::Live(opened.via);
     repaint();
 
     let mut last: Option<Arc<Vec<u8>>> = None;
     let mut decoded_for = [0, 0];
     loop {
-        let mut len = [0u8; 4];
-        tokio::time::timeout(STALL, recv.read_exact(&mut len))
-            .await
-            .context("the host stopped sending pictures")??;
-        let len = u32::from_le_bytes(len) as usize;
-        ensure!(
-            len <= proto::MAX_FRAME,
-            "the host sent a picture of {len} bytes"
-        );
-        if len > 0 {
-            let mut jpeg = vec![0; len];
-            tokio::time::timeout(STALL, recv.read_exact(&mut jpeg))
-                .await
-                .context("the host stopped sending pictures")??;
+        if let Some(jpeg) = next_picture(&mut recv).await? {
             last = Some(Arc::new(jpeg));
             decoded_for = [0, 0];
         }
@@ -820,26 +861,17 @@ mod tests {
 
             let endpoint = crate::net::client()?;
             let conn = crate::client::open(&endpoint, addr).await?;
-            let (mut send, mut recv) = conn.open_bi().await?;
             let request = Request::Preview { max_width: 1280 };
-            let hello = Hello {
-                version: proto::VERSION,
-                request,
-            };
-            proto::write_msg(&mut send, &hello).await?;
-            let reply = proto::read_msg(&mut recv).await?;
-            assert!(matches!(reply, Some(Reply::Preview)), "{reply:?}");
-            let mut frames = Vec::new();
-            for _ in 0..2 {
-                let mut len = [0; 4];
-                recv.read_exact(&mut len).await?;
-                let mut jpeg = vec![0; u32::from_le_bytes(len) as usize];
-                recv.read_exact(&mut jpeg).await?;
-                frames.push(jpeg);
-            }
+            let (_send, mut recv) = begin_preview(&conn, request, None).await?;
+            let jpeg = next_picture(&mut recv)
+                .await?
+                .context("missing first frame")?;
             // A still screen is sent once, then reported unchanged.
-            assert!(frames[1].is_empty(), "the second picture was resent");
-            let picture = decode(&frames[0], [640, 640])?;
+            assert!(
+                next_picture(&mut recv).await?.is_none(),
+                "the second picture was resent"
+            );
+            let picture = decode(&jpeg, [640, 640])?;
             assert_eq!(picture.screen[0], 1280);
             assert_eq!(picture.width, 640);
             assert_eq!(picture.rgba.len(), picture.width * picture.height * 4);

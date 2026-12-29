@@ -2,7 +2,7 @@
 
 Other Claude notes
 
-Computer Link (formerly Open Remote Desktop, ORD) provides remote desktop and file transfer between your own computers. A single binary, `computer-link` (installed as the terminal command `cl`; `PROGRAM` and `COMMAND` in `src/lib.rs`), is the host, client, launcher GUI, setup tool and Chrome native-messaging companion. Linux X11 is the primary target. The Windows and macOS paths are experimental and only partly tested. `docs/design.md` is the design doc, and `docs/always-on-hosting.md` is the spec for background hosting.
+Computer Link (formerly Open Remote Desktop, ORD) provides remote desktop and file transfer between your own computers. A single binary, `computer-link` (installed as the terminal command `cl`; `PROGRAM` and `COMMAND` in `src/lib.rs`), is the host, client, launcher GUI and setup tool. Linux X11 is the primary target. The Windows and macOS paths are experimental and only partly tested. `docs/design.md` is the design doc, and `docs/always-on-hosting.md` is the spec for background hosting.
 
 ## Commands
 
@@ -33,7 +33,7 @@ Running `computer-link config` (without `--check`) installs the build as `~/.loc
 - **Client routing.** `client::connect` picks the path from `lan::Route` (`--via auto|lan|tailscale`, set by the launcher's "Connect over" buttons and saved in eframe storage under `route`). Auto pairs over Tailscale, races QUIC connects to every host address that shares a subnet with this machine (`lan::routes`), and falls back to a normal Tailscale `Session` if none of them answer. `client::locate` finds the host on Tailscale or in the saved pairings, and `client::open_lan` uses the saved pairing when Tailscale is down, doesn't list the host, reports it offline, or pairing fails.
 - **Host lifecycle.** The endpoint starts without waiting for Tailscale, so paired LAN viewers can connect while it is down. `follow_tailscale` updates the identity in place, and the endpoint is rebuilt only when a different Tailscale user signs in. Only one desktop session runs at a time (the `busy` flag). Startup tries each encoder in turn within a shared 12 s budget (`START_BUDGET`) so the client's 15 s reply timeout still holds. Standalone file transfers run independently of the desktop session slot.
 - **Media.** `media.rs` holds the per-OS GStreamer pipeline strings and the encoder/decoder candidate lists. `profile.rs` holds the presets: Work and Game are the same preset, and Video is hidden and adds a playout delay.
-- **Setup.** `config.rs` has a shared check flow plus `linux`/`windows`/`other` modules. It never changes the system without confirming first (or `--yes`). It manages the ufw rule, the Windows Firewall rule (`netsh`, elevated through PowerShell), PATH entries and the Chrome companion registration (`chrome.rs`; the extension lives in `chrome-extension/`).
+- **Setup.** `config.rs` has a shared check flow plus `linux`/`windows`/`other` modules. It never changes the system without confirming first (or `--yes`). It manages the ufw rule, the Windows Firewall rule (`netsh`, elevated through PowerShell) and PATH entries.
 
 ## Conventions
 

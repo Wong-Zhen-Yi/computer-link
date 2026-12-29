@@ -2,9 +2,9 @@
 //! schedule while it is open.
 //!
 //! A backup is an ordinary one-way push (`sync::once`) that never deletes,
-//! so files removed here stay on the host. Backups run in the launcher's own
-//! runtime, one at a time, and only in the launcher (not in a window opened
-//! for one session). The list and when each last ran are kept in
+//! so files removed here stay on the host. The launcher runs due backups one
+//! at a time. The CLI can run one manually while the launcher is closed.
+//! The list and when each last ran are kept in
 //! `backups.json` in the data folder, so a backup that came due while the
 //! launcher was closed runs soon after it opens.
 
@@ -30,8 +30,8 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// The height of a row in the backups card.
 pub(super) const ROW: f32 = 52.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Every {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+pub(crate) enum Every {
     Hour,
     SixHours,
     #[default]
@@ -87,6 +87,23 @@ pub(super) struct Backup {
 }
 
 impl Backup {
+    fn record(&mut self, started: i64, report: Result<sync::Report>) -> Outcome {
+        let (ok, text) = match report {
+            Ok(r) => (r.failed.is_empty(), format!("{} over {}", r.summary, r.via)),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        if ok {
+            self.last_ok = Some(started);
+        }
+        let outcome = Outcome {
+            at: now(),
+            ok,
+            text,
+        };
+        self.outcome = Some(outcome.clone());
+        outcome
+    }
+
     /// Whether the backup should run at `now`: its interval has passed since
     /// the last good run, and a failure is at least `RETRY` old.
     pub(super) fn due(&self, now: i64) -> bool {
@@ -153,6 +170,108 @@ fn store(path: &Path, list: &[Backup]) -> Result<()> {
         serde_json::to_writer_pretty(file, list)?;
         Ok(())
     })
+}
+
+#[derive(clap::Subcommand)]
+pub(crate) enum Schedule {
+    List,
+    Add {
+        device: String,
+        folder: PathBuf,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long, value_enum, default_value = "day")]
+        every: Every,
+    },
+    Remove {
+        id: u64,
+    },
+    Every {
+        id: u64,
+        #[arg(value_enum)]
+        every: Every,
+    },
+    Run {
+        id: u64,
+    },
+}
+
+impl Schedule {
+    pub(crate) async fn run(self) -> Result<serde_json::Value> {
+        let path = path()?;
+        if matches!(self, Self::List) {
+            return Ok(serde_json::to_value(load(&path)?)?);
+        }
+        let _guard = crate::launcher::lock_for_schedule()?;
+        let mut list = load(&path)?;
+        match self {
+            Self::List => unreachable!(),
+            Self::Add {
+                device,
+                folder,
+                remote,
+                every,
+            } => {
+                let folder = folder.canonicalize()?;
+                anyhow::ensure!(
+                    folder.is_dir() && !device.trim().is_empty(),
+                    "expected a device and directory"
+                );
+                let id = list
+                    .iter()
+                    .map(|b| b.id)
+                    .max()
+                    .unwrap_or_default()
+                    .checked_add(1)
+                    .context("no available backup ID")?;
+                list.push(Backup {
+                    id,
+                    device,
+                    folder,
+                    remote,
+                    every,
+                    last_ok: None,
+                    outcome: None,
+                });
+            }
+            Self::Remove { id } => {
+                let index = list
+                    .iter()
+                    .position(|b| b.id == id)
+                    .context("unknown backup")?;
+                list.remove(index);
+            }
+            Self::Every { id, every } => {
+                list.iter_mut()
+                    .find(|b| b.id == id)
+                    .context("unknown backup")?
+                    .every = every
+            }
+            Self::Run { id } => {
+                let backup = list
+                    .iter_mut()
+                    .find(|b| b.id == id)
+                    .context("unknown backup")?;
+                let opts = sync::Options::new(
+                    backup.device.clone(),
+                    crate::settings::Settings::read()?.port,
+                    crate::routes::get(&backup.device).map_or(crate::lan::Route::Auto, |c| c.route),
+                    &backup.folder,
+                    backup.remote.as_deref(),
+                    false,
+                    sync::Job::default(),
+                )?;
+                let started = now();
+                let report = sync::once(&opts).await;
+                let outcome = backup.record(started, report);
+                store(&path, &list)?;
+                anyhow::ensure!(outcome.ok, "{}", outcome.text);
+                return Ok(serde_json::to_value(outcome)?);
+            }
+        }
+        store(&path, &list)?;
+        Ok(serde_json::to_value(list)?)
+    }
 }
 
 /// `last` as "just now", "5 min ago", "3 h ago" or "2 days ago".
@@ -346,19 +465,11 @@ impl Gui {
         let Some(backup) = self.backups.list.iter_mut().find(|b| b.id == id) else {
             return;
         };
-        let (ok, text) = match report {
-            Ok(r) => (r.failed.is_empty(), format!("{} over {}", r.summary, r.via)),
-            Err(e) => (false, format!("{e:#}")),
-        };
-        push_log(&self.log, format!("backup: {}: {text}", backup.name()));
-        if ok {
-            backup.last_ok = Some(started);
-        }
-        backup.outcome = Some(Outcome {
-            at: now(),
-            ok,
-            text,
-        });
+        let outcome = backup.record(started, report);
+        push_log(
+            &self.log,
+            format!("backup: {}: {}", backup.name(), outcome.text),
+        );
         self.save_backups();
     }
 }

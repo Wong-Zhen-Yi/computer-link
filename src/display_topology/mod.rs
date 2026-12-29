@@ -318,7 +318,11 @@ fn print_state(state: &DisplayState) {
     }
 }
 
-async fn request(device: Option<&str>, port: u16, command: DisplayCommand) -> Result<DisplayState> {
+pub(crate) async fn request(
+    device: Option<&str>,
+    port: u16,
+    command: DisplayCommand,
+) -> Result<DisplayState> {
     match device {
         None => execute(command),
         Some(device) => request_remote(device, port, command).await,
