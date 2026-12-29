@@ -95,6 +95,7 @@ pub fn askpass(prompt: &str) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Computer Link setup")
+            .with_icon(super::window_icon()?)
             .with_app_id(crate::settings::APP_ID)
             .with_inner_size([420.0, 210.0])
             .with_min_inner_size([320.0, 180.0]),

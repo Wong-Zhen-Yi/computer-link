@@ -526,9 +526,12 @@ impl Gui {
                 let width = ui.available_width();
                 let roomy = width >= 760.0;
                 ui.horizontal_centered(|ui| {
-                    widgets::tile(ui, Icon::Monitor, 26.0, theme::ACCENT, theme::ACCENT_INK);
+                    let logo = egui::Image::new((self.logo.id(), egui::Vec2::splat(26.0)));
                     if width >= 620.0 {
+                        ui.add(logo);
                         ui.label(RichText::new("Computer Link").font(theme::semibold(14.0)));
+                    } else {
+                        ui.add(logo.alt_text("Computer Link"));
                     }
                     if roomy {
                         ui.label(RichText::new(crate::update::version_label()).color(theme::FAINT))

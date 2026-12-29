@@ -121,6 +121,12 @@ fn is_machine_configured() -> bool {
 const DEFAULT_WINDOW_SIZE: [f32; 2] = [1380.0, 850.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [560.0, 420.0];
 
+fn window_icon() -> Result<egui::IconData> {
+    Ok(eframe::icon_data::from_png_bytes(include_bytes!(
+        "../assets/icons/128.png"
+    ))?)
+}
+
 /// Ensure a persisted window size (for example one saved while minimized) never
 /// opens smaller than the minimum size.
 fn clamp_initial_viewport(mut vb: egui::ViewportBuilder) -> egui::ViewportBuilder {
@@ -142,6 +148,7 @@ fn open_window(signals: launcher::Signals) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Computer Link")
+            .with_icon(window_icon()?)
             .with_app_id(APP_ID)
             .with_inner_size(DEFAULT_WINDOW_SIZE)
             .with_min_inner_size(MIN_WINDOW_SIZE)
@@ -973,6 +980,7 @@ struct LoadWatch {
 }
 
 struct Gui {
+    logo: egui::TextureHandle,
     /// Restart and focus requests, when this window is the launcher.
     launcher: Option<launcher::SignalWatcher>,
     rt: tokio::runtime::Runtime,
@@ -1136,7 +1144,17 @@ impl Gui {
             Ok(settings) => (settings, None),
             Err(e) => (Settings::default(), Some(format!("{e:#}"))),
         };
+        let icon = window_icon()?;
+        let logo = cc.egui_ctx.load_texture(
+            "computer-link-logo",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         Ok(Self {
+            logo,
             launcher: None,
             rt: crate::compact_runtime(2)?,
             tailnet: Arc::default(),
