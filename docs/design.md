@@ -86,7 +86,7 @@ partly tested. The Windows host and client are experimental and untested.
 | `src/gui/backups.rs` | Scheduled backups in the launcher: the saved list (`backups.json`), when each is due, running them with `sync::once`, and the Backups card |
 | `src/transfer.rs` | Sending files to a host's received-files folder or a folder the sender picks, over the LAN or Tailscale (`cl send`, drops on the session window or launcher), resuming interrupted large files, and listing a host's folders |
 | `src/mcp/log.rs` | `mcp-commands.jsonl`, the log of everything agents send to `cl mcp`, `cl mcp log`, which prints it, and `activity`, which turns its tail into `proto::AgentActivity` for the launcher's Agents view |
-| `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
+| `src/computer_use.rs` | `cl computer-use` and the MCP `computer_use_*` tools: one app at a time through the optional foreground adapter or Freefall, with the agent as its planner model (`relay`), on this computer (`Desk`) or a host (`Remote`, `serve`) |
 | `src/mcp.rs`, `src/mcp/launch.rs`, `src/agents.rs` | `cl mcp`, the MCP server for coding agents (JSON-RPC over stdio: devices, file sending, `launch_app`, sessions, launcher), and registering it with Claude Code and Codex from `cl config` |
 
 ## Stack
@@ -1956,6 +1956,18 @@ server isn't used, because on Linux and Windows it can only do dry runs.
   checks it on the computer being controlled.
 - The AppImage is unpacked once per version, because it can only start its
   programs on a fixed port and its Python starts slowly from the mounted image.
+
+The optional `foreground` start argument selects a separate grant list,
+`Settings::foreground_apps`. Wildcards only apply to background sessions.
+The host starts the embedded Python adapter in its foreground virtual
+environment and holds an exclusive file lock for the session. On Linux X11
+the adapter tries linux-computer-use, then mcp-pyautogui. Windows and macOS
+use the latter. Selection ends with the first captured image. Any error
+after that ends the session without replaying input. The adapter checks
+the active process, window and bounds before each action and checks the
+top window at the click point. PyAutoGUI saves a full-screen image in a
+private temporary directory. Only the window crop goes to the agent.
+Freefall permissions and refusals never trigger foreground fallback.
 
 `Request::ComputerUse` (Tailscale only, like `Launch`) opens a connection for
 one agent. After `Reply::ComputerUse` its stream carries tool calls and answers

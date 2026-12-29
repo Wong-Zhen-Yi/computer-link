@@ -36,9 +36,10 @@ pub struct Settings {
     /// Require explicit per-device approval on this host before a Tailscale
     /// peer (or saved LAN pairing) can connect.
     pub require_device_approval: bool,
-    /// Apps on this computer that coding agents may see and operate through
-    /// `cl mcp`. Empty turns computer use off.
+    /// Apps coding agents can use in the background through Freefall.
     pub computer_use_apps: Vec<String>,
+    /// Separate, explicit permission to use the real pointer and keyboard.
+    pub foreground_apps: Vec<String>,
     /// Freefall's AppImage or install folder. `None` looks in the usual place.
     pub freefall: Option<PathBuf>,
 }
@@ -57,6 +58,7 @@ impl Default for Settings {
             auto_update: false,
             require_device_approval: false,
             computer_use_apps: Vec::new(),
+            foreground_apps: Vec::new(),
             freefall: None,
         }
     }

@@ -1114,7 +1114,7 @@ T3 Code can use it to work with your devices.
 | `preview_screen` | Returns a JPEG from a hosting `device`. Optional arguments are `monitor`, `width` (320–2560), `via` and `port`. |
 | `cl_<command>` | Runs a public command with a string array in `args`. See [CLI and MCP controls](../README.md#cli-and-mcp-controls). |
 | `cl_job` | Reads, sends input to or stops a background command by ID within this MCP connection. |
-| `computer_use_start` | Shows the agent one open app, on this computer or on a hosting `device`: a screenshot of that app's windows and its controls as numbered elements. See [Computer use](#computer-use) |
+| `computer_use_start` | Shows the agent one open app, on this computer or on a hosting `device`: a screenshot with numbered controls in Freefall, or a window image with `foreground: true`. See [Computer use](#computer-use) |
 | `computer_use_step` | Types and presses controls in that app (`lines`, such as `type #1 "text"` or `press #3`), then shows the result |
 | `computer_use_stop` | Ends the task |
 
@@ -1164,8 +1164,8 @@ is hosting. It is off until you allow an app, on the computer that has it:
 
 ```sh
 cl computer-use allow gedit   # one app, by its program name
-cl computer-use allow --all   # any app
-cl computer-use               # what is allowed, and whether Freefall is found
+cl computer-use allow --all   # background access to any app
+cl computer-use               # grants and installed tools
 cl computer-use deny gedit
 cl computer-use off
 ```
@@ -1174,7 +1174,7 @@ cl computer-use off
 sees goes to the company that runs its model, such as Anthropic or OpenAI. No other company gets
 it. Changes apply from the next task, without a restart.
 
-Computer Link uses [Freefall](https://github.com/walidboulanouar/freefall) 0.3 or later for this,
+By default, Computer Link uses [Freefall](https://github.com/walidboulanouar/freefall) 0.3 or later for this,
 which you install on the computer to be controlled:
 
 | | Install | What works |
@@ -1194,6 +1194,64 @@ you update it.
 - Press Esc twice on the controlled computer to stop. A task also ends when its agent quits, after
   5 minutes without a step, or after 30 minutes.
 - Without Freefall, or on a Mac, everything else in Computer Link works as before.
+
+### Foreground control
+
+Use this mode only when you want an agent to operate the focused window with
+your real pointer and keyboard. It needs a separate, app-specific grant, even
+if you already allowed all apps in Freefall.
+
+```sh
+cl computer-use allow gedit --foreground
+cl computer-use session gedit --foreground
+```
+
+Use the program's process name. Keep that window focused and fully on screen
+when starting the session and during each step. For MCP, pass `foreground: true`
+to `computer_use_start`. For a remote computer, add `--device NAME` to the CLI
+session or set `device` on the MCP call. Only remote sessions accept `--port`.
+The host checks its own grants and runs its own tools. `deny APP` removes named
+grants in both modes. `off` clears all grants.
+
+The first response names the selected server. Each step accepts one line.
+These examples are JSON arrays for CLI stdin or the MCP `lines` argument.
+
+```json
+["click 80 45"]
+["type \"hello\""]
+["done"]
+```
+
+Coordinates start at the image's top left. Text is limited to 1–256 printable
+ASCII characters per step. A change of window or geometry detected before input
+ends the session. Focus can still change during input. The image may include
+overlays or sensitive text. There is no Freefall confirmation or double-Esc
+shortcut. End the session with `computer_use_stop` or close CLI stdin.
+
+#### Foreground installation
+
+On the computer being controlled, run `cl computer-use status` to find the
+foreground environment's `bin` or `Scripts` directory. Create a Python 3.11+
+virtual environment in its **parent** directory. For example, on Linux X11
+with Python, venv, Tk, PyGObject, AT-SPI, xdotool, ImageMagick and scrot installed:
+
+```sh
+envdir="${XDG_DATA_HOME:-$HOME/.local/share}/computer-link/foreground"
+python3 -m venv --system-site-packages "$envdir"
+"$envdir/bin/python" -m pip install 'mcp>=1.30,<2' 'mcp-pyautogui==0.0.6' 'pywinctl==0.4.1' 'pillow>=10' psutil
+"$envdir/bin/python" -m pip install --no-deps 'git+https://github.com/tyy130/linux-computer-use.git@24a06c4b2f2cd902efdbfddd2bba24b68d8be8dc'
+```
+
+On Linux, [linux-computer-use](https://github.com/tyy130/linux-computer-use)
+is preferred. If xdotool is missing or the first server cannot initialize or
+capture the window, Computer Link tries [mcp-pyautogui](https://github.com/hathibelagal-dev/mcp-pyautogui).
+Windows and macOS use mcp-pyautogui directly. Install the same Python packages
+from the first pip command with the environment's Python, skipping the Linux
+server. On macOS, allow Accessibility and Screen Recording for the controlling
+process. After the first image, a backend failure ends the session. Check the
+window before trying again because an action may already have happened.
+
+### Agent activity and SSH
 
 The launcher shows the same log in the Screen card's **Agents** view (after
 **Preview** and **Choose Monitor**). For the selected computer it lists:
