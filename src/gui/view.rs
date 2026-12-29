@@ -1789,12 +1789,12 @@ impl Gui {
             n => 43.0 + n.min(4) as f32 * (backups::ROW + 1.0) + GAP,
         };
         let mode = self.screen_mode_for(&target);
-        let choose_local = local && mode == screen::ScreenMode::ChooseMonitor;
-        // Without a picture to show, the card only needs room for why — except
-        // Choose Monitor on this computer, Transfers, Agents, and
-        // Activity, which need the full well whether or not the computer is hosting.
+        // Without a selected device, the card only needs room for the empty
+        // prompt; once a device is selected (local or remote), Choose Monitor
+        // and the other Screen tabs use the full well.
         let height = if can_share
-            || choose_local
+            || local
+            || !target.is_empty()
             || matches!(
                 mode,
                 screen::ScreenMode::Transfers
@@ -1806,16 +1806,13 @@ impl Gui {
             screen::compact_height(ui.available_width())
         };
         let why = match state {
-            _ if target.is_empty() => "Select a device to see its screen".to_owned(),
-            _ if local => {
-                "Preview is for other computers. Open Choose Monitor to arrange this computer's displays."
-                    .to_owned()
-            }
+            _ if target.is_empty() => "Select a device to manage its monitors".to_owned(),
+            _ if local => String::new(),
             Some(AppState::Offline) => format!("{target} is offline"),
             Some(AppState::Checking) => format!("Checking whether {target} is hosting…"),
             Some(AppState::Refused(why)) => why.clone(),
             Some(AppState::NotHosting) => {
-                format!("{target} isn't hosting, so its screen can't be shown")
+                format!("{target} isn't hosting, so live playback is unavailable")
             }
             _ => format!("{target} isn't hosting on port {}", self.remote_port),
         };
@@ -4812,11 +4809,10 @@ mod tests {
                 last_output
             };
 
-            // 1. Main workspace across all 5 Screen tabs.
+            // 1. Main workspace across all 4 Screen tabs.
             for (tab_name, tab_mode) in [
-                ("preview", screen::ScreenMode::Preview),
-                ("transfers", screen::ScreenMode::Transfers),
                 ("choose_monitor", screen::ScreenMode::ChooseMonitor),
+                ("transfers", screen::ScreenMode::Transfers),
                 ("agents", screen::ScreenMode::Agents),
                 ("activity", screen::ScreenMode::Activity),
             ] {
@@ -4843,9 +4839,8 @@ mod tests {
                                     "Connect over"
                                         | "Local Wi-Fi (no Tailscale)"
                                         | "Tailscale only"
-                                        | "Preview"
-                                        | "Transfers"
                                         | "Choose Monitor"
+                                        | "Transfers"
                                         | "Agents"
                                         | "Activity"
                                 )

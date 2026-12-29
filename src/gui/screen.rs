@@ -39,16 +39,25 @@ fn local_os_name() -> String {
 #[serde(rename_all = "kebab-case")]
 pub(super) enum ScreenMode {
     #[default]
-    #[serde(alias = "renders")]
-    Preview,
+    #[serde(alias = "preview", alias = "renders")]
+    ChooseMonitor,
     /// Active file transfers and quick access to the two-pane file browser.
     Transfers,
-    ChooseMonitor,
     /// Coding agents using Computer Link on the selected computer, and the
     /// calls that involve it.
     Agents,
     /// Running processes on the selected computer (CPU, memory, and Stop).
     Activity,
+}
+
+/// Live 1 fps playback context handed from the Screen card to Choose Monitor.
+pub(super) struct PlaybackContext<'a> {
+    pub available: bool,
+    pub can_connect: bool,
+    pub busy: bool,
+    pub local: bool,
+    pub unavailable: &'a str,
+    pub status: Option<(Status, Option<std::time::Instant>)>,
 }
 
 /// The preview of one host's screen and the picture shown from it.
@@ -63,9 +72,9 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
-/// Minimum Screen card width to keep the 6 mode tabs inline in the header beside
+/// Minimum Screen card width to keep the 4 mode tabs inline in the header beside
 /// the status indicator without colliding.
-const INLINE_TABS_FROM: f32 = 900.0;
+const INLINE_TABS_FROM: f32 = 780.0;
 
 /// The Screen card's height when it only shows why there is no picture.
 pub(super) fn compact_height(card_width: f32) -> f32 {
@@ -136,12 +145,11 @@ impl Gui {
         let mut mode = self.screen_mode_for(&target);
         let mut local = self.is_local_topology_target(&target) && !target.is_empty();
         let mut transfers = mode == ScreenMode::Transfers;
-        let mut choose = mode == ScreenMode::ChooseMonitor;
         let mut agents = mode == ScreenMode::Agents;
         let mut activity = mode == ScreenMode::Activity;
         let shown = available && !target.is_empty() && !local;
-        // Pause the JPEG preview while another tab owns the well.
-        if transfers || choose || agents || activity {
+        // Run 1 fps live playback while Choose Monitor is active and unpaused.
+        if transfers || agents || activity || self.preview_paused {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -171,9 +179,9 @@ impl Gui {
             let inline_tabs = ui.available_width() >= INLINE_TABS_FROM;
             let tabs = [
                 widgets::Segment {
-                    value: ScreenMode::Preview,
-                    label: "Preview",
-                    hint: "Live picture of the selected computer",
+                    value: ScreenMode::ChooseMonitor,
+                    label: "Choose Monitor",
+                    hint: "Live 1 fps playback, capture selection, and display layout",
                     enabled: true,
                     disabled_hint: "",
                     badge: None,
@@ -187,14 +195,6 @@ impl Gui {
                     badge: active_count
                         .as_deref()
                         .map(|count| (count, theme::ACCENT, theme::ACCENT_SOFT)),
-                },
-                widgets::Segment {
-                    value: ScreenMode::ChooseMonitor,
-                    label: "Choose Monitor",
-                    hint: "Pick capture, and arrange displays on this computer or a Windows/Linux host",
-                    enabled: true,
-                    disabled_hint: "",
-                    badge: None,
                 },
                 widgets::Segment {
                     value: ScreenMode::Agents,
@@ -218,13 +218,12 @@ impl Gui {
                 Some(Icon::Monitor),
                 "Screen",
                 |ui| {
-                    if !transfers
-                        && !choose
-                        && !agents
-                        && !activity
-                        && let (Some((status, _)), Some(p)) = (&status, &self.preview)
-                    {
-                        status_label(ui, status, p.screen);
+                    if !transfers && !agents && !activity {
+                        if let (Some((status, _)), Some(p)) = (&status, &self.preview) {
+                            status_label(ui, status, p.screen);
+                        } else if shown && self.preview_paused {
+                            ui.label(RichText::new("Paused · 1 fps").small().color(theme::FAINT));
+                        }
                     }
                     if inline_tabs && !target.is_empty() {
                         let text = RichText::new(&target).small().color(theme::MUTED);
@@ -250,8 +249,8 @@ impl Gui {
                         widgets::segmented_options(ui, &mut mode, "Screen", &tabs);
                     });
             }
-            // Empty selection can't persist screen mode; non-Preview tabs mean this PC.
-            if mode != ScreenMode::Preview && target.is_empty() {
+            // Empty selection can't persist screen mode; non-default tabs mean this PC.
+            if mode != ScreenMode::ChooseMonitor && target.is_empty() {
                 self.select_local_device();
                 target = self.selection.device.clone();
                 self.set_screen_mode_for(&target, mode);
@@ -262,7 +261,6 @@ impl Gui {
             }
             local = self.is_local_topology_target(&target) && !target.is_empty();
             transfers = mode == ScreenMode::Transfers;
-            choose = mode == ScreenMode::ChooseMonitor;
             agents = mode == ScreenMode::Agents;
             activity = mode == ScreenMode::Activity;
             if transfers {
@@ -304,60 +302,26 @@ impl Gui {
             }
             let (displays, os, topology_capable) = self.screen_host_info(&target, local);
 
-            let least = if available || (local && choose) {
-                120.0
-            } else {
-                96.0
-            };
+            let least = if available || local { 120.0 } else { 96.0 };
             let picture = ui.available_height().max(least);
-            if choose {
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
-                self.choose_monitor_well(ui, rect, &target, &displays, &os, topology_capable);
-                return;
-            }
-            let sense = if shown && can_connect {
-                Sense::click()
-            } else {
-                Sense::hover()
-            };
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), picture), sense);
-            let focused = shown && can_connect && response.has_focus();
-            self.paint_screen(
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+            self.choose_monitor_well(
                 ui,
                 rect,
                 &target,
-                available,
-                unavailable,
-                status.as_ref(),
-                focused,
+                &displays,
+                &os,
+                topology_capable,
+                PlaybackContext {
+                    available,
+                    can_connect,
+                    busy,
+                    local,
+                    unavailable,
+                    status,
+                },
             );
-            if shown && can_connect {
-                let action_name = if busy {
-                    format!("Take over desktop session on {target}")
-                } else {
-                    format!("Connect to {target}")
-                };
-                response
-                    .widget_info(|| WidgetInfo::labeled(Role::Button, true, action_name.as_str()));
-                let hover = if busy {
-                    "Double-click or press Enter to take over"
-                } else {
-                    "Double-click or press Enter to connect"
-                };
-                let response = response
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(hover);
-                let activate = response.double_clicked()
-                    || (response.has_focus()
-                        && ui.input(|i| {
-                            i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
-                        }));
-                if activate {
-                    self.connect(&ctx, target.clone(), target.clone());
-                }
-            }
         });
     }
 
@@ -406,36 +370,55 @@ impl Gui {
         )
     }
 
-    /// The picture, fitted inside `rect` at its own pixel size, with what is
-    /// happening laid over it.
+    /// Size of the latest 1 fps frame from the host, or `[0, 0]` if none yet.
+    pub(super) fn preview_screen_size(&self) -> [u32; 2] {
+        self.preview.as_ref().map_or([0, 0], |p| p.screen)
+    }
+
+    /// Paints the 1 fps live playback frame inside `rect` (used by Choose Monitor),
+    /// with double-click / Enter-to-connect support when `can_connect` is true.
     #[allow(clippy::too_many_arguments)]
-    fn paint_screen(
+    pub(super) fn paint_live_playback(
         &mut self,
-        ui: &Ui,
+        ui: &mut Ui,
         rect: Rect,
         target: &str,
-        available: bool,
-        unavailable: &str,
-        status: Option<&(Status, Option<std::time::Instant>)>,
-        focused: bool,
+        capture_label: &str,
+        playback: &PlaybackContext<'_>,
     ) {
+        let can_activate = playback.available && !playback.local && playback.can_connect;
+        let sense = if can_activate {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        let response = ui.interact(
+            rect,
+            ui.make_persistent_id(("choose-monitor-live-playback", target)),
+            sense,
+        );
+        let focused = can_activate && response.has_focus();
+
         let painter = ui.painter_at(rect);
-        let well = rect.shrink(12.0);
-        painter.rect_filled(well, CornerRadius::same(6), theme::BG);
-        if focused {
-            painter.rect_stroke(
-                well,
-                CornerRadius::same(6),
-                Stroke::new(2.0, theme::ACCENT),
-                StrokeKind::Inside,
-            );
-        }
+        painter.rect(
+            rect,
+            CornerRadius::same(10),
+            theme::PANEL,
+            Stroke::new(
+                if focused { 2.0 } else { 1.0 },
+                if focused { theme::ACCENT } else { theme::LINE },
+            ),
+            StrokeKind::Inside,
+        );
+        let well = rect.shrink(6.0);
         let ppp = ui.ctx().pixels_per_point();
 
         let mut drawn = None;
-        if let Some(p) = &self.preview {
-            // Ask for a picture that fills the well exactly in physical pixels.
-            // Pause live preview while minimized, or while unfocused behind an
+        if !self.preview_paused
+            && let Some(p) = &self.preview
+        {
+            // Ask for a picture that fills the well in physical pixels.
+            // Pause live playback while minimized, or while unfocused behind an
             // active remote desktop session from this launcher.
             let fit = fit_inside(p.screen, well.size());
             let pixels = [(fit.x * ppp).round() as u32, (fit.y * ppp).round() as u32];
@@ -466,11 +449,11 @@ impl Gui {
                 let min = ((well.center() - size / 2.0) * ppp).round() / ppp;
                 let at = Rect::from_min_size(min, size);
                 egui::Image::new((texture.id(), size))
-                    .corner_radius(4)
+                    .corner_radius(6)
                     .paint_at(ui, at);
                 painter.rect_stroke(
                     at,
-                    CornerRadius::same(4),
+                    CornerRadius::same(6),
                     Stroke::new(1.0, theme::LINE),
                     StrokeKind::Outside,
                 );
@@ -478,21 +461,36 @@ impl Gui {
             }
         }
 
-        // Wrapped, so a long reason and the retry line both stay readable.
-        // `widgets::text` is a single line and would clip "Trying again…".
         let note = |text: &str, footer: Option<&str>, color: Color32| {
             paint_note(&painter, well, text, footer, color);
         };
-        match (status, drawn) {
-            _ if target.is_empty() || !available => note(unavailable, None, theme::FAINT),
-            (Some((Status::Connecting, _)) | None, None) => {
-                note("Connecting to the screen…", None, theme::MUTED)
+        match (playback.status.as_ref(), drawn) {
+            _ if target.is_empty() || !playback.available => {
+                note(playback.unavailable, None, theme::FAINT)
+            }
+            _ if self.preview_paused => note(
+                "1 fps playback paused",
+                Some("Click Resume to watch the selected display"),
+                theme::MUTED,
+            ),
+            (Some((Status::Connecting, _)) | None, None) => note(
+                &format!("Connecting to {capture_label}…"),
+                None,
+                theme::MUTED,
+            ),
+            (Some((Status::Connecting, _)), Some(at)) => {
+                badge(
+                    &painter,
+                    at,
+                    &format!("Switching to {capture_label}…"),
+                    theme::MUTED,
+                );
             }
             (Some((Status::Failed(why), _)), None) => {
                 note(why, Some("Trying again…"), theme::MUTED)
             }
             (Some((Status::Failed(why), _)), Some(at)) => {
-                painter.rect_filled(at, CornerRadius::same(4), theme::SCRIM);
+                painter.rect_filled(at, CornerRadius::same(6), theme::SCRIM);
                 badge(&painter, at, &format!("Reconnecting: {why}"), theme::AMBER);
             }
             (Some((Status::Live(_), heard)), Some(at))
@@ -507,6 +505,32 @@ impl Gui {
                 );
             }
             _ => {}
+        }
+
+        if can_activate {
+            let action_name = if playback.busy {
+                format!("Take over desktop session on {target}")
+            } else {
+                format!("Connect to {target}")
+            };
+            response.widget_info(|| WidgetInfo::labeled(Role::Button, true, action_name.as_str()));
+            let hover = if playback.busy {
+                "Double-click or press Enter to take over"
+            } else {
+                "Double-click or press Enter to connect"
+            };
+            let response = response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(hover);
+            let activate = response.double_clicked()
+                || (response.has_focus()
+                    && ui.input(|i| {
+                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)
+                    }));
+            if activate {
+                let ctx = ui.ctx().clone();
+                self.connect(&ctx, target.to_owned(), target.to_owned());
+            }
         }
     }
 }
@@ -637,8 +661,8 @@ mod tests {
     }
 
     #[test]
-    fn screen_mode_defaults_to_preview() {
-        assert_eq!(ScreenMode::default(), ScreenMode::Preview);
+    fn screen_mode_defaults_to_choose_monitor_and_migrates_legacy_preview() {
+        assert_eq!(ScreenMode::default(), ScreenMode::ChooseMonitor);
         assert_eq!(
             serde_json::to_string(&ScreenMode::Transfers).unwrap(),
             "\"transfers\""
@@ -652,13 +676,17 @@ mod tests {
             "\"activity\""
         );
         assert_eq!(
+            serde_json::from_str::<ScreenMode>("\"preview\"").unwrap(),
+            ScreenMode::ChooseMonitor
+        );
+        assert_eq!(
             serde_json::from_str::<ScreenMode>("\"renders\"").unwrap(),
-            ScreenMode::Preview
+            ScreenMode::ChooseMonitor
         );
     }
 
     #[test]
-    fn screen_card_offers_preview_transfers_choose_monitor_agents_and_activity() {
+    fn screen_card_offers_choose_monitor_transfers_agents_and_activity_without_preview() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -681,6 +709,10 @@ mod tests {
             })
             .collect();
         output.textures_delta.clear();
+        assert!(
+            !positioned.iter().any(|(_, text)| text == "Preview"),
+            "Preview tab should be removed; got {positioned:?}"
+        );
         let pos_of = |label: &str| {
             positioned
                 .iter()
@@ -688,24 +720,19 @@ mod tests {
                 .map(|(x, _)| *x)
                 .unwrap_or_else(|| panic!("{label} toggle missing; got {positioned:?}"))
         };
-        let preview_x = pos_of("Preview");
-        let transfers_x = pos_of("Transfers");
         let choose_x = pos_of("Choose Monitor");
+        let transfers_x = pos_of("Transfers");
         let agents_x = pos_of("Agents");
         let activity_x = pos_of("Activity");
         assert!(
-            preview_x < transfers_x
-                && transfers_x < choose_x
-                && choose_x < agents_x
-                && agents_x < activity_x,
-            "expected Preview < Transfers < Choose Monitor < Agents < Activity, got \
-             preview={preview_x}, transfers={transfers_x}, choose={choose_x}, \
-             agents={agents_x}, activity={activity_x}"
+            choose_x < transfers_x && transfers_x < agents_x && agents_x < activity_x,
+            "expected Choose Monitor < Transfers < Agents < Activity, got \
+             choose={choose_x}, transfers={transfers_x}, agents={agents_x}, activity={activity_x}"
         );
     }
 
     #[test]
-    fn selecting_self_keeps_preview_until_choose_monitor() {
+    fn selecting_self_opens_choose_monitor_directly() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
@@ -734,10 +761,9 @@ mod tests {
         );
         assert_eq!(
             app.screen_mode_for(&app.selection.device),
-            ScreenMode::Preview,
-            "Ready-row selection must not force Choose Monitor"
+            ScreenMode::ChooseMonitor,
+            "default screen mode should be Choose Monitor"
         );
-        app.set_screen_mode_for("room-pc", ScreenMode::ChooseMonitor);
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980.0, 520.0))),
