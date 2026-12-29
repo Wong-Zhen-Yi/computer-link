@@ -2057,14 +2057,6 @@ name is left alone, both when registering and on `cl uninstall`.
   `Settings::read_cached()` skips re-parsing `host.json` when its mtime and size
   are unchanged.
 
-## Compute pool and render offload (moved to Render Link)
-
-Compute pool scheduling (`pool`, `map`, `pipeline`, `pool_*` MCP tools), the
-load guard, the Renders GUI view, and `scripts/render-offload/` were extracted
-into the standalone **Render Link** repository (`render-link`). `Request::PoolGuard`
-and `Reply::PoolGuard` remain reserved as `RetiredPoolGuard` in `src/proto.rs`
-so later protocol variants (`ComputerUse`) keep their postcard wire tags.
-
 ## Next steps
 
 See the [automatic background hosting spec and acceptance checks](always-on-hosting.md).

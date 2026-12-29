@@ -48,7 +48,7 @@ Computer Link is built specifically for **personal multi-machine setups** (all d
 - **Built-in file transfer & 1-to-1 folder sync:** two-pane browser, drag-and-drop, resumable transfers, and scheduled folder backups without opening a desktop session.
 - **Interactive terminal:** click **Terminal** to open a local or remote shell and start typing immediately.
 - **No-app phone power panel:** sleep, wake (Wake-on-LAN), restart, or shut down your computers from a phone browser over Tailscale. Open **Activity** to check drive usage, processes, and fan speeds. Tap a running job to see its details. **Files** keeps uploads pointed at the original computer even if you switch computers mid-transfer. In a browser desktop, tap **View only** to reopen session options and restore input.
-- **Coding-agent MCP (`cl mcp`):** built-in Model Context Protocol server for Claude Code, Codex, and T3 Code with fast LAN sync, `run_command` (`cwd` + PowerShell `-EncodedCommand`), `wake_device`, and opt-in computer use (`cl computer-use`: agents see and operate an app you allow, here or on another of your computers, through [Freefall](https://github.com/walidboulanouar/freefall) or [optional foreground tools](docs/reference.md#foreground-control)). Multi-machine compute pool and render offload live in the standalone **Render Link** app.
+- **Coding-agent MCP (`cl mcp`):** built-in Model Context Protocol server for Claude Code, Codex, and T3 Code with fast LAN sync, `run_command` (`cwd` + PowerShell `-EncodedCommand`), `wake_device`, and opt-in computer use (`cl computer-use`: agents see and operate an app you allow, here or on another of your computers, through [Freefall](https://github.com/walidboulanouar/freefall) or [optional foreground tools](docs/reference.md#foreground-control)).
 
 ---
 
@@ -187,10 +187,6 @@ Schedules run automatically while the launcher is open. Close it before editing 
 For interactive MCP calls, start `cl_terminal` or `cl_connect` with `{"args":["office"],"background":true}`. Use the returned ID with `cl_job`. For example, `{"id":1,"stdin":"toggle-stats\n"}` toggles the viewer HUD, `{"id":1}` drains output and `{"id":1,"stop":true}` stops the local job. For clipboard writes, pass the actual text in `stdin`. For example, use `cl_clipboard` with `{"args":["send","office"],"stdin":"hello"}`.
 
 Only connect trusted MCP clients. These tools can open a local shell, read the clipboard, access files, change settings and control power. Computer-use grants are managed locally with `cl computer-use allow`. For real pointer and keyboard input, grant `cl computer-use allow APP --foreground` separately and add `--foreground` to the session. On Linux X11 this tries linux-computer-use first and falls back to mcp-pyautogui at startup. The CLI session prints JSON and reads one array of step strings per line until completion or EOF. MCP clients use `computer_use_start`, `computer_use_step` and `computer_use_stop` for this interaction.
-
-## Compute pool & render offload
-
-Multi-machine render offload, compute pool scheduling (`pool`, `map`, `pipeline`, `pool_*` MCP tools), the load guard, the Renders monitor, and `scripts/render-offload/` have moved into the standalone **Render Link** repository (`render-link`), which uses Computer Link (`cl run`, `cl send`, `cl get`, `cl sync`, `cl devices`) as its LAN/Tailscale transport.
 
 ## FAQ & Troubleshooting
 

@@ -1155,7 +1155,7 @@ T3 Code can use it to work with your devices.
 | `send_files` | Sends files or folders to a device, as `cl send` does, with optional `to`, `create_dirs`, `verify` and `via` |
 | `get_files` | Downloads files or folders from a device, as `cl get` does, with optional `to` and `via` |
 | `sync_folder` | Syncs a folder to or from a device once, as `cl sync` does, with `direction` (`push` or `pull`), `delete`, `dry_run`, `exclude` and `via` |
-| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command`. Use Render Link for compute pool jobs |
+| `run_command` | Runs a non-interactive shell command over SSH on one of your Tailscale computers and returns the exit code, stdout, and stderr. Accepts optional `cwd` and `shell` (`default`, `powershell`, `cmd`, `bash`, `sh`; `powershell` takes the bare script and delivers it unchanged), or a local `script_file` instead of `command` |
 | `launch_app` | Starts a GUI program on a device (prefers Computer Link hosting; SSH fallback). Prefer this over `run_command` for apps with windows |
 | `start_session` | Opens a desktop session window on this computer, as `cl connect` does, and waits until it connects. You control the session |
 | `recover_device` | Diagnoses a slow computer over SSH and can pause or resume its Computer Link update build. See [recovery](#reach-a-computer-that-stopped-answering). |
@@ -1181,7 +1181,7 @@ pointing at the installed program (Linux) or `computer-link.exe` (Windows):
   settings file directly; configure or update `computer-link` inside T3 Code
   (Settings → MCP Servers or `t3_mcp_server_update`). In T3 Code, use T3
   `delegate_task(environmentId)` for multi-step coding on a linked machine and
-  Computer Link for fast LAN sync, GPU/RAM-guarded `pool_*` offload,
+  Computer Link for fast LAN sync, `run_command`,
   `wake_device`, and GUI `launch_app` / `start_session`.
 
 An existing server named `computer-link` that doesn't run Computer Link is left

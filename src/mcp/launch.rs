@@ -199,8 +199,8 @@ pub(super) fn ssh_launch_command(os: &str, program: &str, args: &[String]) -> Re
 }
 
 /// Runs `powershell -NoProfile -Command …` in the interactive Windows desktop.
-/// Used exclusively by explicit `launch_app` calls — never by `cl run`,
-/// `run_command`, or `cl pool` delegations.
+/// Used exclusively by explicit `launch_app` calls — never by `cl run` or
+/// `run_command`.
 pub(super) fn windows_interactive_powershell(ps_command: &str) -> String {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

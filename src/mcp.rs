@@ -57,8 +57,6 @@ own `delegate_task(environmentId)` / `t3_thread_handoff`, which gives that machi
 Computer Link for fast LAN bulk sync (`sync_folder`, `send_files`, `get_files`), quick non-interactive \
 SSH commands (`run_command`), Wake-on-LAN (`wake_device`), opt-in computer use (`computer_use_*`), \
 and GUI launch/desktop (`launch_app`, `start_session`, `list_monitors`). \
-For heavy compute pool jobs (renders, bakes, Unreal, encodes, builds, test runs, sweeps), use the \
-standalone Render Link app (`render-link`). \
 Call `list_devices` for tailnet devices and hosting status. \
 Use `recover_device` to diagnose an overloaded computer. Pause its update build only when asked. \
 For PowerShell on Windows pass `shell: \"powershell\"` and the bare script to `run_command`, never \
@@ -587,8 +585,7 @@ fn tools() -> Value {
             "name": "run_command",
             "title": "Run a remote command",
             "description": "Run a quick non-interactive command or a script on one of your \
-                Tailscale devices over SSH: look something up, read a log, run a check. For heavy \
-                builds, renders, or encodes, use Render Link's compute pool. Supply `command` in \
+                Tailscale devices over SSH: look something up, read a log, run a check. Supply `command` in \
                 the remote shell's syntax, or `script_file`. Returns the exit code, stdout, \
                 stderr, and output truncation flags. Long output keeps its start and end, and a \
                 command that times out returns what it printed so far and keeps running. Never \

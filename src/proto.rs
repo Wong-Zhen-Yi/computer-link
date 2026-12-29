@@ -241,7 +241,7 @@ pub enum Request {
     },
     /// Read-only, authenticated Tailscale update status.
     UpdateHealth,
-    /// Retired pool load-guard request (moved to Render Link). Kept to reserve its wire tag.
+    /// Retired request tag. Kept to reserve its wire tag.
     RetiredPoolGuard,
     /// Lets a coding agent use one app at a time on the host, through Freefall.
     /// After `Reply::ComputerUse`, the stream carries the calls and answers of
@@ -301,7 +301,7 @@ pub enum Reply {
     /// follow on the same bidirectional control stream.
     Terminal,
     UpdateHealth(crate::update::Health),
-    /// Retired pool load-guard reply (moved to Render Link). Kept to reserve its wire tag.
+    /// Retired reply tag. Kept to reserve its wire tag.
     RetiredPoolGuard(String),
     /// Accepts a `ComputerUse` request.
     ComputerUse,

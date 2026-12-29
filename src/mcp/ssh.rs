@@ -142,8 +142,7 @@ pub(super) async fn run(args: Args) -> Result<Reply> {
                 true,
                 Some(format!(
                     "SSH timed out after {timeout} s. The remote command may still be running: check on it \
-                     before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT}), or \
-                     Render Link for long compute/render work."
+                     before starting it again. Use a longer timeout_seconds (up to {MAX_TIMEOUT})."
                 )),
             )
         }

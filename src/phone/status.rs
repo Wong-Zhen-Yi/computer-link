@@ -254,12 +254,10 @@ fn classify_job(
         return (cpu >= 10 || memory >= 256 * MIB).then_some("build");
     }
 
-    // Offload workers & heavy scripted compute (require clear active CPU/memory work
+    // Heavy scripted compute (require clear active CPU/memory work
     // so idle language servers, MCP helpers, or local dev servers are not flagged).
-    let is_compute = matches!(
-        stem.as_str(),
-        "render-worker" | "render-offload" | "python" | "python3" | "py" | "uv" | "node"
-    ) || stem.starts_with("python3.");
+    let is_compute = matches!(stem.as_str(), "python" | "python3" | "py" | "uv" | "node")
+        || stem.starts_with("python3.");
     if is_compute {
         return (cpu >= 50 || (memory >= 512 * MIB && cpu >= 10)).then_some("compute");
     }

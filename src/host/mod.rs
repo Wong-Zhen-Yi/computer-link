@@ -1106,11 +1106,7 @@ async fn handle(
             return reply_with(&mut send, Reply::UpdateHealth(state), postponed).await;
         }
         (Some(_), Request::RetiredPoolGuard) => {
-            return reply(
-                &mut send,
-                Reply::Refused("Compute pool moved to Render Link.".into()),
-            )
-            .await;
+            return reply(&mut send, Reply::Refused("Unsupported request.".into())).await;
         }
         (Some(peer), Request::ComputerUse) => {
             log::info!("{} connected an agent for computer use", peer.device);
