@@ -2625,13 +2625,22 @@ impl eframe::App for Gui {
                 return;
             }
         }
-        // Here rather than in `ui`, so backups also run while minimized.
+        // Here rather than in `ui`, so backups and auto-update restarts also
+        // run while minimized, occluded, screen-locked, or in App Nap.
         self.run_backups(ctx);
-        // `SignalWatcher` wakes egui from its background thread only when a
-        // focus/restart request arrives; only keep a periodic backup wake when
-        // scheduled backups actually exist.
-        if !self.backups.list.is_empty() || self.backups.running().is_some() {
-            ctx.request_repaint_after(IDLE_REPAINT_EVERY);
+        self.poll_updates(ctx);
+        self.poll_remote_updates();
+        // `SignalWatcher` wakes egui from its background thread when a
+        // focus/restart request arrives or the binary on disk is replaced;
+        // only keep a periodic wake when backups or background update checks
+        // need one.
+        let mut wake_after = (!self.backups.list.is_empty() || self.backups.running().is_some())
+            .then_some(IDLE_REPAINT_EVERY);
+        if let Some(update_wake) = self.update_logic_wake() {
+            wake_after = Some(wake_after.map_or(update_wake, |cur| cur.min(update_wake)));
+        }
+        if let Some(delay) = wake_after {
+            ctx.request_repaint_after(delay);
         }
     }
 
@@ -2691,8 +2700,6 @@ impl eframe::App for Gui {
         self.refresh(ctx.clone(), false);
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         self.poll_host(&ctx);
-        self.poll_updates(&ctx);
-        self.poll_remote_updates();
         self.poll_capabilities();
         self.follow_route();
         self.take_picked(&ctx);

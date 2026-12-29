@@ -70,9 +70,12 @@ impl Signals {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
         let (tx, rx) = mpsc::channel();
+        let program = crate::update::Program::running().ok();
         std::thread::Builder::new()
             .name("launcher-signals".into())
             .spawn(move || {
+                let mut ticks: u64 = 0;
+                let mut last_replace_wake: Option<Instant> = None;
                 while !stop_flag.load(Ordering::Acquire) {
                     match restart.try_lock_shared() {
                         Ok(()) => {
@@ -109,6 +112,19 @@ impl Signals {
                         }
                         wake();
                     }
+                    // Wake an occluded, minimized, screen-locked, or App-Napped
+                    // launcher when an update replaces its executable on disk.
+                    if ticks.is_multiple_of(5)
+                        && last_replace_wake
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+                        && let Some(program) = &program
+                        && program.replaced()
+                        && !crate::update::in_progress()
+                    {
+                        last_replace_wake = Some(Instant::now());
+                        wake();
+                    }
+                    ticks = ticks.wrapping_add(1);
                     std::thread::sleep(POLL_EVERY);
                 }
             })

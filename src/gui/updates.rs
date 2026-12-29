@@ -74,6 +74,8 @@ pub(super) struct Watch {
     postponed_reason: Option<String>,
     /// Cached postponed state from `update.json`, refreshed every `LOOK_EVERY`.
     postponed_state: Option<update::HealthPostponed>,
+    /// Whether stale Windows `.old` copies still need cleanup after restart.
+    prune_old_pending: Option<bool>,
 }
 
 #[derive(Default)]
@@ -102,7 +104,10 @@ pub(super) enum Updates {
         exe: PathBuf,
         restart_attempted: bool,
     },
-    Restarting,
+    Restarting {
+        exe: PathBuf,
+        job: Receiver<Result<()>>,
+    },
 }
 
 /// Runs `job` on its own thread and repaints when it finishes.
@@ -173,8 +178,33 @@ impl Gui {
     pub(super) fn update_installed(&self) -> bool {
         matches!(
             self.updates,
-            Updates::Installed { .. } | Updates::Restarting
+            Updates::Installed { .. } | Updates::Restarting { .. }
         )
+    }
+
+    /// Periodic wake cadence needed by `Gui::logic()` when the window is
+    /// minimized, occluded, screen-locked, or in App Nap. Returns `None` when
+    /// idle and a background host already handles scheduled checks (binary
+    /// replacement still wakes `logic()` via `SignalWatcher`).
+    pub(super) fn update_logic_wake(&mut self) -> Option<Duration> {
+        if matches!(
+            self.updates,
+            Updates::Installed {
+                restart_attempted: false,
+                ..
+            }
+        ) {
+            return Some(LOOK_EVERY);
+        }
+        if self.settings.auto_update {
+            if matches!(self.updates, Updates::Checked(Check::Available { .. }, _)) {
+                return Some(LOOK_EVERY);
+            }
+            if !self.is_hosting() {
+                return Some(Duration::from_secs(60));
+            }
+        }
+        None
     }
 
     /// Whether a plain `cl` may restart this launcher without asking:
@@ -204,6 +234,9 @@ impl Gui {
             return;
         }
         self.update_watch.looked = Some(Instant::now());
+        if self.update_watch.prune_old_pending != Some(false) {
+            self.update_watch.prune_old_pending = Some(update::prune_old_copies());
+        }
         if self.update_watch.program.is_none() {
             self.update_watch.program = update::Program::running().ok();
         }
@@ -260,7 +293,7 @@ impl Gui {
                 Updates::Checked(Check::Available { .. }, _)
                     | Updates::Building { .. }
                     | Updates::Installed { .. }
-                    | Updates::Restarting
+                    | Updates::Restarting { .. }
             )
         {
             self.propagate_peer_updates(ctx);
@@ -481,6 +514,21 @@ impl Gui {
                     }
                 };
             }
+            Updates::Restarting { exe, job } => {
+                let Some(result) = finished(job) else { return };
+                let exe = exe.clone();
+                let message = match result {
+                    Ok(()) => "restart helper exited without restarting Computer Link".to_owned(),
+                    Err(e) => format!("{e:#}"),
+                };
+                log::warn!("automatic launcher restart failed: {message}");
+                push_log(&self.log, format!("update: restart failed: {message}"));
+                self.notice = Some(format!("Could not restart Computer Link: {message}"));
+                self.updates = Updates::Installed {
+                    exe,
+                    restart_attempted: true,
+                };
+            }
             _ => {}
         }
         if matches!(
@@ -513,16 +561,14 @@ impl Gui {
             return;
         };
         *restart_attempted = true;
+        let exe = exe.clone();
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        match update::restart_launcher(exe, minimized) {
-            Ok(()) => {
-                push_log(&self.log, "update: restarting Computer Link".into());
-                self.updates = Updates::Restarting;
-            }
-            Err(e) => {
-                self.notice = Some(format!("Could not restart Computer Link: {e:#}"));
-            }
-        }
+        push_log(&self.log, "update: restarting Computer Link".into());
+        let helper_exe = exe.clone();
+        let job = spawn(ctx, move || {
+            update::restart_launcher(&helper_exe, minimized)
+        });
+        self.updates = Updates::Restarting { exe, job };
     }
 
     fn failed_update(&self, title: &'static str, details: String) -> Updates {
@@ -720,7 +766,7 @@ impl Gui {
                     "Computer Link restarts after your sessions and transfers finish.",
                 );
             }
-            Updates::Restarting => {
+            Updates::Restarting { .. } => {
                 busy(ui, "Restarting…")
                     .on_hover_text("Restarting Computer Link onto the new build.");
             }

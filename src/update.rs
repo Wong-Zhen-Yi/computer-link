@@ -42,6 +42,9 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
 const REMOTE_BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How long setup may take after an update, when no terminal shows it.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long `cl restart` has to close and reopen the launcher before the
+/// launcher treats the restart attempt as failed and offers a retry.
+const RESTART_HELPER_TIMEOUT: Duration = Duration::from_secs(45);
 pub(crate) const REMOTE_REPLY_TIMEOUT: Duration =
     Duration::from_secs(REMOTE_BUILD_TIMEOUT.as_secs() + SETUP_TIMEOUT.as_secs() + 60);
 /// Set to a value other than `0` to skip the checks before the launcher opens.
@@ -1895,22 +1898,85 @@ pub fn remote_stamp() -> Option<Vec<Option<SystemTime>>> {
 /// open a new one (`cl restart`). Open sessions end when this one closes.
 /// The new launcher opens without taking focus, and minimized if
 /// `minimized`, so an update never pulls anyone out of what they're doing.
+///
+/// Waits for the spawned `cl restart` helper so failures are surfaced instead
+/// of leaving the launcher stuck in `Restarting`. On a normal restart this
+/// launcher exits before `cl restart` returns; run this on a background thread.
 pub fn restart_launcher(exe: &Path, minimized: bool) -> Result<()> {
+    let args = [std::ffi::OsStr::new("restart")];
+    let quiet = if minimized { "minimized" } else { "behind" };
+    let log_path = crate::settings::data_dir()
+        .ok()
+        .map(|dir| dir.join("launcher-restart.log"));
+    restart_launcher_command(
+        exe,
+        &args,
+        Some((QUIET_START_ENV, quiet)),
+        log_path.as_deref(),
+        RESTART_HELPER_TIMEOUT,
+    )
+}
+
+fn restart_launcher_command(
+    exe: &Path,
+    args: &[&std::ffi::OsStr],
+    env: Option<(&str, &str)>,
+    log_path: Option<&Path>,
+    timeout: Duration,
+) -> Result<()> {
     let mut command = Command::new(exe);
     command
-        .arg("restart")
-        .env(
-            QUIET_START_ENV,
-            if minimized { "minimized" } else { "behind" },
-        )
+        .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+    if let Some((key, value)) = env {
+        command.env(key, value);
+    }
+    let stderr_file = log_path.and_then(|path| {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .ok()
+    });
+    match stderr_file {
+        Some(file) => {
+            command.stderr(Stdio::from(file));
+        }
+        None => {
+            command.stderr(Stdio::null());
+        }
+    }
     crate::launcher::detach(&mut command);
-    command
+    let mut child = command
         .spawn()
         .with_context(|| format!("could not start {}", exe.display()))?;
-    Ok(())
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let err = log_path
+                .and_then(|path| fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            if !status.success() {
+                bail!("`cl restart` failed ({status}): {}", last_line(&err));
+            }
+            // Normal restarts close this launcher before `cl restart` exits.
+            // Wait briefly in case our close signal is already in flight.
+            std::thread::sleep(Duration::from_secs(2));
+            bail!("`cl restart` exited without restarting this window");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "`cl restart` did not restart this window within {} s",
+                timeout.as_secs()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Git commands in the source checkout.
@@ -2875,22 +2941,28 @@ fn cargo() -> Option<PathBuf> {
     })
 }
 
-/// The programs an update replaces: the one running, and on Linux the
+/// The programs an update replaces: the one running, and on Linux and macOS the
 /// per-user copy that the terminal command and background host run.
 fn targets() -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe().context("cannot find the Computer Link program")?;
     #[cfg(unix)]
     let exe = fs::canonicalize(&exe)?;
-    #[allow(unused_mut)]
-    let mut targets = vec![exe];
-    #[cfg(target_os = "linux")]
-    if let Ok(installed) = crate::hosting::binary_path()
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let installed = crate::hosting::binary_path().ok();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let installed = None;
+    Ok(targets_for(exe, installed))
+}
+
+fn targets_for(running: PathBuf, installed: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut targets = vec![running];
+    if let Some(installed) = installed
         && installed.is_file()
         && fs::canonicalize(&installed).is_ok_and(|path| path != targets[0])
     {
         targets.push(installed);
     }
-    Ok(targets)
+    targets
 }
 
 /// Replaces `target` with a copy of `new`. A running program keeps its old
@@ -3021,23 +3093,44 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Deletes copies an earlier update moved aside, once they have exited.
+/// Returns `true` if any matching leftover file could not be removed yet
+/// (for example because an older process is still exiting).
 #[cfg(windows)]
-fn remove_old_copies(target: &Path) {
+fn remove_old_copies(target: &Path) -> bool {
     let (Some(dir), Some(name)) = (target.parent(), target.file_name()) else {
-        return;
+        return false;
     };
     let name = name.to_string_lossy();
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
+    let mut remaining = false;
     for entry in entries.flatten() {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(rest) = file.strip_prefix(name.as_ref())
             && (rest.starts_with(".old") || rest == ".new" || rest.starts_with(".previous.old"))
+            && fs::remove_file(entry.path()).is_err()
         {
-            let _ = fs::remove_file(entry.path());
+            remaining = true;
         }
+    }
+    remaining
+}
+
+/// Best-effort cleanup of stale Windows update copies next to the running
+/// executable. Returns `true` if any leftover file is still locked by an
+/// exiting process and should be retried on a later tick.
+pub(crate) fn prune_old_copies() -> bool {
+    #[cfg(windows)]
+    {
+        std::env::current_exe()
+            .ok()
+            .is_some_and(|exe| remove_old_copies(&exe))
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -3499,7 +3592,7 @@ mod tests {
 
         drop(busy);
         fs::write(dir.path().join("computer-link.exe.config"), b"keep").unwrap();
-        remove_old_copies(&target);
+        assert!(!remove_old_copies(&target));
         let mut left: Vec<String> = fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -3509,6 +3602,41 @@ mod tests {
             left,
             ["built.exe", "computer-link.exe", "computer-link.exe.config"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn remove_old_copies_reports_locked_files_and_clears_once_released() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("computer-link.exe");
+        let old = dir.path().join("computer-link.exe.old");
+        let previous = dir.path().join("computer-link.exe.previous");
+        fs::write(&target, b"current")?;
+        fs::write(&old, b"old")?;
+        fs::write(&previous, b"rollback")?;
+
+        const FILE_SHARE_READ: u32 = 1;
+        let busy = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&old)?;
+        assert!(
+            remove_old_copies(&target),
+            "locked .old copy should request a retry"
+        );
+        assert!(old.exists());
+        assert!(previous.exists());
+
+        drop(busy);
+        assert!(
+            !remove_old_copies(&target),
+            "released .old copy should be cleaned up"
+        );
+        assert!(!old.exists());
+        assert!(previous.exists(), ".previous rollback backup must stay");
+        Ok(())
     }
 
     #[test]
@@ -4103,6 +4231,58 @@ mod tests {
         let (decoded_postponed, tail) = postcard::take_from_bytes::<HealthPostponed>(rest)?;
         assert_eq!(decoded_postponed, postponed);
         assert!(tail.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn targets_for_includes_distinct_installed_copy_and_deduplicates_same_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let running = dir.path().join("running");
+        let installed = dir.path().join("installed");
+        fs::write(&running, b"a")?;
+        fs::write(&installed, b"b")?;
+        let canon_running = fs::canonicalize(&running)?;
+
+        assert_eq!(
+            targets_for(canon_running.clone(), Some(installed.clone())),
+            vec![canon_running.clone(), installed]
+        );
+        assert_eq!(
+            targets_for(canon_running.clone(), Some(running.clone())),
+            vec![canon_running.clone()]
+        );
+        assert_eq!(
+            targets_for(canon_running.clone(), Some(dir.path().join("missing"))),
+            vec![canon_running]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restart_launcher_reports_helper_failure_with_stderr() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log_path = dir.path().join("launcher-restart.log");
+        #[cfg(unix)]
+        let (exe, script) = (
+            dir.path().join("fail-restart"),
+            "#!/bin/sh\necho 'another restart is busy' >&2\nexit 1\n",
+        );
+        #[cfg(windows)]
+        let (exe, script) = (
+            dir.path().join("fail-restart.cmd"),
+            "@echo off\r\necho another restart is busy 1>&2\r\nexit /b 1\r\n",
+        );
+        fs::write(&exe, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+        }
+        let err =
+            restart_launcher_command(&exe, &[], None, Some(&log_path), Duration::from_secs(10))
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("another restart is busy"), "{msg}");
         Ok(())
     }
 }

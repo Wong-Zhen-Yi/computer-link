@@ -102,6 +102,7 @@ async fn run_until_replaced(port: Option<u16>) -> Result<Option<crate::update::P
     let Some(control) = hosting::Control::bind("phone-power")? else {
         return Ok(None);
     };
+    let _ = crate::update::prune_old_copies();
     let program = crate::update::Program::running().ok();
     let (_state, reader) = tokio::sync::watch::channel(hosting::State::Starting);
     let (stop, _stopped) = tokio::sync::oneshot::channel();

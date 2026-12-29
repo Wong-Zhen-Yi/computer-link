@@ -181,6 +181,7 @@ async fn listen(
     };
     tokio::pin!(shutdown);
     let program = update::Program::running().ok().map(Arc::new);
+    let mut prune_old_pending = update::prune_old_copies();
     log::info!("hosting with Computer Link {}", update::version_label());
     // This host holds the control lock, so no session is running: lock a
     // desktop that a host which died mid-session left unlocked.
@@ -245,6 +246,9 @@ async fn listen(
                 // This loop alone admits work, so an update chosen while idle
                 // can't race the start of a connection.
                 _ = update_tick.tick(), if opts.managed && active_work.available_permits() == MAX_WORKERS => {
+                    if prune_old_pending {
+                        prune_old_pending = update::prune_old_copies();
+                    }
                     if managed_update_ready(opts.managed, program.as_deref()) {
                         break Some(Exit::Updated);
                     }
