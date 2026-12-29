@@ -5,12 +5,14 @@ use eframe::egui::{
     pos2, vec2,
 };
 
+use super::screen::PlaybackContext;
 use super::task::PollState;
 use super::widgets::{self, Button, Icon, Kind};
 use super::{Gui, theme};
 use crate::display_topology::{
     self, DisplayCommand, DisplayModeInfo, DisplayPosition, DisplayState, TopologyMonitor,
 };
+use crate::preview::Status as PreviewStatus;
 use crate::proto::HostDisplays;
 
 struct DisplayRow<'a> {
@@ -18,13 +20,16 @@ struct DisplayRow<'a> {
     editable: bool,
     mutable: bool,
     last_on: bool,
+    can_solo: bool,
     capture_name: Option<&'a str>,
     captured: bool,
 }
 
 impl Gui {
-    /// Paints Choose Monitor into the Screen card well.
+    /// Paints Choose Monitor into the Screen card well, including 1 fps live
+    /// playback for remote hosts.
     /// `topology_capable` is the device probe's `choose_monitor`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn choose_monitor_well(
         &mut self,
         ui: &mut Ui,
@@ -33,6 +38,7 @@ impl Gui {
         displays: &HostDisplays,
         os: &str,
         topology_capable: bool,
+        playback: PlaybackContext<'_>,
     ) {
         self.poll_display_topology(ui.ctx());
         if !target.is_empty() {
@@ -47,7 +53,7 @@ impl Gui {
             paint_centered(
                 &painter,
                 well,
-                "Select a computer to arrange its monitors",
+                "Select a computer to view or arrange its monitors",
                 None,
                 theme::FAINT,
             );
@@ -98,6 +104,7 @@ impl Gui {
         );
         child.set_clip_rect(scroll_rect.intersect(child.clip_rect()));
         child.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        let well_height = scroll_rect.height();
 
         // Wheel/scrollbar only — drag must rearrange monitors, not scroll the well.
         egui::ScrollArea::vertical()
@@ -110,7 +117,15 @@ impl Gui {
             })
             .show(&mut child, |ui| {
                 ui.add_space(10.0);
-                self.choose_monitor_body(ui, target, displays, os, topology_capable);
+                self.choose_monitor_body(
+                    ui,
+                    target,
+                    displays,
+                    os,
+                    topology_capable,
+                    &playback,
+                    well_height,
+                );
                 ui.add_space(10.0);
             });
     }
@@ -164,6 +179,7 @@ impl Gui {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn choose_monitor_body(
         &mut self,
         ui: &mut Ui,
@@ -171,8 +187,10 @@ impl Gui {
         displays: &HostDisplays,
         os: &str,
         topology_capable: bool,
+        playback: &PlaybackContext<'_>,
+        well_height: f32,
     ) {
-        let local = self.is_local_topology_target(target);
+        let local = playback.local || self.is_local_topology_target(target);
         let can_topology = topology_capable || (local && display_topology::supported());
         if can_topology && self.display_topology_for != target {
             self.refresh_display_topology(ui.ctx(), target.to_owned());
@@ -204,6 +222,22 @@ impl Gui {
             self.identify_until = None;
         }
 
+        let saved = self.monitor_for(target);
+        let selected = monitors
+            .iter()
+            .find(|m| m.capture_name.is_some() && m.capture_name == saved);
+        let all = displays.whole && saved.is_none();
+        let capture = match selected {
+            Some(m) => format!("Display {}", m.layout_number),
+            None if all => "All displays".to_owned(),
+            None => "Host default".to_owned(),
+        };
+
+        // 1 fps live playback for remote computers.
+        if !local {
+            self.choose_monitor_playback(ui, target, &capture, playback, well_height);
+        }
+
         if let Some(note) = capability_note(
             os,
             topology.supported || can_topology,
@@ -217,25 +251,30 @@ impl Gui {
             ui.label(RichText::new(err).small().color(theme::AMBER));
         }
 
-        let saved = self.monitor_for(target);
-        let selected = monitors
-            .iter()
-            .find(|m| m.capture_name.is_some() && m.capture_name == saved);
-        let all = displays.whole && saved.is_none();
-        let capture = match selected {
-            Some(m) => format!("Display {}", m.layout_number),
-            None if all => "All displays".to_owned(),
-            None => "Host default".to_owned(),
+        // Until the host's topology arrives, the panels stand in for it.
+        let cards: Vec<TopologyMonitor> = if topology.monitors.is_empty() {
+            monitors.iter().map(LayoutMonitor::as_topology).collect()
+        } else {
+            topology.monitors.clone()
         };
+        let active_count = cards.iter().filter(|monitor| monitor.active).count();
+        let has_standby = mutable && cards.iter().any(|monitor| !monitor.active);
+
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Capture").font(theme::semibold(14.0)));
             if !all {
                 ui.label(RichText::new(&capture).color(theme::ACCENT));
             }
             let identify = Button::new("Identify");
+            let all_on = Button::new("All on").kind(Kind::Ghost);
             let tools_width = identify.width(ui)
                 + 28.0
                 + ui.spacing().item_spacing.x
+                + if has_standby {
+                    all_on.width(ui) + ui.spacing().item_spacing.x
+                } else {
+                    0.0
+                }
                 + if displays.whole {
                     widgets::text_width(ui, "All displays", theme::regular(13.0)) + 30.0
                 } else {
@@ -249,6 +288,19 @@ impl Gui {
                     .clicked()
             {
                 self.set_monitor_for(target, None);
+            }
+            if has_standby
+                && ui
+                    .add_enabled(editable, all_on)
+                    .on_hover_text("Turn on every connected display")
+                    .clicked()
+            {
+                let paths: Vec<String> = cards.iter().map(|m| m.path.clone()).collect();
+                self.display_topology_command(
+                    ui.ctx(),
+                    target.to_owned(),
+                    DisplayCommand::Selection { paths },
+                );
             }
             if ui
                 .add_enabled(!topology_busy && !monitors.is_empty(), identify)
@@ -279,10 +331,12 @@ impl Gui {
             }
         });
         if monitors.is_empty() {
-            ui.label(
-                RichText::new(format!("{target} has not reported its monitors yet"))
-                    .color(theme::MUTED),
-            );
+            if playback.available || local {
+                ui.label(
+                    RichText::new(format!("{target} has not reported its monitors yet"))
+                        .color(theme::MUTED),
+                );
+            }
         } else {
             let layout_h = if editable { 184.0 } else { 156.0 };
             let (layout_rect, _) =
@@ -324,7 +378,9 @@ impl Gui {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            let hint = if editable {
+            let hint = if self.layout_drag.is_some() {
+                "Release to snap to a neighbor · Esc to cancel"
+            } else if editable {
                 "Click to capture · Drag to rearrange on host"
             } else if topology_ready && !mutable {
                 "Click to capture · Read-only layout"
@@ -360,13 +416,6 @@ impl Gui {
             ui.label(RichText::new(&topology.message).small().color(color));
         }
 
-        // Until the host's topology arrives, the panels stand in for it.
-        let cards: Vec<TopologyMonitor> = if topology.monitors.is_empty() {
-            monitors.iter().map(LayoutMonitor::as_topology).collect()
-        } else {
-            topology.monitors.clone()
-        };
-        let active_count = cards.iter().filter(|monitor| monitor.active).count();
         if !cards.is_empty() {
             egui::Frame::new()
                 .fill(theme::PANEL)
@@ -402,6 +451,7 @@ impl Gui {
                                     editable,
                                     mutable,
                                     last_on: monitor.active && active_count <= 1,
+                                    can_solo: mutable && (active_count > 1 || !monitor.active),
                                     capture_name: name,
                                     captured,
                                 },
@@ -416,7 +466,11 @@ impl Gui {
         }
         ui.horizontal_wrapped(|ui| {
             if !topology.presets.is_empty() {
-                let presets_label = format!("Presets · {}", topology.presets.len());
+                let presets_label = if topology.active_preset.is_empty() {
+                    format!("Presets · {}", topology.presets.len())
+                } else {
+                    format!("Presets · {}", topology.active_preset)
+                };
                 let presets = Button::new(&presets_label)
                     .kind(Kind::Ghost)
                     .icon(Icon::ChevronDown);
@@ -464,7 +518,7 @@ impl Gui {
             }
             if self.show_save_preset {
                 let input_w = 140.0_f32.min((ui.available_width() - 12.0).max(80.0));
-                ui.add(
+                let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.save_preset_draft)
                         .desired_width(input_w)
                         .hint_text("Preset name"),
@@ -475,6 +529,12 @@ impl Gui {
                         .presets
                         .iter()
                         .any(|p| p.name.eq_ignore_ascii_case(&draft));
+                let submit_enter = editable
+                    && !draft.is_empty()
+                    && edit.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let cancel_esc = edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+                let mut save_clicked = false;
                 ui.add_enabled_ui(editable && !draft.is_empty(), |ui| {
                     let save_label = if replacing { "Replace" } else { "Save" };
                     if ui
@@ -486,20 +546,23 @@ impl Gui {
                         })
                         .clicked()
                     {
-                        self.show_save_preset = false;
-                        self.display_topology_command(
-                            ui.ctx(),
-                            target.to_owned(),
-                            DisplayCommand::SavePreset {
-                                name: draft.clone(),
-                                replace: replacing,
-                            },
-                        );
+                        save_clicked = true;
                     }
                 });
-                if ui
-                    .add(Button::new("Cancel").kind(Kind::Ghost).height(28.0))
-                    .clicked()
+                if submit_enter || save_clicked {
+                    self.show_save_preset = false;
+                    self.display_topology_command(
+                        ui.ctx(),
+                        target.to_owned(),
+                        DisplayCommand::SavePreset {
+                            name: draft.clone(),
+                            replace: replacing,
+                        },
+                    );
+                } else if cancel_esc
+                    || ui
+                        .add(Button::new("Cancel").kind(Kind::Ghost).height(28.0))
+                        .clicked()
                 {
                     self.show_save_preset = false;
                 }
@@ -520,6 +583,86 @@ impl Gui {
         });
     }
 
+    /// 1 fps live playback header and viewport for a remote computer.
+    fn choose_monitor_playback(
+        &mut self,
+        ui: &mut Ui,
+        target: &str,
+        capture: &str,
+        playback: &PlaybackContext<'_>,
+        well_height: f32,
+    ) {
+        if !playback.available {
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .stroke(Stroke::new(1.0, theme::LINE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(playback.unavailable).color(theme::MUTED));
+                });
+            return;
+        }
+
+        let live =
+            !self.preview_paused && matches!(playback.status, Some((PreviewStatus::Live(_), _)));
+        let screen = self.preview_screen_size();
+        let meta = if self.preview_paused {
+            format!("{capture} · Paused")
+        } else if screen != [0, 0] {
+            format!("{capture} · {}×{} · 1 fps", screen[0], screen[1])
+        } else {
+            format!("{capture} · 1 fps")
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Live playback").font(theme::semibold(14.0)));
+            if live {
+                widgets::dot(ui, theme::GREEN);
+            }
+            ui.label(
+                RichText::new(&meta)
+                    .font(theme::mono(11.5))
+                    .color(theme::MUTED),
+            );
+            let toggle_label = if self.preview_paused {
+                "Resume"
+            } else {
+                "Pause"
+            };
+            let toggle = Button::new(toggle_label).kind(Kind::Ghost).height(26.0);
+            ui.add_space((ui.available_size_before_wrap().x - toggle.width(ui)).max(0.0));
+            if ui
+                .add(toggle)
+                .on_hover_text(if self.preview_paused {
+                    "Resume 1 fps live playback of the selected display"
+                } else {
+                    "Pause 1 fps live playback"
+                })
+                .clicked()
+            {
+                self.preview_paused = !self.preview_paused;
+                ui.ctx().request_repaint();
+            }
+        });
+
+        let avail_w = ui.available_width().max(120.0);
+        let playback_h = if self.preview_paused {
+            72.0
+        } else {
+            let max_h = (well_height * 0.48).clamp(160.0, 280.0);
+            let aspect = if screen[0] > 0 && screen[1] > 0 {
+                (screen[0] as f32 / screen[1] as f32).clamp(0.75, 3.6)
+            } else {
+                16.0 / 9.0
+            };
+            (avail_w / aspect).clamp(140.0, max_h)
+        };
+        let (rect, _) = ui.allocate_exact_size(vec2(avail_w, playback_h), Sense::hover());
+        self.paint_live_playback(ui, rect, target, capture, playback);
+    }
+
     fn display_row(
         &mut self,
         ui: &mut Ui,
@@ -532,6 +675,7 @@ impl Gui {
             editable,
             mutable,
             last_on,
+            can_solo,
             capture_name,
             captured,
         } = row;
@@ -554,8 +698,14 @@ impl Gui {
             format!("{} × {} · {} Hz", monitor.width, monitor.height, monitor.hz)
         };
         let mode_w = Button::new(&mode).icon(Icon::ChevronDown).width(ui);
+        let solo_btn = Button::new("Only").kind(Kind::Ghost).height(26.0);
+        let solo_w = if can_solo {
+            solo_btn.width(ui) + 8.0
+        } else {
+            0.0
+        };
         let switch_w = if mutable { 64.0 } else { 0.0 };
-        let stacked = ui.available_width() < 158.0 + switch_w + mode_w;
+        let stacked = ui.available_width() < 158.0 + switch_w + solo_w + mode_w;
         let mut mode_field = |ui: &mut Ui| {
             if mutable && monitor.active {
                 if ui
@@ -579,9 +729,11 @@ impl Gui {
             }
         };
         ui.horizontal(|ui| {
-            let info_w =
-                (ui.available_width() - switch_w - if stacked { 0.0 } else { mode_w + 8.0 })
-                    .max(48.0);
+            let info_w = (ui.available_width()
+                - switch_w
+                - solo_w
+                - if stacked { 0.0 } else { mode_w + 8.0 })
+            .max(48.0);
             let (rect, response) = ui.allocate_exact_size(
                 vec2(info_w, 36.0),
                 if capture_name.is_some() {
@@ -597,8 +749,10 @@ impl Gui {
                 6,
                 if captured {
                     theme::SELECTED_FILL
-                } else {
+                } else if monitor.active {
                     theme::RAISED
+                } else {
+                    theme::BG
                 },
             );
             ui.painter().text(
@@ -606,7 +760,13 @@ impl Gui {
                 egui::Align2::CENTER_CENTER,
                 number.to_string(),
                 theme::semibold(13.0),
-                if captured { theme::ACCENT } else { theme::TEXT },
+                if captured {
+                    theme::ACCENT
+                } else if monitor.active {
+                    theme::TEXT
+                } else {
+                    theme::FAINT
+                },
             );
             let meta = [
                 monitor.connection.as_str(),
@@ -617,6 +777,7 @@ impl Gui {
                 } else {
                     ""
                 },
+                if captured { "Capturing" } else { "" },
             ]
             .into_iter()
             .filter(|s| !s.is_empty())
@@ -630,7 +791,11 @@ impl Gui {
                 egui::Align2::LEFT_CENTER,
                 &monitor.label,
                 theme::semibold(13.0),
-                theme::TEXT,
+                if monitor.active {
+                    theme::TEXT
+                } else {
+                    theme::MUTED
+                },
                 width,
             );
             if !meta.is_empty() {
@@ -640,7 +805,11 @@ impl Gui {
                     egui::Align2::LEFT_CENTER,
                     meta,
                     theme::regular(11.5),
-                    theme::MUTED,
+                    if captured {
+                        theme::ACCENT
+                    } else {
+                        theme::MUTED
+                    },
                     width,
                 );
             }
@@ -667,6 +836,26 @@ impl Gui {
             }
             if !stacked {
                 mode_field(ui);
+            }
+            if can_solo {
+                ui.add_enabled_ui(editable, |ui| {
+                    if ui
+                        .add(solo_btn)
+                        .on_hover_text(format!(
+                            "Use only {} and put other displays in standby",
+                            monitor.label
+                        ))
+                        .clicked()
+                    {
+                        self.display_topology_command(
+                            ui.ctx(),
+                            target.to_owned(),
+                            DisplayCommand::Selection {
+                                paths: vec![monitor.path.clone()],
+                            },
+                        );
+                    }
+                });
             }
             if mutable {
                 let mut on = monitor.active;
@@ -1620,25 +1809,59 @@ fn interactive_layout(ui: &mut Ui, rect: Rect, interact: LayoutInteract<'_>) -> 
         };
         painter.rect(at, 6, fill, edge, StrokeKind::Inside);
         let label = painter.with_clip_rect(at.intersect(painter.clip_rect()));
-        let primary = monitor.primary && at.height() >= 58.0 && at.width() >= 64.0 && !identify;
-        let font_size = (at.height() * 0.44)
-            .min(at.width() * 0.55)
-            .clamp(10.0, if identify { 42.0 } else { 28.0 });
+        let show_primary =
+            monitor.primary && at.height() >= 58.0 && at.width() >= 64.0 && !identify;
+        let show_res = !identify
+            && !dragging_this
+            && monitor.width > 0
+            && monitor.height > 0
+            && at.width() >= 82.0
+            && at.height() >= if show_primary { 74.0 } else { 58.0 };
+        let show_coords = dragging_this && at.width() >= 72.0 && at.height() >= 54.0;
+        let font_size = (at.height() * 0.40)
+            .min(at.width() * 0.50)
+            .clamp(10.0, if identify { 42.0 } else { 26.0 });
+        let num_y_offset = if show_primary && show_res {
+            -14.0
+        } else if show_primary || show_res || show_coords {
+            -9.0
+        } else {
+            0.0
+        };
         label.text(
-            at.center() - vec2(0.0, if primary { 9.0 } else { 0.0 }),
+            at.center() + vec2(0.0, num_y_offset),
             egui::Align2::CENTER_CENTER,
             monitor.layout_number.to_string(),
             theme::semibold(font_size),
             theme::TEXT,
         );
-        if primary {
+        if show_coords {
             label.text(
-                at.center() + vec2(0.0, 15.0),
+                at.center() + vec2(0.0, 14.0),
                 egui::Align2::CENTER_CENTER,
-                "Primary",
-                theme::regular(11.5),
-                theme::MUTED,
+                format!("{}, {}", monitor.x, monitor.y),
+                theme::mono(10.5),
+                theme::ACCENT,
             );
+        } else {
+            if show_primary {
+                label.text(
+                    at.center() + vec2(0.0, if show_res { 6.0 } else { 14.0 }),
+                    egui::Align2::CENTER_CENTER,
+                    "Primary",
+                    theme::regular(11.0),
+                    theme::MUTED,
+                );
+            }
+            if show_res {
+                label.text(
+                    at.center() + vec2(0.0, if show_primary { 20.0 } else { 14.0 }),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{}×{}", monitor.width, monitor.height),
+                    theme::mono(10.5),
+                    theme::FAINT,
+                );
+            }
         }
         if is_selected && at.width() >= 62.0 && at.height() >= 40.0 {
             widgets::paint_icon(
@@ -2157,6 +2380,14 @@ mod tests {
                         },
                         "windows",
                         true,
+                        PlaybackContext {
+                            available: true,
+                            can_connect: true,
+                            busy: false,
+                            local: false,
+                            unavailable: "offline",
+                            status: None,
+                        },
                     );
                 },
             );
@@ -2236,6 +2467,14 @@ mod tests {
                     &HostDisplays::default(),
                     "windows",
                     true,
+                    PlaybackContext {
+                        available: true,
+                        can_connect: true,
+                        busy: false,
+                        local: false,
+                        unavailable: "offline",
+                        status: None,
+                    },
                 );
             },
         );
@@ -2248,6 +2487,127 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn choose_monitor_live_playback_can_pause_and_resume() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.display_topology_for = "room-pc".into();
+        app.display_topology = Some(DisplayState {
+            supported: true,
+            mutable: true,
+            monitors: vec![topo("left", "DP-1", "Main screen", 0, true)],
+            ..Default::default()
+        });
+        let frame = |app: &mut Gui, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(WELL),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.choose_monitor_well(
+                        ui,
+                        WELL,
+                        "room-pc",
+                        &HostDisplays::default(),
+                        "windows",
+                        true,
+                        PlaybackContext {
+                            available: true,
+                            can_connect: true,
+                            busy: false,
+                            local: false,
+                            unavailable: "offline",
+                            status: None,
+                        },
+                    );
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.job.text.clone(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |app: &mut Gui, label: &str| {
+            let texts = frame(app, vec![]);
+            let pos = texts
+                .iter()
+                .find(|(s, _)| s == label)
+                .unwrap_or_else(|| panic!("{label} missing in {texts:?}"))
+                .1;
+            for pressed in [true, false] {
+                frame(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        let initial = frame(&mut app, vec![]);
+        assert!(initial.iter().any(|(s, _)| s == "Live playback"));
+        assert!(initial.iter().any(|(s, _)| s.contains("1 fps")));
+        assert!(!app.preview_paused);
+
+        click(&mut app, "Pause");
+        assert!(app.preview_paused);
+        let paused = frame(&mut app, vec![]);
+        assert!(paused.iter().any(|(s, _)| s == "1 fps playback paused"));
+        assert!(paused.iter().any(|(s, _)| s == "Resume"));
+
+        click(&mut app, "Resume");
+        assert!(!app.preview_paused);
+    }
+
+    #[test]
+    fn standby_and_multi_monitor_show_all_on_only_and_active_preset() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = Gui::new(&eframe::CreationContext::_new_kittest(ctx.clone())).unwrap();
+        app.display_topology_for = "room-pc".into();
+        let mut second = topo("right", "DP-2", "Side screen", 1920, false);
+        second.number = 2;
+        app.display_topology = Some(DisplayState {
+            supported: true,
+            mutable: true,
+            monitors: vec![topo("left", "DP-1", "Main screen", 0, true), second],
+            presets: vec![crate::display_topology::TopologyPreset {
+                name: "Desk".into(),
+                paths: vec!["left".into()],
+            }],
+            active_preset: "Desk".into(),
+            ..Default::default()
+        });
+        let texts = painted(&mut app, &ctx);
+        assert!(
+            texts.iter().any(|s| s == "All on"),
+            "standby monitor should offer All on; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s == "Only"),
+            "standby monitor should offer Only quick-switch; got {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|s| s == "Presets · Desk"),
+            "active preset name should appear on Presets button; got {texts:?}"
+        );
     }
 
     #[test]

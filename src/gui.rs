@@ -1004,7 +1004,7 @@ struct Gui {
     fps_prefs: HashMap<String, FpsPreference>,
     /// Per-device monitor name. Missing means the host's default capture.
     monitors: HashMap<String, String>,
-    /// Per-device Screen card mode (`preview` or `choose-monitor`).
+    /// Per-device Screen card mode (`choose-monitor` by default).
     screen_modes: HashMap<String, screen::ScreenMode>,
     /// Fallback mode for devices without a saved choice yet.
     default_profile: Profile,
@@ -1089,6 +1089,8 @@ struct Gui {
     foreground_host: Option<Proc>,
     /// The selected device's screen, while it is hosting.
     preview: Option<screen::Preview>,
+    /// User paused 1 fps live playback inside Choose Monitor.
+    preview_paused: bool,
     /// Latest Choose Monitor topology state, and any in-flight request.
     display_topology: Option<crate::display_topology::DisplayState>,
     display_topology_for: String,
@@ -1270,6 +1272,7 @@ impl Gui {
             #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
             foreground_host: None,
             preview: None,
+            preview_paused: false,
             display_topology: None,
             display_topology_for: String::new(),
             display_topology_job: task::BgTask::default(),
@@ -2108,13 +2111,13 @@ impl Gui {
         }
     }
 
-    /// Screen card mode for `device` (Preview by default).
+    /// Screen card mode for `device` (Choose Monitor by default).
     fn screen_mode_for(&self, device: &str) -> screen::ScreenMode {
         let key = device.trim().to_ascii_lowercase();
         self.screen_modes
             .get(&key)
             .copied()
-            .unwrap_or(screen::ScreenMode::Preview)
+            .unwrap_or(screen::ScreenMode::ChooseMonitor)
     }
 
     fn set_screen_mode_for(&mut self, device: &str, mode: screen::ScreenMode) {
@@ -2122,7 +2125,7 @@ impl Gui {
         if key.is_empty() {
             return;
         }
-        if mode == screen::ScreenMode::Preview {
+        if mode == screen::ScreenMode::ChooseMonitor {
             self.screen_modes.remove(&key);
         } else {
             self.screen_modes.insert(key, mode);
@@ -2142,7 +2145,7 @@ impl Gui {
             .displays
             .screens
             .iter()
-            .find(|screen| screen.name == saved)
+            .find(|screen| screen.name.eq_ignore_ascii_case(&saved))
             .map(|screen| screen.index)
     }
 
@@ -3427,14 +3430,14 @@ mod tests {
         assert!(find(&output, "Terminal", false).unwrap().x < 560.0);
         // Ready selection makes the connection card tall; the Screen card still
         // shows its mode control below it.
-        assert!(find(&output, "Preview", false).is_some());
+        assert!(find(&output, "Choose Monitor", false).is_some());
         click(&mut app, &mut frame, 560.0, "Terminal");
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Preview", false).is_none());
+        assert!(find(&output, "Choose Monitor", false).is_none());
         assert!(find(&output, "Terminal", false).is_some());
         click(&mut app, &mut frame, 560.0, "Close");
         let output = render(&mut app, &mut frame, 560.0, vec![]);
-        assert!(find(&output, "Preview", false).is_some());
+        assert!(find(&output, "Choose Monitor", false).is_some());
         assert!(!restored_visibility(&mut app));
     }
 
