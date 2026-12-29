@@ -140,3 +140,41 @@ test("view-only sessions expose a way back to interactive controls", async t => 
   assert.equal(await page.locator("#clip-local").inputValue(), "draft");
   assert.ok(await page.locator("#clip-status").isVisible());
 });
+
+test("hardware shows idle swap and ignores a late reply from another computer", { timeout: 15000 }, async t => {
+  const page = await panel(t);
+  const first = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  await page.route("**/status?*detail=1*", async route => {
+    const old = new URL(route.request().url()).searchParams.get("address") === hosts[0].address;
+    if (old) {
+      first.resolve();
+      await release.promise;
+    }
+    await route.fulfill({ json: {
+      ...status, hardware: { memory_total: 8 * 2 ** 30, memory_used: 2 ** 30 },
+      detail: { swap_total: 2 ** 30, swap_used: 0, uptime_label: old ? "old host" : "new host" },
+    } });
+    if (old) done.resolve();
+  });
+  const open = host => page.evaluate(target => window.PanelTools.open("hardware", target), host);
+  await open(hosts[0]);
+  await first.promise;
+  await page.evaluate(() => document.getElementById("hardware-sheet").close());
+  await open(hosts[1]);
+  await page.waitForSelector("#hw-uptime:text('new host')");
+  assert.match(await page.locator("#hw-sections").innerText(), /Swap 0.* · 0%/);
+  release.resolve();
+  await done.promise;
+  await page.waitForLoadState("networkidle");
+  assert.equal(await page.locator("#hw-uptime").innerText(), "Uptime: new host");
+});
+
+test("missed polls expire the last hardware sample", async t => {
+  const page = await panel(t);
+  await page.route("**/status?*", route => route.fulfill({ json: { online: true, reachable: true } }));
+  await page.clock.setFixedTime(new Date(Date.now() + 10000));
+  await page.locator("[data-on] .readings").waitFor({ state: "hidden" });
+  assert.equal(await page.locator("[data-on] .readings").innerText(), "");
+});

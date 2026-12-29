@@ -7,7 +7,7 @@
 //!
 //! CPU usage comes from `/proc/stat` on Linux, `GetSystemTimes` on Windows and
 //! `host_statistics` on macOS. GPU readings come from NVML, and also
-//! from `amdgpu` on Linux, the graphics kernel on Windows and the I/O registry
+//! from DRM and hwmon on Linux, the graphics kernel on Windows and the I/O registry
 //! on macOS. `windows_sensors` and `macos_sensors` hold the rest of what those
 //! systems expose without administrator rights. Power prefers battery discharge (near whole-PC while unplugged),
 //! otherwise a best-guess wall estimate from the platform or CPU/memory/GPU
@@ -349,6 +349,12 @@ pub(crate) fn format_uptime(secs: u64) -> String {
     }
 }
 
+/// Advance only when replacing the matching counter baseline.
+fn sample_interval(last: &mut Option<Instant>, now: Instant) -> Option<f64> {
+    last.replace(now)
+        .map(|then| now.saturating_duration_since(then).as_secs_f64())
+}
+
 /// Stateful reader used by the host's load feed.
 pub(crate) struct Sampler {
     cpu: Option<CpuTimes>,
@@ -356,7 +362,9 @@ pub(crate) struct Sampler {
     rapl: Vec<RaplSample>,
     /// Enable NVIDIA telemetry on this sampler.
     nvidia: bool,
-    at: Option<Instant>,
+    cpu_at: Option<Instant>,
+    net_at: Option<Instant>,
+    rapl_at: Option<Instant>,
     #[cfg(target_os = "linux")]
     cpu_sensor: Option<PathBuf>,
     #[cfg(windows)]
@@ -395,7 +403,9 @@ impl Sampler {
             net: Vec::new(),
             rapl: Vec::new(),
             nvidia: false,
-            at: None,
+            cpu_at: None,
+            net_at: None,
+            rapl_at: None,
             #[cfg(target_os = "linux")]
             cpu_sensor: None,
             #[cfg(any(windows, target_os = "macos"))]
@@ -419,25 +429,20 @@ impl Sampler {
 
     fn sample_paced(&mut self, stretch: bool) -> Snapshot {
         let now = Instant::now();
-        let dt = self
-            .at
-            .map(|then| now.saturating_duration_since(then).as_secs_f64());
-        self.at = Some(now);
-
         // Keep the last good counters when a probe fails. Replacing them with
         // None/empty would drop the next interval too (no pair to diff).
         let cpu_now = cpu_times();
-        let cpu_percent = match (self.cpu, cpu_now, dt) {
-            (Some(then), Some(now), Some(dt)) if dt >= 0.2 => now.percent_since(then),
-            _ => None,
-        };
-        if let Some(now) = cpu_now {
-            self.cpu = Some(now);
-        }
+        let cpu_percent = cpu_now.and_then(|times| {
+            let elapsed = sample_interval(&mut self.cpu_at, now);
+            let then = self.cpu.replace(times)?;
+            elapsed.filter(|dt| *dt >= 0.2)?;
+            times.percent_since(then)
+        });
 
         let (net_down, net_up) = match net_counters() {
             Some(net_now) => {
-                let rates = counter_rates(&self.net, &net_now, dt);
+                let rates =
+                    counter_rates(&self.net, &net_now, sample_interval(&mut self.net_at, now));
                 self.net = net_now;
                 rates
             }
@@ -448,7 +453,11 @@ impl Sampler {
         let (package, dram, psys) = if rapl_now.is_empty() && !self.rapl.is_empty() {
             (None, None, None)
         } else {
-            let rates = rapl_rates(&self.rapl, &rapl_now, dt);
+            let rates = rapl_rates(
+                &self.rapl,
+                &rapl_now,
+                sample_interval(&mut self.rapl_at, now),
+            );
             self.rapl = rapl_now;
             rates
         };
@@ -533,7 +542,7 @@ impl Sampler {
                 cpu_ghz: linux::cpu_ghz(),
                 whole_watts: linux::battery_watts(),
                 fans: linux::fans(),
-                gpus: linux::amd_gpus(),
+                gpus: linux::drm_gpus(),
                 ..Sensors::default()
             }
         }
@@ -626,11 +635,26 @@ struct Sensors {
     fans: Vec<Fan>,
 }
 
-/// NVML knows more about an NVIDIA GPU than the system does, so its
-/// rows replace the system's.
-fn merge_gpus(mut system: Vec<Gpu>, nvidia: Vec<Gpu>) -> Vec<Gpu> {
-    if !nvidia.is_empty() {
-        system.retain(|gpu| !gpu.name.to_ascii_lowercase().contains("nvidia"));
+/// Match each NVML device once. A partial driver response must not hide
+/// other adapters, and the OS may supply a reading NVML lacks.
+fn merge_gpus(mut system: Vec<Gpu>, mut nvidia: Vec<Gpu>) -> Vec<Gpu> {
+    let model = |name: &str| name.to_ascii_lowercase().replace("geforce ", "");
+    for gpu in &mut nvidia {
+        let name = model(&gpu.name);
+        let matched = system
+            .iter()
+            .position(|row| model(&row.name) == name)
+            .or_else(|| system.iter().position(|row| row.name == "NVIDIA GPU"));
+        if let Some(index) = matched {
+            let row = system.remove(index);
+            gpu.percent = gpu.percent.or(row.percent);
+            gpu.celsius = gpu.celsius.or(row.celsius);
+            if gpu.memory_used.is_none() && gpu.memory_total.is_none() {
+                gpu.memory_used = row.memory_used;
+                gpu.memory_total = row.memory_total;
+            }
+            gpu.watts = gpu.watts.or(row.watts);
+        }
     }
     system.extend(nvidia);
     system
@@ -1280,8 +1304,8 @@ fn parse_df(text: &str) -> Vec<(String, String, u64, u64)> {
         let Some(used) = fields.next().and_then(|n| n.parse::<u64>().ok()) else {
             continue;
         };
-        // Available, capacity, then the mount, which may contain spaces.
-        if fields.next().is_none() || fields.next().is_none() {
+        let available = fields.next().and_then(|n| n.parse::<u64>().ok());
+        if fields.next().is_none() {
             continue;
         }
         let mount: Vec<&str> = fields.collect();
@@ -1293,9 +1317,37 @@ fn parse_df(text: &str) -> Vec<(String, String, u64, u64)> {
             mount.join(" "),
             used.saturating_mul(1024),
             blocks.saturating_mul(1024),
+            available.map(|n| n.saturating_mul(1024)),
         ));
     }
-    out
+    // APFS boot snapshots and Data share free space. Count the container once.
+    let root = out.iter().find(|row| row.1 == "/");
+    let data = out.iter().find(|row| row.1 == "/System/Volumes/Data");
+    let container = |dev: &str| {
+        dev.strip_prefix("/dev/disk")?
+            .split_once('s')?
+            .0
+            .parse::<u32>()
+            .ok()
+    };
+    let shared = root.zip(data).is_some_and(|(r, d)| {
+        r.3 == d.3
+            && r.4.is_some_and(|free| free <= r.3)
+            && container(&r.0).is_some_and(|id| Some(id) == container(&d.0))
+    });
+    out.into_iter()
+        .filter_map(|(device, mount, used, total, free)| {
+            if shared && mount == "/System/Volumes/Data" {
+                return None;
+            }
+            let used = if shared && mount == "/" {
+                total - free?
+            } else {
+                used
+            };
+            Some((device, mount, used, total))
+        })
+        .collect()
 }
 
 /// `netstat -ibn` lines, using the header's column positions so an empty
@@ -1953,7 +2005,7 @@ mod linux {
         fans
     }
 
-    pub(super) fn amd_gpus() -> Vec<Gpu> {
+    pub(super) fn drm_gpus() -> Vec<Gpu> {
         let Ok(cards) = fs::read_dir("/sys/class/drm") else {
             return Vec::new();
         };
@@ -1965,27 +2017,36 @@ mod linux {
                 name.strip_prefix("card")
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             })
-            .filter_map(|card| amd_gpu(&card.path().join("device")))
+            .filter_map(|card| drm_gpu(&card.path().join("device")))
             .collect()
     }
 
-    fn amd_gpu(device: &Path) -> Option<Gpu> {
+    pub(super) fn drm_gpu(device: &Path) -> Option<Gpu> {
         let busy = device.join("gpu_busy_percent");
-        if !busy.is_file() {
-            return None;
-        }
+        let vendor = read_text(&device.join("vendor"));
+        let fallback = match vendor.as_deref() {
+            Some("0x8086") => "Intel GPU",
+            Some("0x1002") => "AMD GPU",
+            Some("0x10de") => "NVIDIA GPU",
+            _ if busy.is_file() => "GPU",
+            _ => return None,
+        };
         let percent = read_f64(&busy).map(percent);
         let memory_used = read_u64(&device.join("mem_info_vram_used"));
         let memory_total = read_u64(&device.join("mem_info_vram_total"));
         let celsius = block_temp(device);
-        let watts = amd_watts(device);
-        let name = if hwmon_named(device, "amdgpu") {
-            "AMD GPU"
+        let watts = gpu_watts(device);
+        // Keep the NVIDIA placeholder recognizable for NVML reconciliation.
+        let name = if fallback == "NVIDIA GPU" {
+            fallback.to_owned()
         } else {
-            "GPU"
+            read_text(&device.join("product_name"))
+                .filter(|name| !name.is_empty())
+                .or_else(|| pci_model(device))
+                .unwrap_or_else(|| fallback.to_owned())
         };
         Some(Gpu {
-            name: name.to_owned(),
+            name,
             percent,
             celsius,
             memory_used,
@@ -1994,7 +2055,18 @@ mod linux {
         })
     }
 
-    fn amd_watts(device: &Path) -> Option<f64> {
+    fn pci_model(device: &Path) -> Option<String> {
+        let pci = device.canonicalize().ok()?;
+        let slot = pci.file_name()?.to_str()?;
+        let properties = read_text(&Path::new("/run/udev/data").join(format!("+pci:{slot}")))?;
+        properties
+            .lines()
+            .find_map(|line| line.strip_prefix("E:ID_MODEL_FROM_DATABASE="))
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn gpu_watts(device: &Path) -> Option<f64> {
         for entry in fs::read_dir(device.join("hwmon")).ok()?.flatten() {
             let Some(uw) = read_u64(&entry.path().join("power1_average"))
                 .or_else(|| read_u64(&entry.path().join("power1_input")))
@@ -2004,15 +2076,6 @@ mod linux {
             return Some(uw as f64 / 1e6);
         }
         None
-    }
-
-    fn hwmon_named(device: &Path, wanted: &str) -> bool {
-        let Ok(entries) = fs::read_dir(device.join("hwmon")) else {
-            return false;
-        };
-        entries
-            .flatten()
-            .any(|entry| read_text(&entry.path().join("name")).as_deref() == Some(wanted))
     }
 
     fn read_text(path: &Path) -> Option<String> {
@@ -2068,7 +2131,44 @@ mod windows {
         };
         let total = status.ullTotalPhys;
         let used = total.saturating_sub(status.ullAvailPhys.min(total));
-        (Some(total), Some(used), None, None)
+        let swap = page_files();
+        (
+            Some(total),
+            Some(used),
+            swap.map(|v| v.0),
+            swap.map(|v| v.1),
+        )
+    }
+
+    // GlobalMemoryStatusEx reports commit limits, not page file usage.
+    fn page_files() -> Option<(u64, u64)> {
+        use windows_sys::Win32::System::ProcessStatus::{
+            ENUM_PAGE_FILE_INFORMATION, K32EnumPageFilesW,
+        };
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+
+        unsafe extern "system" fn add(
+            context: *mut std::ffi::c_void,
+            info: *mut ENUM_PAGE_FILE_INFORMATION,
+            _: *const u16,
+        ) -> i32 {
+            // SAFETY: enumeration is synchronous and supplies one record per file.
+            let (pages, file) = unsafe { (&mut *context.cast::<(u64, u64)>(), &*info) };
+            pages.0 = pages.0.saturating_add(file.TotalSize as u64);
+            pages.1 = pages.1.saturating_add(file.TotalInUse as u64);
+            1
+        }
+        let mut pages = (0u64, 0u64);
+        let mut system = SYSTEM_INFO::default();
+        // SAFETY: both outputs live through their respective synchronous calls.
+        unsafe {
+            if K32EnumPageFilesW(Some(add), std::ptr::from_mut(&mut pages).cast()) == 0 {
+                return None;
+            }
+            GetSystemInfo(&mut system);
+        }
+        let bytes = u64::from(system.dwPageSize);
+        Some((pages.0.checked_mul(bytes)?, pages.1.checked_mul(bytes)?))
     }
 
     pub(super) fn uptime() -> Option<u64> {
@@ -2563,6 +2663,55 @@ tmpfs /run tmpfs rw 0 0
     }
 
     #[test]
+    fn partial_nvml_results_preserve_other_devices_and_missing_sensors() {
+        let gpu = |name: &str, percent| Gpu {
+            name: name.into(),
+            percent,
+            celsius: None,
+            memory_used: None,
+            memory_total: None,
+            watts: None,
+        };
+        let rows = merge_gpus(
+            vec![
+                gpu("NVIDIA RTX 3060", Some(8)),
+                gpu("NVIDIA RTX 4060", Some(22)),
+            ],
+            vec![gpu("NVIDIA GeForce RTX 4060", None)],
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].percent, Some(8));
+        assert_eq!(rows[1].percent, Some(22));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drm_reads_partial_gpu_sensors_without_a_busy_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        std::fs::write(path.join("vendor"), "0x8086\n").unwrap();
+        let hwmon = path.join("hwmon/hwmon1");
+        std::fs::create_dir_all(&hwmon).unwrap();
+        std::fs::write(hwmon.join("temp1_input"), "43000").unwrap();
+        let gpu = linux::drm_gpu(path).unwrap();
+        assert_eq!(gpu.celsius, Some(43));
+        assert_eq!(gpu.percent, None);
+        std::fs::write(path.join("vendor"), "0x1002").unwrap();
+        std::fs::write(path.join("mem_info_vram_total"), "8192").unwrap();
+        assert_eq!(linux::drm_gpu(path).unwrap().memory_total, Some(8192));
+    }
+
+    #[test]
+    fn mac_boot_volume_counts_shared_usage_once_and_keeps_external_drives() {
+        let rows = parse_df(
+            "Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk3s1s1 1000 50 200 20% /\n/dev/disk3s5 1000 700 200 78% /System/Volumes/Data\n/dev/disk4s1 1000 100 900 10% /Volumes/My Disk",
+        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].2, 800 * 1024);
+        assert_eq!(rows[1].2, 100 * 1024);
+    }
+
+    #[test]
     fn windows_counters_parse() {
         let name = "pid_4_luid_0x00000001_0x0000d1a2_phys_0_eng_0_engtype_3d";
         assert_eq!(luid_in(name), Some(0x1_0000_d1a2));
@@ -2767,7 +2916,7 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
                 energy: 1_000,
                 range: 1_000_000,
             }],
-            at: Some(Instant::now() - Duration::from_millis(500)),
+            rapl_at: Some(Instant::now() - Duration::from_millis(500)),
             nvidia: false,
             ..Sampler::default()
         };
@@ -2775,7 +2924,9 @@ en0        1500  <Link#14>   aa:bb:cc:dd:ee:ff    100     0    5000000      80  
             // This host has live RAPL; the preserve-on-empty path isn't exercised.
             return;
         }
+        let baseline = sampler.rapl_at;
         let _ = sampler.sample();
+        assert_eq!(sampler.rapl_at, baseline);
         assert_eq!(sampler.rapl.len(), 1);
         assert_eq!(sampler.rapl[0].energy, 1_000);
     }

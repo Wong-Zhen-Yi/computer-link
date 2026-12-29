@@ -773,7 +773,11 @@ for GPU names and temperatures and a storage property query for drives. macOS
 and fans, IOReport for the clock, and direct IOKit `IOAccelerator` / `AppleSmartBattery`
 property queries for the GPU and battery (with `sysctl` `NET_RT_IFLIST2` for 64-bit
 network counters in `hardware.rs`). On Linux, GPU
-readings combine NVML and `amdgpu`'s `gpu_busy_percent` and hwmon sensor.
+readings combine NVML with DRM and hwmon. Intel, AMD and NVIDIA cards can
+report individual sensors even without a busy counter. NVML rows supplement
+matching adapters while preserving other GPUs. Windows sums page file sizes
+and usage from `K32EnumPageFilesW`. macOS counts the startup APFS container
+once using capacity minus available space when root and Data share it.
 Windows and Linux share the fan module's NVML handle. Windows motherboard fans
 come from PowerShell, which can take seconds to start, so `fans::latest` runs it
 in the background and the feed sends the last speeds it found, or none at first.
@@ -781,7 +785,7 @@ A probe that takes over 30 seconds is stopped and tried again after five minutes
 sensors leave their fields empty. The feed primes its sampler before the
 first published reading so CPU %, network and RAPL power already have a
 baseline after the half-second wait. Transient counter read failures keep the
-previous baseline instead of clearing it. The viewer (`load::Watcher`) reconnects with
+previous baseline and its timestamp independently for CPU, network and energy. The viewer (`load::Watcher`) reconnects with
 backoff up to 30 seconds, which keeps an older host that drops the unknown
 request cheap, hides readings older than 7 seconds, and disconnects when the
 header hasn't been drawn for 5 seconds.

@@ -709,6 +709,7 @@
   const hwSheet = byId("hardware-sheet");
   let hwComp = null;
   let hwTimer = 0;
+  let hwRound = 0;
 
   function barEl(pct, hot = false) {
     const fill = el("i", { class: hot ? "hot" : "" });
@@ -719,6 +720,8 @@
   async function pollHardware() {
     clearTimeout(hwTimer);
     if (!hwSheet.open || !hwComp) return;
+    const round = ++hwRound;
+    const current = () => hwSheet.open && round === hwRound;
     try {
       const q = new URLSearchParams({
         address: hwComp.address,
@@ -726,12 +729,14 @@
         detail: "1",
       });
       const st = await panelRequest("status?" + q, r => r.json());
-      if (!hwSheet.open) return;
+      if (!current()) return;
       renderHardware(st);
     } catch (err) {
+      if (!current()) return;
+      byId("hw-uptime").textContent = "";
       byId("hw-sections").replaceChildren(el("p", { class: "err-text" }, err.message || "Could not read hardware."));
     }
-    if (hwSheet.open) hwTimer = setTimeout(pollHardware, 2000);
+    if (current()) hwTimer = setTimeout(pollHardware, 2000);
   }
 
   function renderHardware(st) {
@@ -812,8 +817,8 @@
 
     // GPUs
     for (const gpu of d?.gpus || []) {
-      const vram = gpu.memory_used != null && gpu.memory_total != null
-        ? `${P().formatBytes(gpu.memory_used)} / ${P().formatBytes(gpu.memory_total)}`
+      const vram = gpu.memory_used != null && gpu.memory_total > 0
+        ? `${P().formatBytes(gpu.memory_used)} / ${P().formatBytes(gpu.memory_total)} · ${Math.min(100, Math.round(gpu.memory_used * 100 / gpu.memory_total))}%`
         : gpu.memory_used != null ? P().formatBytes(gpu.memory_used) : "";
       const gpuCard = el("div", { class: "hw-card" },
         el("h3", {}, el("span", {}, gpu.name || "GPU"), el("span", { class: "muted" }, gpu.celsius != null ? `${gpu.celsius} °C` : "")),
@@ -833,7 +838,7 @@
         el("h3", {}, el("span", {}, "Memory"), el("span", { class: "muted" }, memPct != null ? `${memPct}%` : "")),
         el("div", { class: "hw-kv" },
           el("span", {}, h.memory_used != null ? `${P().formatBytes(h.memory_used)} / ${P().formatBytes(h.memory_total)}` : P().formatBytes(h.memory_total)),
-          el("span", { class: "muted" }, d?.swap_total && d?.swap_used ? `Swap ${P().formatBytes(d.swap_used)} / ${P().formatBytes(d.swap_total)}` : "")
+          el("span", { class: "muted" }, d?.swap_total > 0 && d.swap_used != null ? `Swap ${P().formatBytes(d.swap_used)} / ${P().formatBytes(d.swap_total)} · ${Math.round(d.swap_used * 100 / d.swap_total)}%` : "")
         )
       );
       if (memPct != null) memCard.append(barEl(memPct, memPct >= 90));
@@ -1003,7 +1008,11 @@
 
     byId("hw-sections").replaceChildren(...sections);
   }
-  hwSheet.addEventListener("close", () => clearTimeout(hwTimer));
+  hwSheet.addEventListener("close", () => {
+    if (hwSheet.open) return;
+    ++hwRound;
+    clearTimeout(hwTimer);
+  });
 
   // --------------------------------------------------------- Coding Agents
   const agentsSheet = byId("agents-sheet");
@@ -1184,6 +1193,7 @@
         void loadDisplays();
       } else if (tool === "hardware") {
         hwComp = target;
+        byId("hw-uptime").textContent = "";
         byId("hardware-title").textContent = `Hardware & Activity · ${target.name}`;
         byId("hw-sections").replaceChildren(el("p", { class: "empty-note" }, "Reading hardware…"));
         hwSheet.showModal();

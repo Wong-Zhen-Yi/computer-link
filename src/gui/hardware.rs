@@ -299,12 +299,14 @@ fn readings(
     ));
     figures(ui, &pair(snap.memory_used, snap.memory_total), "");
     bar(ui, ratio(snap.memory_used, snap.memory_total));
-    if snap.swap_total.is_some_and(|total| total > 0) && snap.swap_used.is_some_and(|used| used > 0)
-    {
+    if let Some(usage) = ratio_pct(snap.swap_used, snap.swap_total) {
         ui.label(
-            RichText::new(format!("Swap {}", pair(snap.swap_used, snap.swap_total)))
-                .small()
-                .color(theme::MUTED),
+            RichText::new(format!(
+                "Swap {} · {usage}%",
+                pair(snap.swap_used, snap.swap_total)
+            ))
+            .small()
+            .color(theme::MUTED),
         );
     }
 
@@ -396,12 +398,16 @@ fn partition_fans(snap: &Snapshot) -> FanGroups<'_> {
             && let Some((gpu_str, _)) = rest.split_once(':')
             && let Ok(gpu_idx) = gpu_str.parse::<usize>()
         {
-            if let Some(slot) = gpus.get_mut(gpu_idx) {
-                slot.push(fan);
-                continue;
-            }
-            if let Some(first) = gpus.first_mut() {
-                first.push(fan);
+            // NVML indexes only NVIDIA devices, even on hybrid computers.
+            if let Some((index, gpu)) = snap
+                .gpus
+                .iter()
+                .enumerate()
+                .filter(|(_, gpu)| gpu.name.to_ascii_lowercase().contains("nvidia"))
+                .nth(gpu_idx)
+                && (fan.label.is_empty() || fan.label.contains(short_gpu_display(&gpu.name)))
+            {
+                gpus[index].push(fan);
                 continue;
             }
         }
@@ -1250,10 +1256,13 @@ fn gpu_block(
     } else {
         gpu.name.as_str()
     };
-    let tip = format!(
+    let mut tip = format!(
         "{}\nGPU utilization, temperature and memory on {target}",
         gpu.name
     );
+    if let Some(usage) = ratio_pct(gpu.memory_used, gpu.memory_total) {
+        tip.push_str(&format!("\nGPU memory in use · {usage}%"));
+    }
     let event = headline_with_inline_fans(
         ui,
         title,
@@ -1495,6 +1504,29 @@ fn ratio_pct(used: Option<u64>, total: Option<u64>) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvml_fans_skip_integrated_graphics() {
+        let gpu = |name: &str| Gpu {
+            name: name.into(),
+            percent: None,
+            celsius: None,
+            memory_used: None,
+            memory_total: None,
+            watts: None,
+        };
+        let snap = Snapshot {
+            gpus: vec![gpu("Intel UHD"), gpu("NVIDIA RTX 3060")],
+            fan_controls: vec![HostFanControl {
+                id: "nvml:0:0".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let groups = partition_fans(&snap);
+        assert!(groups.gpus[0].is_empty());
+        assert_eq!(groups.gpus[1].len(), 1);
+    }
 
     fn drive(mount: &str, disk: &str) -> Drive {
         Drive {

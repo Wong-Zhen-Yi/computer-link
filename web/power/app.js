@@ -8,6 +8,7 @@ const settingsDialog = byId("settings");
 const toast = byId("toast");
 
 const READING_EVERY = 2000;
+const STALE_AFTER = 7000; // Match the desktop load watcher.
 const LIST_EVERY = 15000;
 const LIVE_PREVIEW_EVERY = 2000;
 const IDLE_PREVIEW_EVERY = 20000;
@@ -588,13 +589,18 @@ function read(computer, signal) {
       const query = new URLSearchParams({ address, port });
       const result = await panelRequest("status?" + query, response => response.json(), { signal });
       if (!current()) return;
-      if (result.reachable && !result.load) {
-        const last = readings.get(address);
-        result.load = last?.load;
-        result.hardware ??= last?.hardware;
-        result.jobs ??= last?.jobs;
-      }
       const last = readings.get(address);
+      if (result.load) {
+        result.sampledAt = Date.now();
+        result.sampledPort = port;
+      } else if (result.reachable && last?.sampledPort === port && Date.now() - last.sampledAt < STALE_AFTER) {
+        // A missed poll must not renew the previous sample's lifetime.
+        result.sampledAt = last.sampledAt;
+        result.sampledPort = port;
+        result.load = last.load;
+        result.hardware ??= last.hardware;
+        result.jobs ??= last.jobs;
+      }
       const ready = result.reachable && !result.busy && (!last?.reachable || last.busy);
       readings.set(address, result);
       checkPowerWatch(address, computer, result);
