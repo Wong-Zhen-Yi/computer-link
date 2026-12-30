@@ -190,7 +190,16 @@ impl ChangeDetector {
         #[cfg(target_os = "linux")]
         if let Some(conn) = self.x11.as_mut() {
             use x11rb::connection::Connection;
-            while let Ok(Some(_)) = conn.poll_for_event() {}
+            loop {
+                match conn.poll_for_event() {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.x11 = None;
+                        break;
+                    }
+                }
+            }
         }
         #[cfg(windows)]
         {
@@ -215,7 +224,16 @@ impl ChangeDetector {
             };
             let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
             // SAFETY: one valid pollfd for the duration of the call.
-            unsafe { libc::poll(&mut fd, 1, ms) };
+            let ready = unsafe { libc::poll(&mut fd, 1, ms) };
+            if ready < 0 {
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    self.x11 = None;
+                }
+                thread::sleep(timeout);
+            } else if (fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                self.x11 = None;
+                thread::sleep(timeout);
+            }
             return;
         }
         thread::sleep(timeout);
@@ -438,7 +456,17 @@ fn watch_local(outgoing: watch::Sender<Update>) -> Result<()> {
     let mut detector = ChangeDetector::new();
     while !outgoing.is_closed() {
         let mut sleep = BACKGROUND_POLL_INTERVAL;
-        if ACTIVE_HOST_SESSIONS.load(Ordering::Acquire) == 0 && detector.check_changed() {
+        if ACTIVE_HOST_SESSIONS.load(Ordering::Acquire) > 0 {
+            // Interactive host sessions handle clipboard sync while active.
+            // Drain queued XFixes events so the X11 socket never backs up and
+            // sleep without polling the fd, which would otherwise busy-loop on
+            // unread notifications. Re-sync once the last session ends.
+            detector.refresh();
+            detector.need_initial = true;
+            thread::sleep(sleep);
+            continue;
+        }
+        if detector.check_changed() {
             match lock.try_lock() {
                 Ok(()) => {
                     let mut guard = CLIPBOARD.lock().unwrap();
