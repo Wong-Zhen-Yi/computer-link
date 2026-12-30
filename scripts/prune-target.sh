@@ -54,7 +54,6 @@ if ((${#targets[@]} == 0)); then
     targets=(
         "$checkout/target/t3-worktrees"
         "$checkout/target"
-        "$checkout/target/update/build"
     )
 fi
 
@@ -145,12 +144,20 @@ prune_build_units() {
         fi
         ((${#hashes[@]} > 1)) || continue
 
-        local records="" fp fp_key has_codegen out_f mt
+        local records="" fp fp_key unit_sig has_codegen out_f mt
         for h in "${hashes[@]}"; do
             fp_key="unknown"
+            unit_sig=""
             for fp in "$h"/fingerprint/*.json; do
                 if [[ -f "$fp" ]]; then
                     fp_key=${fp##*/}
+                    # Dependencies can legitimately have multiple live units at once
+                    # (e.g. syn v1 + syn v2, host proc-macro vs target builds, or
+                    # different feature sets). Key by version/features/profile so we
+                    # only prune superseded builds of the same unit.
+                    if [[ "$pkg_name" != "computer-link" ]]; then
+                        unit_sig=$(grep -oE '"(features|target|profile|path|compile_kind)":(\[[^]]*\]|"[^"]*"|[0-9]+)' "$fp" 2>/dev/null | tr '\n' ';' || true)
+                    fi
                     break
                 fi
             done
@@ -165,7 +172,7 @@ prune_build_units() {
                 done
             fi
             mt=$(recent_mtime "$h")
-            records+="${fp_key}:${has_codegen}	${mt}	${h}"$'\n'
+            records+="${fp_key}:${has_codegen}:${unit_sig}	${mt}	${h}"$'\n'
         done
 
         local stale

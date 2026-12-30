@@ -565,6 +565,30 @@ fn background_build_jobs(
     }
 }
 
+/// Caps `CARGO_BUILD_JOBS` for update builds based on available RAM so a
+/// multi-crate dependency rebuild stays parallel on normal machines without
+/// spawning unbounded `rustc` processes on memory-constrained hosts.
+fn update_build_jobs(
+    background: bool,
+    total_ram_mib: Option<u64>,
+    available_ram_mib: Option<u64>,
+    machine_jobs: Option<usize>,
+) -> Option<usize> {
+    if background {
+        return background_build_jobs(available_ram_mib, machine_jobs);
+    }
+    let avail = available_ram_mib?;
+    if avail < 3072 {
+        Some(1)
+    } else if avail < 6144 {
+        Some(((avail.saturating_sub(1536)) / 1024).clamp(1, 4) as usize)
+    } else if total_ram_mib.is_some_and(|t| t <= 18_432) {
+        Some((avail / 2048).clamp(2, 6) as usize)
+    } else {
+        None
+    }
+}
+
 /// Path to the shared heavy-job lock (`ASSET_GALLERY_LOCK` or
 /// `~/.local/share/Alterra/heavy.lock`). Never invents a second filename.
 fn heavy_lock_path() -> Option<(PathBuf, bool)> {
@@ -2594,22 +2618,20 @@ fn run_cargo_build(
     let mut command = Command::new(cargo);
     // The launcher builds in the background, perhaps while this computer
     // hosts or plays something, so its build gets what CPU is spare.
-    if matches!(output, Output::Lines(_)) {
+    let background = matches!(output, Output::Lines(_));
+    if background {
         low_priority(&mut command);
-        let jobs = background_build_jobs(
-            crate::hardware::available_memory_mib(),
+    }
+    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
+        let (total_mib, free_mib) = crate::hardware::memory_mib();
+        let jobs = update_build_jobs(
+            background,
+            total_mib,
+            free_mib,
             crate::budget::Machine::here().build_jobs(),
         );
         if let Some(jobs) = jobs {
             command.env("CARGO_BUILD_JOBS", jobs.to_string());
-        }
-    }
-    // Protect memory-constrained machines (e.g. 16 GiB RAM with no swap) from
-    // spawning parallel rustc jobs during `cl update`.
-    if std::env::var_os("CARGO_BUILD_JOBS").is_none() {
-        let (total_mib, free_mib) = crate::hardware::memory_mib();
-        if total_mib.is_some_and(|t| t <= 18_432) || free_mib.is_some_and(|f| f < 6144) {
-            command.env("CARGO_BUILD_JOBS", "1");
         }
     }
     command
@@ -4194,6 +4216,34 @@ mod tests {
         assert_eq!(background_build_jobs(Some(4096), None), Some(2));
         assert_eq!(background_build_jobs(Some(4096), Some(6)), Some(2));
         assert_eq!(background_build_jobs(Some(2048), None), Some(1));
+    }
+
+    #[test]
+    fn update_build_jobs_scales_with_available_ram() {
+        // Explicit `cl update` on a 16 GiB host with healthy free RAM uses parallel jobs.
+        assert_eq!(
+            update_build_jobs(false, Some(15_908), Some(11_660), None),
+            Some(5)
+        );
+        // Tight free RAM still scales down smoothly to avoid OOM.
+        assert_eq!(
+            update_build_jobs(false, Some(16_384), Some(4096), None),
+            Some(2)
+        );
+        assert_eq!(
+            update_build_jobs(false, Some(16_384), Some(2048), None),
+            Some(1)
+        );
+        // High-RAM hosts with plenty of free memory leave parallelism to Cargo.
+        assert_eq!(
+            update_build_jobs(false, Some(32_768), Some(16_384), None),
+            None
+        );
+        // Background builds delegate to background_build_jobs and respect machine caps.
+        assert_eq!(
+            update_build_jobs(true, Some(16_384), Some(12_000), Some(4)),
+            Some(4)
+        );
     }
 
     #[test]
