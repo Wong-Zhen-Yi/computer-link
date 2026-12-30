@@ -380,7 +380,7 @@ fn server_info() -> Value {
     json!({
         "name": NAME,
         "title": "Computer Link",
-        "version": env!("COMPUTER_LINK_VERSION"),
+        "version": crate::build_info::version(),
     })
 }
 

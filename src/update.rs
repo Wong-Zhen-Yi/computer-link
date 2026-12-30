@@ -78,9 +78,6 @@ const MAX_BEHIND_SECS: i64 = 4 * 60 * 60;
 /// Shared heavy-job lock override honored across local tools.
 const HEAVY_LOCK_ENV: &str = "ASSET_GALLERY_LOCK";
 
-const COMMIT: Option<&str> = option_env!("COMPUTER_LINK_COMMIT");
-const REPO: Option<&str> = option_env!("COMPUTER_LINK_REPO");
-
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     /// A plain `cl`, about to open the launcher.
@@ -157,19 +154,19 @@ pub fn short(commit: &str) -> &str {
 
 /// The full git commit this build came from, when it knows it.
 pub fn commit() -> Option<&'static str> {
-    COMMIT
+    crate::build_info::commit()
 }
 
 /// The package version and source revision shown in the CLI and launcher.
 pub fn version_label() -> &'static str {
-    env!("COMPUTER_LINK_VERSION")
+    crate::build_info::version()
 }
 
 /// Whether a host reporting `theirs` runs a different build from this one.
 /// Unknown on either side counts as different only when the other side
 /// knows its commit, so two builds without one don't nag each other.
 pub fn differs(theirs: Option<&str>) -> bool {
-    match (COMMIT, theirs) {
+    match (commit(), theirs) {
         (Some(ours), Some(theirs)) => ours != theirs,
         (None, Some(_)) => true,
         (_, None) => false,
@@ -209,7 +206,7 @@ pub fn on_launch() -> Option<PathBuf> {
             format!(
                 "updated from {} to {}",
                 short(from),
-                short(COMMIT.unwrap_or("an unknown commit"))
+                short(commit().unwrap_or("an unknown commit"))
             ),
         ),
         None if streaming()
@@ -269,7 +266,7 @@ pub fn relaunch(exe: &Path) -> Result<()> {
     let mut command = Command::new(exe);
     command
         .args(std::env::args_os().skip(1))
-        .env(UPDATED_ENV, COMMIT.unwrap_or_default());
+        .env(UPDATED_ENV, commit().unwrap_or_default());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -308,20 +305,21 @@ impl Source {
     }
 
     fn locate() -> Result<Self> {
-        let Some(ours) = COMMIT else {
+        let Some(ours) = commit() else {
             bail!(
                 "this build doesn't record its git commit, so it can't update itself. Run \
                  `cargo build --release` in the git clone, then `target/release/computer-link config`"
             );
         };
-        let Some(repo) = REPO
+        let repo_path = crate::build_info::repo();
+        let Some(repo) = repo_path
             .map(PathBuf::from)
             .filter(|repo| repo.join(".git").exists() && repo.join("Cargo.toml").is_file())
         else {
             bail!(
                 "the git checkout this build came from ({}) is gone, so it can't update \
                  itself. Build Computer Link from a git clone to get updates",
-                REPO.unwrap_or("unknown")
+                repo_path.unwrap_or("unknown")
             );
         };
         let git = Git::find(&repo)?;
@@ -583,7 +581,7 @@ fn update_build_jobs(
     } else if avail < 6144 {
         Some(((avail.saturating_sub(1536)) / 1024).clamp(1, 4) as usize)
     } else if total_ram_mib.is_some_and(|t| t <= 18_432) {
-        Some((avail / 2048).clamp(2, 6) as usize)
+        Some((avail / 1536).clamp(2, 8) as usize)
     } else {
         None
     }
@@ -838,7 +836,7 @@ fn settle_reason(ours: i64, upstream: i64, now: i64) -> Option<String> {
 /// Why nothing should build `commit` by itself yet, here or on another
 /// computer, because more commits may follow it.
 pub(crate) fn unsettled_commit(commit: &str) -> Option<String> {
-    unsettled(Path::new(REPO?), commit)
+    unsettled(Path::new(crate::build_info::repo()?), commit)
 }
 
 /// [`settle_reason`] for `commit` in `repo`. Callers ask every few seconds,
@@ -846,7 +844,7 @@ pub(crate) fn unsettled_commit(commit: &str) -> Option<String> {
 fn unsettled(repo: &Path, commit: &str) -> Option<String> {
     static TIMES: Mutex<Option<(String, i64, i64)>> = Mutex::new(None);
     // Someone already chose this commit by updating this computer to it.
-    if COMMIT == Some(commit) {
+    if crate::build_info::commit() == Some(commit) {
         return None;
     }
     let mut times = TIMES.lock().unwrap_or_else(|e| e.into_inner());
@@ -854,7 +852,7 @@ fn unsettled(repo: &Path, commit: &str) -> Option<String> {
         let git = Git::find(repo).ok()?;
         *times = Some((
             commit.to_owned(),
-            git.commit_time(COMMIT?)?,
+            git.commit_time(crate::build_info::commit()?)?,
             git.commit_time(commit)?,
         ));
     }
@@ -865,7 +863,7 @@ fn unsettled(repo: &Path, commit: &str) -> Option<String> {
 /// Checks whether a background update build of `commit` should wait right
 /// now, without holding any locks. Used by the launcher UI and pre-checks.
 pub(crate) fn background_build_wait(commit: &str) -> Option<String> {
-    let repo = REPO.map(PathBuf::from);
+    let repo = crate::build_info::repo().map(PathBuf::from);
     if let Some(why) = repo.as_deref().and_then(|repo| unsettled(repo, commit)) {
         return Some(why);
     }
@@ -937,7 +935,7 @@ fn clear_postponed_in(dir: &Path) {
 /// and if this build is not already at that commit.
 pub(crate) fn postponed() -> Option<HealthPostponed> {
     let dir = crate::settings::data_dir().ok()?;
-    postponed_in(&dir, COMMIT)
+    postponed_in(&dir, commit())
 }
 
 fn postponed_in(dir: &Path, running: Option<&str>) -> Option<HealthPostponed> {
@@ -1903,7 +1901,7 @@ impl Program {
 /// waiting for its next fetch. Reads only file times. `None` without a
 /// checkout.
 pub fn remote_stamp() -> Option<Vec<Option<SystemTime>>> {
-    let git = PathBuf::from(REPO?).join(".git");
+    let git = PathBuf::from(crate::build_info::repo()?).join(".git");
     let branch = fs::read_to_string(git.join("refs/remotes/origin/HEAD"))
         .ok()
         .and_then(|head| {
@@ -3345,7 +3343,7 @@ mod tests {
     #[test]
     fn only_a_known_other_commit_differs() {
         assert!(!differs(None));
-        if let Some(ours) = COMMIT {
+        if let Some(ours) = commit() {
             assert!(!differs(Some(ours)));
             assert!(differs(Some("0000000000000000000000000000000000000000")));
         } else {
@@ -3685,7 +3683,7 @@ mod tests {
     fn cli_version_passes_installed_updater_check() {
         use clap::CommandFactory;
 
-        if let Some(commit) = COMMIT {
+        if let Some(commit) = commit() {
             let version = crate::Cli::command().render_version();
             assert!(version_mentions_commit(&version, commit), "{version}");
         }
@@ -4223,7 +4221,7 @@ mod tests {
         // Explicit `cl update` on a 16 GiB host with healthy free RAM uses parallel jobs.
         assert_eq!(
             update_build_jobs(false, Some(15_908), Some(11_660), None),
-            Some(5)
+            Some(7)
         );
         // Tight free RAM still scales down smoothly to avoid OOM.
         assert_eq!(

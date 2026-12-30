@@ -150,6 +150,28 @@ fn build_input_helper(root: &Path) {
     assert!(status.success(), "could not build the input helper");
 }
 
+/// Writes `OUT_DIR/build_info.rs` instead of emitting `cargo:rustc-env` so a
+/// new git commit only invalidates `src/build_info.rs` rather than busting
+/// rustc's incremental cache for the entire crate.
+fn write_build_info(commit: Option<&str>, repo: Option<&str>, version: &str) {
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let path = out.join("build_info.rs");
+    let opt = |value: Option<&str>| match value {
+        Some(v) => format!("Some({v:?})"),
+        None => "None".to_string(),
+    };
+    let contents = format!(
+        "pub(crate) const COMMIT: Option<&str> = {};\n\
+         pub(crate) const REPO: Option<&str> = {};\n\
+         pub(crate) const VERSION: &str = {version:?};\n",
+        opt(commit),
+        opt(repo),
+    );
+    if fs::read_to_string(&path).ok().as_deref() != Some(&contents) {
+        fs::write(&path, contents).expect("could not write build_info.rs");
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let version = env!("CARGO_PKG_VERSION");
@@ -205,7 +227,7 @@ fn main() {
     // Cargo sets PROFILE to `debug` for the dev and test profiles, and to
     // `release` for release and release-update.
     if std::env::var("PROFILE").as_deref() == Ok("debug") {
-        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} (debug build)");
+        write_build_info(None, None, &format!("{version} (debug build)"));
         return;
     }
     // The updater writes this after checking out a commit in the private
@@ -239,23 +261,22 @@ fn main() {
             // every build until the commit is found.
             println!("cargo:rerun-if-changed=.git/computer-link-commit-not-found");
         }
-        println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version} (local build)");
+        write_build_info(None, None, &format!("{version} (local build)"));
         return;
     };
-    if let Some(repo) = repo {
+    let repo = repo.map(|repo| {
         // Git prints forward slashes on Windows too.
         let repo = repo.display().to_string();
-        let repo = if cfg!(windows) {
+        if cfg!(windows) {
             repo.replace('/', "\\")
         } else {
             repo
-        };
-        println!("cargo:rustc-env=COMPUTER_LINK_REPO={repo}");
-    }
-    println!("cargo:rustc-env=COMPUTER_LINK_COMMIT={commit}");
+        }
+    });
     let short = &commit[..commit.len().min(7)];
     // Installed updaters require the last parenthesized field to be the commit alone.
     let date = git(&["show", "-s", "--format=%cs", &commit], &root)
         .map_or_else(String::new, |date| format!(" {date}"));
-    println!("cargo:rustc-env=COMPUTER_LINK_VERSION={version}{date} ({short})");
+    let version_label = format!("{version}{date} ({short})");
+    write_build_info(Some(&commit), repo.as_deref(), &version_label);
 }

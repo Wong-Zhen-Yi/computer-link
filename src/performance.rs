@@ -15,7 +15,6 @@ use crate::settings::{self, Settings};
 use crate::{client, net, tailnet};
 
 const MAX_BYTES: u64 = 256 * 1024;
-const BUILD: &str = env!("COMPUTER_LINK_VERSION");
 const LOCK_ATTEMPTS: u32 = 25;
 const LOCK_RETRY_WAIT: Duration = Duration::from_millis(10);
 const REPORTER_QUEUE: usize = 16;
@@ -72,7 +71,7 @@ async fn forward_on(conn: &quinn::Connection, sample: Sample) -> Result<()> {
             &Hello {
                 version: proto::VERSION,
                 request: Request::Performance {
-                    build: BUILD.into(),
+                    build: crate::build_info::version().into(),
                     sample,
                 },
             },
@@ -516,7 +515,7 @@ impl Log {
     }
 
     pub fn record(&self, sample: Sample) -> Result<()> {
-        self.record_build(BUILD, sample)
+        self.record_build(crate::build_info::version(), sample)
     }
 
     fn record_build(&self, build: &str, sample: Sample) -> Result<()> {
@@ -721,7 +720,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&data).unwrap(),
             serde_json::json!({
-                "build": env!("COMPUTER_LINK_VERSION"),
+                "build": crate::build_info::version(),
                 "received_fps": 60.0,
                 "video_mbit_per_sec": 12.0,
                 "rtt_ms": 9.0,

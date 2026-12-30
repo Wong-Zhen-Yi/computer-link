@@ -6,6 +6,7 @@ mod agents;
 mod backup;
 mod benchmark;
 mod budget;
+mod build_info;
 mod client;
 mod clipboard;
 mod computer_use;
@@ -86,7 +87,7 @@ pub const COMMAND: &str = "cl";
 /// enabled, launching from a terminal checks for updates first.
 
 #[derive(Parser)]
-#[command(version = env!("COMPUTER_LINK_VERSION"), bin_name = COMMAND)]
+#[command(version = crate::build_info::version(), bin_name = COMMAND)]
 struct Cli {
     /// Open or restart the app window without checking for updates or running
     /// setup first. Setting COMPUTER_LINK_SKIP_CHECKS=1 does the same.
