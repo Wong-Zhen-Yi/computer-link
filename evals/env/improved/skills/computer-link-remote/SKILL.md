@@ -14,14 +14,12 @@ Call `list_devices` (`cl devices`) if you don't know the device's name or `os`. 
 | Job | MCP tool | CLI |
 |---|---|---|
 | Quick command: look something up, read a log, run a short script | `run_command` | `cl run` |
-| Build, test suite, render, bake, encode, sweep, or anything over about 2 minutes | `pool_submit` | `cl pool submit` |
+| Build, test suite, render, bake, encode, sweep, or anything over about 2 minutes | `run_command` with a longer `timeout_seconds` (section 3) | `cl run` as a background shell command |
 | Copy files or folders there / back | `send_files` / `get_files` | `cl send` / `cl get` |
 | Mirror a folder one way | `sync_folder` (`dry_run` first when it deletes or overwrites) | `cl sync` |
 | Open a GUI app there | `launch_app` | none |
 | Remote desktop for the user (you can't see it) | `start_session` | `cl connect` |
 | Wake a device | `wake_device` | `cl power wake` |
-
-A build or test suite goes through the pool even when it looks short. The pool takes the shared locks and the memory guard, and other agents can see the job. `run_command` does neither.
 
 ## 2. Remote commands
 
@@ -33,14 +31,15 @@ A build or test suite goes through the pool even when it looks short. The pool t
 - `timeout_seconds` is 120 unless you set it, at most 570. The command keeps running on the device after a timeout. Check on it before you start it again.
 - No prompts, `sudo` password or TTY programs.
 
-## 3. Pool jobs
+## 3. Heavy and long jobs
 
-1. `pool_submit` with `command`, `target`, `out` (a local folder for the results), `owner` (your thread's title) and `timeout_seconds`. Inputs go in `sync_in` or `files`; write results to `{out}`. For a project that is already on the device, pass its folder as `cwd`.
-2. Run the returned `wait_command` as a background shell command. It ends when the job does and prints the result paths. `pool_wait` does the same inside one tool call.
-3. Don't look at the job in between: no `sleep`, no repeated `pool_jobs` or `pool_logs`.
-4. Report the `status` and `exit_code`. A failed job can still leave some files, so say it failed and why (`error`, `log_tail`).
+Computer Link runs the command at once: it has no queue, lock or memory guard. See what is already running there first, in one call. If other heavy work leaves no room for yours, tell the user. Never stop someone else's process, however urgent yours is.
 
-Jobs of other owners are not yours to cancel, however urgent yours is.
+1. Copy the inputs with `send_files` or `sync_folder`. For a project that is already on the device, pass its folder as `cwd`. Write results to a folder of their own.
+2. Start the job once. If it surely ends within 9 minutes, use `run_command` with `timeout_seconds` well above what it needs. If not, run `cl run` as a background shell command: it has no time limit, and ends with the job's exit code when the job does.
+3. Don't look at the job in between: no `sleep`, no repeated status commands.
+4. Bring the results back with `get_files`. Its `to` folder must exist.
+5. Report the exit code. A failed job can still leave some files, so say it failed and why.
 
 ## 4. When it fails
 

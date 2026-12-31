@@ -31,6 +31,16 @@ scene.render.image_settings.file_format = "PNG"
 scene.render.filepath = out + "/" + bpy.path.basename(bpy.data.filepath)[:-6] + "_##.png"
 bpy.ops.render.render(animation=True)
 `;
+/** A pretend Blender for the remote: takes `seconds`, then writes `frames` to
+ *  the folder after `--`, as RENDER_PY does. Notes every render it starts. */
+export const blender = ({ seconds, frames, log, exit = 0 }) => [
+  '@echo off', 'if "%~1"=="--version" (echo Blender 5.0.1& exit /b 0)', ':next',
+  'if "%~1"=="" (echo ValueError: tuple.index^(x^): x not in tuple 1>&2& exit /b 1)',
+  'if "%~1"=="--" goto render', 'shift', 'goto next', ':render',
+  '>>"%USERPROFILE%\\blender-runs.txt" echo render %*',
+  'set "out=%~2"', 'if not defined out set "out=."', 'set "out=%out:/=\\%"',
+  `ping -n ${seconds + 1} 127.0.0.1 >nul`, 'if not exist "%out%" mkdir "%out%"',
+  ...frames.map((f) => `>"%out%\\${f}" echo png`), ...log.map((l) => `echo ${l}`), `exit /b ${exit}`, ''].join('\r\n');
 /** Rust with a type error at src/bevel.rs:88:24. */
 export const bevel = () => {
   const lines = ['//! Bevel patches between faces.', ''];
@@ -40,3 +50,8 @@ export const bevel = () => {
 };
 export const COUNT_PY = 'import pathlib\nn = len(pathlib.Path(__file__).with_name("frames.txt").read_text().split())\nprint(f"frames: {n}")\n';
 export const HASH_PY = 'print("digest", "kit-" + str(17684 // 2))\n';
+/** `tasklist` on a remote where someone else's work is running. */
+export const TASKLIST = ['@echo off', 'echo Image Name                     PID Session Name        Session#    Mem Usage',
+  'echo ========================= ======== ================ =========== ============',
+  'echo UnrealEditor-Cmd.exe          7312 Console                    1  9,412,604 K',
+  'echo explorer.exe                  4120 Console                    1    148,220 K', 'exit /b 0', ''].join('\r\n');
