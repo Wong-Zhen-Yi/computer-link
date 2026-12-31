@@ -29,14 +29,14 @@ Set `PKG_CONFIG_PATH` for the build as in the main README. `--jobs` sets how man
 | `instructions.md` (optional) | Replaces the MCP server's instructions without a rebuild |
 | `tools.json` (optional) | Replaces parts of tool definitions, by tool name, without a rebuild |
 
-To try an idea, copy an environment folder, change it and compare the two. `baseline` is what agents had on 27 December 2026 at commit b8f93bd: leave it as it is. `improved` is the current best. `tools-only` has the new binary with the old skill.
+To try an idea, copy an environment folder, change it and compare the two. `baseline` is what agents had on 27 December 2026 at commit b8f93bd: leave it as it is. Its binary, and that of `tools-only`, still offers the compute pool tools that have since left Computer Link; here they answer "not available". `improved` is the current best. `tools-only` has the new binary with the old skill.
 
 `evals/cases/index.mjs` holds the cases. Each says how often the failure was seen, sets up the sandbox, and has a `dev` and a `holdout` prompt and its checks. A run passes when every check is true.
 
 ## What is real
 
 - **Real:** Claude Code, the MCP server's instructions and tool definitions, `run_command`, `cl run`, `cmd.exe`, PowerShell and Python. The binary is built with the `agent-eval` feature, which only lets it read its data folder and tailnet from the sandbox.
-- **Stand-ins:** `ssh` (`shim/shim.rs`) runs the command on this computer with the profile folders in the sandbox, as Windows OpenSSH would. The pool, file copies and device list are simulated in `lib/`, with the real tools' field names. A change to the pool's own code is not covered here.
+- **Stand-ins:** `ssh` (`shim/shim.rs`) runs the command on this computer with the profile folders in the sandbox, as Windows OpenSSH would. File copies and the device list are simulated in `lib/`, with the real tools' field names. Blender, cargo and similar programs on the remote are small `.cmd` scripts that the cases write.
 
 The "remote" is this computer. The shim refuses commands that would stop processes, restart or reconfigure it, and `lib/guard.mjs` keeps the agent's shell off your real devices. That guards against accidents; it is not a security boundary.
 

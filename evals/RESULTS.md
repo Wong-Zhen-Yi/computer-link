@@ -1,5 +1,7 @@
 # Results, 27 December 2026
 
+These runs are from before the compute pool left Computer Link. `job-wait`, `not-my-job` and `failed-job` have since been rewritten to run over `run_command` and `cl run`, `slow-command` no longer accepts a pool job, and `remote-build` replaced `heavy-bypass`. The cases have not been run again since, so don't compare new runs of those five with this table, and don't `--resume` older results.
+
 Every case with its dev and holdout prompt. The time cap was 240 s per run.
 
 | Case | Baseline, Opus 5.6 | Improved, Opus 5.6 | New tools, old skill, Opus 5.6 | Baseline, Haiku 5.5 | Improved, Haiku 5.5 |

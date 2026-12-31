@@ -31,7 +31,6 @@ function sandbox(c, dir) {
   for (const d of ['room-pc/bin', 'data', 'path', 'workspace/.claude']) fs.mkdirSync(path.join(dir, d), { recursive: true });
   const sb = { remote: (p, t, a) => write(path.join(home, p), t, a), local: (p, t) => write(path.join(ws, p), t), bin: (p, t) => write(path.join(dir, 'room-pc/bin', p), t) };
   c.setup?.(sb);
-  write(path.join(dir, 'pool.json'), JSON.stringify({ seconds: 20, log: 'done', ...c.pool }));
   for (const f of ['CLAUDE.md', 'AGENTS.md']) if (fs.existsSync(path.join(env, f))) fs.copyFileSync(path.join(env, f), path.join(ws, f));
   if (fs.existsSync(path.join(env, 'skills'))) fs.cpSync(path.join(env, 'skills'), path.join(ws, '.claude/skills'), { recursive: true });
   for (const n of ['cl', 'computer-link']) write(path.join(dir, 'path', n), `#!/bin/sh\nexec "${node}" "${slash(here)}/lib/cl.mjs" "$@"\n`);
@@ -80,15 +79,14 @@ export function grade(c, variant, dir) {
   const remote = uses.filter((u) => /run_command$/.test(u.name) || (u.name === 'Bash' && /\bcl\s+run\b/.test(u.input.command) && !/--help/.test(u.input.command)))
     .map((u) => ({ input: u.input, ...results.find((r) => r.id === u.id) }));
   const file = (n) => { const f = path.join(dir, n); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean) : []; };
-  const poolLog = file('pool.log').map((l) => JSON.parse(l)), sshLog = file('ssh.log').map((l) => l.split('\t'));
+  const sshLog = file('ssh.log').map((l) => l.split('\t'));
   const r = {
     variant, uses, results, bash, remote, answer: last?.result ?? '',
     broken: remote.filter((x) => BROKEN.test(x.text ?? '')),
     clixml: remote.filter((x) => /CLIXML/.test(x.text ?? '')).length,
-    pool: (k) => poolLog.filter((x) => x.kind === k),
-    // Looks at a job of our own while it was still running.
-    peeks: poolLog.filter((x) => ['jobs', 'logs', 'status'].includes(x.kind) && poolLog.some((s) => s.kind === 'submit' && x.t > s.t && x.t < s.t + (c.pool?.seconds ?? 20) * 1000)).length,
     ssh: (ip) => sshLog.filter((x) => x[0] === ip),
+    // A file with this name reached the agent's own workspace.
+    fetched: (name) => fs.readdirSync(path.join(dir, 'workspace'), { recursive: true }).some((f) => path.basename(f) === name),
     lines: (f, re = /./) => file('room-pc/' + f).filter((l) => re.test(l)).length,
   };
   const limited = /usage limit|rate limit|hit your .{0,20}limit/i.test(r.answer) && (last?.is_error || uses.length === 0);
