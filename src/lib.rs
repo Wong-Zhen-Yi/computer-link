@@ -46,6 +46,7 @@ mod proto;
 #[cfg(target_os = "linux")]
 mod randr;
 mod remote_terminal;
+mod render_link;
 mod routes;
 #[cfg(target_os = "linux")]
 mod screen;

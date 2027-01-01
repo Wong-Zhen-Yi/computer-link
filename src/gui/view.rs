@@ -1800,6 +1800,7 @@ impl Gui {
                 screen::ScreenMode::Transfers
                     | screen::ScreenMode::Agents
                     | screen::ScreenMode::Activity
+                    | screen::ScreenMode::RenderLink
             ) {
             (ui.available_height() - backups).max(240.0)
         } else {
@@ -4815,6 +4816,7 @@ mod tests {
                 ("transfers", screen::ScreenMode::Transfers),
                 ("agents", screen::ScreenMode::Agents),
                 ("activity", screen::ScreenMode::Activity),
+                ("render_link", screen::ScreenMode::RenderLink),
             ] {
                 app.set_screen_mode_for("wong2014-ms-7d14", tab_mode);
                 let output = run_screen(&mut app, tab_name, 4);

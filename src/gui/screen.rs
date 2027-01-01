@@ -48,6 +48,8 @@ pub(super) enum ScreenMode {
     Agents,
     /// Running processes on the selected computer (CPU, memory, and Stop).
     Activity,
+    /// Optional companion connection to Render Link (one-click install when absent).
+    RenderLink,
 }
 
 /// Live 1 fps playback context handed from the Screen card to Choose Monitor.
@@ -72,9 +74,9 @@ pub(super) struct Preview {
     screen: [u32; 2],
 }
 
-/// Minimum Screen card width to keep the 4 mode tabs inline in the header beside
+/// Minimum Screen card width to keep the 5 mode tabs inline in the header beside
 /// the status indicator without colliding.
-const INLINE_TABS_FROM: f32 = 780.0;
+const INLINE_TABS_FROM: f32 = 880.0;
 
 /// The Screen card's height when it only shows why there is no picture.
 pub(super) fn compact_height(card_width: f32) -> f32 {
@@ -147,9 +149,10 @@ impl Gui {
         let mut transfers = mode == ScreenMode::Transfers;
         let mut agents = mode == ScreenMode::Agents;
         let mut activity = mode == ScreenMode::Activity;
+        let mut render_link = mode == ScreenMode::RenderLink;
         let shown = available && !target.is_empty() && !local;
         // Run 1 fps live playback while Choose Monitor is active and unpaused.
-        if transfers || agents || activity || self.preview_paused {
+        if transfers || agents || activity || render_link || self.preview_paused {
             self.follow_preview(&ctx, None);
         } else {
             self.follow_preview(&ctx, shown.then_some(target.as_str()));
@@ -174,6 +177,8 @@ impl Gui {
         let active_transfers =
             self.sessions.iter().filter(|s| s.is_transfer()).count() + host_transfers.len();
         let active_count = (active_transfers > 0).then(|| active_transfers.to_string());
+        let live_renders = self.render_link.live_job_count();
+        let render_count = (live_renders > 0).then(|| live_renders.to_string());
 
         widgets::card(ui, Some(height), |ui| {
             let inline_tabs = ui.available_width() >= INLINE_TABS_FROM;
@@ -212,13 +217,23 @@ impl Gui {
                     disabled_hint: "",
                     badge: None,
                 },
+                widgets::Segment {
+                    value: ScreenMode::RenderLink,
+                    label: "Render Link",
+                    hint: "Connect to or install the standalone Render Link companion app",
+                    enabled: true,
+                    disabled_hint: "",
+                    badge: render_count
+                        .as_deref()
+                        .map(|count| (count, theme::ACCENT, theme::ACCENT_SOFT)),
+                },
             ];
             widgets::card_header(
                 ui,
                 Some(Icon::Monitor),
                 "Screen",
                 |ui| {
-                    if !transfers && !agents && !activity {
+                    if !transfers && !agents && !activity && !render_link {
                         if let (Some((status, _)), Some(p)) = (&status, &self.preview) {
                             status_label(ui, status, p.screen);
                         } else if shown && self.preview_paused {
@@ -263,6 +278,14 @@ impl Gui {
             transfers = mode == ScreenMode::Transfers;
             agents = mode == ScreenMode::Agents;
             activity = mode == ScreenMode::Activity;
+            render_link = mode == ScreenMode::RenderLink;
+            if render_link {
+                let picture = ui.available_height().max(120.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), picture), Sense::hover());
+                self.render_link_well(ui, rect, &target, local);
+                return;
+            }
             if transfers {
                 let picture = ui.available_height().max(120.0);
                 let (rect, _) =
